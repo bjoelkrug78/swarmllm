@@ -226,6 +226,27 @@ every node runs the same executable, a leader is elected automatically, a gatewa
 serving and training; answers and trained weights must stay identical (the existing fingerprints), the stopped leader must step down on
 seeing a higher term, and no two leaders may ever both accept a write (fencing by term).
 
+**Built so far: A (elected master) and the LAN part of E (beacon)** - `tests/election_demo.sh`.
+- Every heartbeat reply carries the leader's term and address, a roster (who is in the swarm, who is electable, who is alive) and, when the worker is
+  behind, the master's durable state (`master.txt`, a few KB; every save is a new `seq`). Workers keep it in `<dir>/master-state`.
+- A worker whose leader has been silent for 5-9 s (randomised, so nodes do not stand at once) becomes a candidate: term + 1, a vote request to every
+  electable, alive node of the roster. One vote per node per term; a node that heard the leader in the last 3 s refuses (so a candidate with a
+  hiccup cannot depose a healthy leader); a candidate whose state is older than the voter's cannot win. A majority of the roster's electable,
+  alive nodes wins and starts `swarmllm master --term N --child` as a child process that dies with its worker. It re-learns the registry from
+  the next heartbeats, announces itself (beacon and a `LEADER` message) and tells the previous leader to step down (`DEPOSE`, which a frozen process
+  reads when it wakes).
+- **Fencing**: every master-to-worker command is prefixed `@term`; a worker refuses a term older than the leader it follows. A master that sees a
+  newer term in a heartbeat, or a `DEPOSE`, exits. A restarted master first looks for a live leader (beacon, then the peers it saved) and exits if
+  there is one. A leader that sees fewer than half of its electable nodes alive issues no repair commands (it may be the isolated one).
+- **Discovery**: the leader multicasts/broadcasts `SWARMLLM1 <swarm id> <name> <term> <control> <http>` every 2 s. A worker without `--master`
+  joins the swarm it hears (only its recorded swarm if its directory has one); `ctl`, `push`, `pull`, `dtrain` and `swarmllm leader` use it too.
+  Swarms are told apart by a random swarm ID made at `cluster-init`.
+- **Not yet**: trainer commands (`TSTAGE`/`TCOMMIT`) are not fenced by term; clients are not redirected (option B, gateways, would remove the
+  changing API address); a majority of the electable workers must be alive for an election; no authentication (anyone on the network may join);
+  the beacon stays in one network segment (internet: join link, seeds, relays are option E's other half); the durable state's `seq` increments
+  on every save, including version bumps while training, which is more replication traffic than needed (versions are soft state and could be
+  left out of it).
+
 ## One executable (design, partly built)
 The goal: download one file, run it, and it adds itself to the swarm as a node. There is already one binary (`swarmllm`: master, worker,
 trainer, CLI). What is missing:
@@ -270,6 +291,93 @@ Overwriting weights over and over wears SSDs, so the working state of training b
 - Never written to disk, today or later: activations, gradients, KV caches. Other levers: larger batches (fewer optimizer steps per token),
   8-bit or bf16 optimizer moments, adapter-only fine-tuning (only megabytes change).
 
+## Growing the model as resources arrive (design, not built)
+The aim is a live model that starts small, trains from scratch inside the swarm, improves continuously and gets bigger as nodes join. (Loading a
+model trained elsewhere with `push` stays as built but is no longer a goal; the swarm builds its own.) The size does **not** have to be fixed:
+a transformer can be grown with *function-preserving operators*: the bigger model computes exactly what the smaller one did, and training then
+puts the new capacity to use. The literature has the same idea under several names (Net2Net, progressive stacking, bert2BERT, LiGO; FLM-101B was
+grown from 16B to 51B to 101B this way; LLaMA Pro adds identity-initialised blocks to a trained model; sparse upcycling turns a dense MLP into
+experts).
+
+| growth | what is added | why the function is unchanged | rolled out | exact in our numerics |
+|---|---|---|---|---|
+| **deeper**: a residual block anywhere | a layer shard with `wo` and `w2` = 0, norm gains = 1, `wqkv` and `w1` random, Adam state 0 | the block returns `x + 0` | one new shard, no pause | **bit-exact** (`x + 0` is exact) |
+| **wider MLP** | extra rows of `w1`, extra columns of `w2` = 0 | the new neurons are multiplied by 0 | shard by shard | **bit-exact**: zero terms appended to the end of a fixed-order fma chain |
+| **more heads** | extra q/k/v columns, extra rows of `wo` = 0 | the new heads contribute 0 | shard by shard | **bit-exact** |
+| **more experts** (mixture of experts, not built) | new expert shards (copies of an existing expert plus noise, or random) and router inputs; the router bias keeps them unused at first | no token is routed to them | new shards only | bit-exact while unrouted |
+| **wider residual stream** (`d_model`) | zero-padded embeddings, extra rows and columns in every matrix, RMSNorm gains scaled by sqrt(d_new/d_old) | the padded dimensions stay 0 | **every shard at once** (one epoch switch) | ~1e-7, not bit-equal (the norm statistic is divided by a different d) |
+| **longer context** | more position rows (absolute embeddings), or RoPE | old positions untouched | embeddings only | yes for old positions |
+
+Properties that make this fit the swarm:
+- Depth, MLP and head growth are function-preserving **per layer**, so an old and a new version of a layer give identical outputs and growth can
+  roll out shard by shard while the model serves; mixed versions are harmless. Only `d_model` growth needs a coordinated switch (with published
+  epochs, see "Training and serving at the same time", it is just the next epoch).
+- The zero-initialised output projections receive gradient immediately (the block's output feeds the loss), so the new capacity starts learning
+  at the first step; the block's other weights follow one step later. New parameters get zero Adam moments, old ones keep theirs (copied into the
+  new layout), and a short learning-rate re-warmup for the new parameters is sensible.
+- Shards are self-describing (a file carries its tensor shapes) and every compute request already carries the model configuration, so workers are
+  not tied to one shape. What is fixed today is the master's copy of the configuration, `shard_names()`, the trainer's plan and the KV-cache layout.
+- The test is simple and strict: grow, then compare the logits with the old model bit for bit (depth, MLP, heads) or to 1e-6 (`d_model`), then
+  continue training and check that the loss continues from the same value.
+
+**What to decide early so growth stays cheap**: a fixed head size (say 64), so growth adds heads and never changes the attention kernels; a fixed
+tokenizer (bytes today; a larger vocabulary would add embedding rows); a position scheme that does not cap the context (RoPE instead of absolute
+embeddings); shard names that do not encode position (a layer list in the configuration, so a block can be inserted in the middle); and a
+versioned architecture (an *architecture epoch* next to the weight version) in the master's replicated state.
+
+**Which growth fits a swarm.** Storage grows with the number of disks that join, compute with the number of CPUs, and volunteer swarms have far more
+of the first. Dense growth (deeper, wider) raises the compute per token as well; **mixture of experts adds parameters without adding per-token
+compute**, so it is the axis for "more disks arrived". A sensible path: start with a small dense model (cheap, trains from scratch, and a small
+model is also cheaper early in training), grow depth and MLP width in steps as compute allows (e.g. when tokens seen per parameter passes a target
+of about 20, or the loss plateaus while resources are idle), and add expert layers for capacity-only growth. The leader can propose a growth step from
+`/status` facts it already has (usable capacity against model size, idle nodes, loss history); it becomes a new architecture epoch.
+
+Growing from scratch also needs **data that arrives continuously**: the corpus has to live in the swarm as replicated shards like the weights
+(a data shard is just another shard), and every training worker has to sample from it deterministically (the batch is already a pure function of
+seed and step).
+
+## Fair use: a usage budget per node (design, not built)
+Anyone who connects a node should be able to use the swarm's model for their own purposes, and **how much** should follow from **how much the node
+gives**. Because the network's capacity is measurable, it can be divided: each node gets a budget of LLM tokens (prompt + generated) per unit of
+time that is its share of what the whole swarm can serve. (Called a *budget* here, not "token bucket", to keep it apart from LLM tokens.)
+
+- **Capacity C** = what the serving side can sustain, in tokens per second at the current model size and an acceptable latency. The master already
+  records tokens per second over time, hops per second and the worker compute per hop, and each heartbeat reports threads, cores and load; what is
+  missing is a short benchmark when a node joins (GFLOP/s, memory bandwidth), and the observed peak throughput to calibrate the estimate. With train/serve
+  pools, C counts the serving pool only. A bigger model costs more per token, so C in tokens shrinks when the model grows (unless compute grows with it).
+- **A part of the swarm's compute is reserved for training, so the budgets must add up to *less* than what the swarm can do.** Let K be the compute of
+  the whole swarm and `f_train` the fraction reserved for training (a knob on the leader: high while the model is young, lower later, and bounded so
+  that serving always keeps a floor). The serving capacity is then `C = (1 - f_train) * K`, and everything below - shares, welcome budgets, the guest
+  reserve - is carved out of C, never out of K. Seen from one node it is a tax: a fraction `f_train` of what it contributes goes into training the
+  shared model that everybody then uses, and the rest becomes its entitlement. Both sides are work-conserving: idle serving capacity flows to
+  training (training is elastic and yields at a step boundary when requests arrive), and a pause in training lets the best-effort class use
+  its share. With the train/serve pool split the reserve is simply a set of nodes (assigned until their verified compute adds up to about
+  `f_train * K`); on a pool that both trains and serves it is a scheduling weight for training steps.
+- **Contribution w_i** = the node's *verified* work, averaged over a window (a decaying average, in the spirit of BOINC's recent average credit): compute
+  actually delivered, plus weights for storage held (per replica, since the model has to live somewhere), RAM and bandwidth. The weights are knobs on
+  the leader. A storage-only volunteer with a big disk and a weak CPU still earns a share.
+- **Share and budget**: `share_i = w_i / sum(w)`; entitlement `r_i = share_i * C * (1 - guest reserve)` tokens per second, as a budget that refills at
+  `r_i` and may accumulate up to a cap (say a day's worth) so a node can burst. A small part of C (the guest reserve) belongs to guests and new nodes.
+- **Guaranteed share, not a hard wall.** While the swarm is not saturated, a node may use more than its entitlement at low priority (idle capacity is
+  wasted otherwise); when it is contended, requests are admitted by weighted fair queueing with the budgets as weights. A node over budget gets
+  `429` with `retry-after` and rate-limit headers, which Claude Code and the SDKs already know how to back off on.
+- **New nodes**: a small welcome budget so the node can try the model at once; its share then grows with verified contribution. This is also the
+  answer to cheap identities: a random ID costs nothing, so an ID's share must come from verified work, never from the ID itself.
+- **Verification is cheap here.** The numerics contract makes a hop's result bit-identical on every honest node of the same instruction set, so the
+  leader can re-run a sample of hops on a second replica and compare bits: a node that claims work it did not do, or computes wrongly, is caught
+  by a mismatch. Audits are the basis for crediting work from machines nobody controls.
+- **Where it is enforced**: at the entry (the leader today, any gateway later), which needs to know *who* is asking: the node's identity, hence
+  authenticated requests (the ID as a public-key hash, the key signs; see the security items). Gateways would hold short leases of a node's budget
+  so the leader is not asked per request. Balances are slow state, replicated to the followers every few seconds; after a leader change a few seconds
+  of usage may be forgiven or counted twice, which is fine. Who may *train* is a separate, privileged question (see the next section of the design
+  on privileges): using the current model is open to every contributing node.
+- **Visible**: `/status` and the dashboard would show per node its share, entitlement, used and remaining; responses carry the remaining budget.
+- **Alternatives** considered: a credit ledger (earn by serving, spend by using, saved over time) is more flexible but needs a trusted, replicated
+  ledger and invites inflation tricks, so start with shares; a flat limit per node is simpler but ignores contribution, which is the point.
+- **Open choices**: tokens or compute units as the currency (prompt tokens are cheaper to compute than generated ones; a cost per token that
+  depends on the model size and context keeps it honest), the averaging window, the size of the welcome budget and of the guest reserve, the
+  weights for storage versus compute, and per-subnet limits against many cheap nodes.
+
 ## What breaks at scale (thousands of nodes, TB disks) - not built
 1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
    loop, per-shard tables. Needs delta heartbeats, sharded + replicated coordination, deterministic placement (hash/CRUSH-style),
@@ -288,7 +396,7 @@ Overwriting weights over and over wears SSDs, so the working state of training b
 2. Train and serve at the same time (published epochs, separate replica pools); RAM-resident training state with periodic snapshots and a write budget (before any large model is trained across workers).
 3. Volunteer workers: one-line join and random persistent identity are built; next: LAN beacon, zero-argument start, outbound-only connections, a portable binary with CPU dispatch.
 4. No fixed master (elected leader, gateways anywhere), then scale-out control plane, failure domains, rebalancing, checksums.
-5. Sub-layer sharding and sparse (MoE) models.
-6. Security and WAN transport; dedicated-hardware workers.
+5. Growth: function-preserving depth / MLP / head growth (bit-exact), then sub-layer sharding and sparse (MoE) models for capacity-only growth.
+6. Privileges (using the model open to all contributing nodes; training, pushing and administration need an owner credential), a fair-use budget per node, then security and WAN transport; dedicated-hardware workers.
 
 The file signature inside weight files still reads "TINYLLM1" (the project's original name) so existing files stay readable.
