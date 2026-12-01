@@ -109,6 +109,12 @@ Simulation on one shared 144-core machine; absolute numbers are not representati
   memory-bandwidth bound (~20 GB/s per thread, ~85 GB/s on 8).
 - Serving an 8-layer d=128 model: cluster ~650 tok/s, single process ~1,900; one pipeline hop 0.25 ms of which 0.11 ms is worker
   compute. Training the 234k-parameter model: ~10,000 tok/s.
+- Single-process training of a 4.9M-parameter model (d=256, 6 layers, 8 heads, ctx 256, batch 8, 16 threads): **1,284 -> 10,819 tok/s** (8.4x)
+  after a profile-driven pass; the loss curve is unchanged to the printed digits and the trained weights are identical for any number of
+  threads (`tests/determinism_demo.sh`). Where the 1,284 tok/s went: attention backward 44% of a step (serial inner loops, 8 of 16 threads),
+  transposed operand copies in the GEMM wrappers 22%, scalar GELU a third of the forward+backward elementwise time, fresh multi-MB
+  activation allocations that page-fault and serialise the pool, then Adam / RMSNorm / residuals on one thread. Single-thread speed is 1,890
+  tok/s, so 16 threads give 5.7x. What is left per step is mostly GEMM time (about 35% at ~40% of peak) and attention (about 20%).
 - Killing a worker in the middle of a 3,000-token generation gives byte-identical output (one recovery).
 - `push`: the cluster answers exactly like the trained local model, also after killing a worker and after a full restart.
 - Dynamic RAM split (100 MB quota, 12-layer d=512): weight capacity 87.5 MB idle (a fixed 3/4 split would give 62.5), 37.7 MB with 24
@@ -128,6 +134,67 @@ Simulation on one shared 144-core machine; absolute numbers are not representati
   aggregate (batches run in lockstep and lose the free overlap between workers); disk-bound: identical (concurrent sessions
   already share each disk load through the RAM cache). It only engages when a hop costs >= 0.6 ms of worker compute.
 
+## Training and serving at the same time - design, not built
+Today they exclude each other: `dtrain` puts the master into maintenance (HTTP 503) because a step rewrites the shards one after another, so a
+request that ran through the pipeline at that moment would pass layers of two different versions, and every KV cache computed on the old
+weights would be wrong. The idea is to use the redundancy instead: **part of the pool trains while the other part serves a frozen snapshot, and
+finished training results are published to the serving part.**
+
+- **Two replica roles per shard.** A *serve* replica holds weights only (W bytes) and never changes within an epoch. A *train* replica holds the
+  working weights plus the Adam state (3W bytes: weights, m, v). Placement keeps R_serve copies and R_train copies on distinct nodes, each role
+  repaired within its own pool by the same reconciler. A node can change role (drop the optimizer state / fetch it).
+- **Epoch** = a published model version: every shard at the same optimizer step. Training already produces these at step boundaries
+  (`find_start` detects a torn commit), so the trainer only has to say "step S is committed and consistent: publish".
+- **Publish.** The master numbers the epoch; serve replicas `FETCH` the weights-only image of each shard (peer to peer; a replica that already
+  has the new epoch seeds the others, so the training pool is not the bottleneck) and stage it next to the live one. Nothing is routed to it yet.
+- **Switch.** Only when every shard has R_serve fresh copies of epoch E does the master route *new* sessions to E. A session is pinned to the
+  epoch it started on (its KV cache is only valid there); sessions in flight finish on E-1, then E-1's files are deleted. A worker therefore holds
+  two epochs only transiently, and serving never pauses.
+- **Gate.** The trainer evaluates the candidate epoch on validation data before publishing (every N steps, or only when it improved), so a run
+  that diverges never reaches users; rolling back means re-publishing an older epoch that is still kept.
+- **Failures stay in their pool.** Losing training nodes does not touch serving and the other way round. Training can also stop and restart
+  freely.
+- **Visible staleness.** `/status` shows the training step and the served epoch; answers can carry the epoch they were computed from, so a
+  test can check "answer == local model at that epoch".
+
+Cost, honestly. 2 serve + 2 train copies is "4x redundancy" in copies, but in bytes it is 2W + 2 x 3W = **8W** against 2W today, because train
+replicas carry the optimizer state. Cheaper variants: one train replica plus a periodic checkpoint (5W), or optimizer state on the primary train
+replica only (6W; losing it restarts Adam's moments from zero, a hiccup rather than a loss). On a capacity-bound cluster that is the price of
+never pausing, so `(R_serve, R_train)` is a policy knob, and a cluster can run all-serve and flip nodes to training when a run starts.
+
+The second train copy is not wasted: with R_train = 2 the two replicas can be **data-parallel workers** (roadmap item 1), each taking part of the
+batch, with the gradients reduced in a fixed order so the result never depends on timing.
+
+How it would be tested (all on one machine, where the pools share cores, so it shows correctness, not the speed benefit): (1) while training
+runs, a poller sends requests continuously; none gets a 503 and every answer equals the local model at the epoch the answer names, never a
+mixture; (2) a train node and a serve node are killed in the middle of a publish; serving is unaffected and the publish completes; (3) the last
+epoch's weights are identical to single-process training.
+
+## The volunteer worker (SETI@home style) - design, partly built
+Target: someone installs the worker and runs
+`swarmllm worker --master HOST[:PORT] --disk 500G --ram 16G --threads 8`
+and that is all. The master has every knob and tells the worker the rest when it connects (model shape, which shards, cache policy, batching,
+heartbeat rate).
+
+- **Identity is a random 128-bit ID**, generated on the first start and stored in the worker's data directory (a restart keeps the identity and
+  therefore its shards). There is no name to choose; the dashboard shows a short prefix, and the master can attach a label to an ID. Later the ID
+  can be the hash of a public key the worker generates on first start: the worker signs its hello, so the same value is also its login and nobody
+  can impersonate it.
+- **Automatic**: data directory (`~/.swarmllm/<id prefix>`), listen port (the OS picks, the worker advertises it), advertised address (the one the
+  OS used to reach the master), reconnect with backoff, resuming with the shards already on disk, low CPU priority so a volunteer's machine stays
+  responsive, a free-space floor so the quota can never fill the disk, and a clear refusal when a quota is too small to be useful. The master
+  prints the exact join command (with its own address) when it starts.
+- **Built today**: quotas for disk (`--quota`) and RAM (`--ram`), `--threads`, automatic heartbeats and re-registration. **Not yet**: the worker
+  still needs `--dir`, `--port` and `--name`; the ID is not random-and-persisted; the master does not print the join command.
+- **The real obstacle is reachability.** Today the master dials the workers (and workers dial each other for replication and pipeline hops), so a
+  worker must be reachable. That works on a LAN and fails behind a home router. The fix is *outbound-only workers*: the worker keeps one
+  outgoing connection to the master and all requests to it ride that connection; worker-to-worker copies go direct when both ends are
+  reachable and through a relay (a reachable worker, or the master) otherwise; the master classifies nodes with a connect-back probe. This is
+  the next big step, and needs a real multi-machine test.
+- **Also needed for volunteers** (shelved, in this order): admission (a join token inside one "join link", so it is still one argument),
+  placement that accounts for uptime (volunteers disappear every day: R = 2 is too thin, erasure coding for cold shards), auto-update and
+  running as a service, and verifying results from machines nobody controls (redundant compute).
+
 ## What breaks at scale (thousands of nodes, TB disks) - not built
 1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
    loop, per-shard tables. Needs delta heartbeats, sharded + replicated coordination, deterministic placement (hash/CRUSH-style),
@@ -142,9 +209,11 @@ Simulation on one shared 144-core machine; absolute numbers are not representati
 6. **Training** at scale: built for the small model (see above). Missing: data parallelism across replicas, asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
 
 ## Roadmap
-1. Make distributed training scale: data parallelism across replicas, fewer round trips per step, asynchronous variants for slow links, checkpoints.
-2. Scale-out control plane, failure domains, rebalancing, checksums.
-3. Sub-layer sharding and sparse (MoE) models.
-4. Security and WAN transport; dedicated-hardware workers.
+1. Make distributed training scale: data parallelism across replicas, fewer round trips per step (micro-batch pipelining, worker-to-worker activations), asynchronous variants for slow links, checkpoints.
+2. Train and serve at the same time (published epochs, separate replica pools).
+3. Volunteer workers: one-line join, random persistent identity, outbound-only connections.
+4. Scale-out control plane, failure domains, rebalancing, checksums.
+5. Sub-layer sharding and sparse (MoE) models.
+6. Security and WAN transport; dedicated-hardware workers.
 
 The file signature inside weight files still reads "TINYLLM1" (the project's original name) so existing files stay readable.
