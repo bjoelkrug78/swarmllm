@@ -1,2 +1,249 @@
 # swarmllm
-Distributed LLM for training and inference
+
+A language model that is stored, served and trained by a **swarm of machines** instead of one big computer. The model is cut
+into pieces ("shards"), every piece is kept on several machines, and a request flows through the machines like an assembly line.
+Machines can join and leave while it runs; the swarm repairs itself. Everything is written from scratch in C++20 - no ML frameworks,
+no pretrained weights, no dependencies beyond the standard library and POSIX.
+
+> **Status: experimental research prototype.** The model is a tiny byte-level transformer, so do not expect useful answers yet;
+> the point is the distributed system around it. Goal: thousands of machines with terabytes of disk training and serving one giant
+> model together. See [docs/DESIGN.md](docs/DESIGN.md) for the design, measurements and what is still missing.
+
+| | state |
+|---|---|
+| distributed inference (pipeline over workers, KV cache, failover mid-request) | works |
+| replicated storage, self-healing, joining/leaving nodes, per-worker disk and RAM quotas | works |
+| load a trained model into the running swarm (`push`) | works |
+| monitoring: terminal view, browser dashboard, JSON | works |
+| API compatible with Anthropic Messages / OpenAI chat (e.g. for Claude Code) | works |
+| distributed training (pipeline forward/backward over the workers, optimizer state replicated, atomic updates) | works on the small model: bit-identical to single-machine training, survives a killed worker and a killed trainer |
+| sparse/giant models (mixture of experts), thousands of nodes, data-parallel training, authentication/encryption | not yet |
+
+## Contents
+[Build](#build) | [Quick start](#quick-start-a-swarm-on-one-machine) | [Several machines](#running-on-several-machines) |
+[Adding and removing workers](#adding-and-removing-workers) | [Training](#training) |
+[Using the API](#using-the-api) | [Monitoring](#monitoring) | [Screenshots](#screenshots) | [Command reference](#command-reference) | [Quotas](#quotas) |
+[Tests](#tests) | [Troubleshooting](#troubleshooting) | [Security](#security) | [Layout](#project-layout)
+
+## Build
+Requirements: Linux x86-64, CMake >= 3.20, a C++20 compiler (developed with **clang 20**; GCC 8 is too old, newer GCC is untested),
+`curl` and `python3` for the examples and tests. An AVX-512 CPU makes it faster but is not required.
+
+    git clone https://github.com/bjoelkrug78/swarmllm.git && cd swarmllm
+    CXX=clang++ cmake -S . -B build
+    cmake --build build -j
+    ./build/test_basic && ./build/test_model        # quick self-checks, a few seconds
+
+This produces one program, `build/swarmllm`, which is the master, the worker and the command-line tool. The build tunes for the machine
+it runs on (`-march=native`): **build on every machine that will run it**, or pass `-DSWARM_NATIVE=OFF` for a portable (slower) binary.
+
+## Quick start: a swarm on one machine
+A whole swarm - one master and four workers, each worker with its own directory standing in for its own disk - in a few commands:
+
+    scripts/local-cluster.sh up 4          # creates the cluster definition, starts the master and 4 workers
+    scripts/local-cluster.sh watch         # live view (Ctrl-C to leave); or open http://127.0.0.1:7080/ui in a browser
+    curl -s localhost:7080/v1/messages -d '{"max_tokens":60,"messages":[{"role":"user","content":"Hello"}]}'
+    scripts/local-cluster.sh down          # stop everything (data stays in ./swarm-local)
+
+The answer is gibberish because a fresh swarm holds randomly initialised weights; see
+[Training](#training). The same thing by hand, which is also exactly what you do on separate machines:
+
+    # 1. define the cluster once (model size, replication, a name). Creates the master's state directory.
+    ./build/swarmllm cluster-init --dir /tmp/swarm/master --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --cluster-name demo
+    # 2. start the master (leave it running)
+    ./build/swarmllm master --dir /tmp/swarm/master --port 7000 --http 7080
+    # 3. start workers, each with its own directory, unique name and port (leave them running)
+    ./build/swarmllm worker --name w01 --dir /tmp/swarm/w01 --port 7101 --master 127.0.0.1:7000 --quota 2G --ram 512M
+    ./build/swarmllm worker --name w02 --dir /tmp/swarm/w02 --port 7102 --master 127.0.0.1:7000 --quota 2G --ram 512M
+    ./build/swarmllm worker --name w03 --dir /tmp/swarm/w03 --port 7103 --master 127.0.0.1:7000 --quota 2G --ram 512M
+    # 4. look at it
+    ./build/swarmllm ctl 127.0.0.1:7080 status
+
+What happens: each worker registers with the master by name and starts sending a heartbeat every second. As soon as a worker is up the
+master asks it to create the model's shards and then copies every shard to a second worker (replication 2). When the health line
+says `GREEN`, every shard exists on 2 different workers and requests are served.
+
+## Running on several machines
+    clients / dashboard / ctl / push ---HTTP :7080---> MASTER <---TCP :7000--- every worker (heartbeat)
+                                                        |  ^
+                                                        v  |       workers also talk to each other
+                                    every worker  (its own port, e.g. :7101)   (to copy shards)
+
+Every machine needs the `swarmllm` binary (build it there). **Master machine** (say `10.0.0.1`):
+
+    ./build/swarmllm cluster-init --dir /data/swarm/master --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --cluster-name prod
+    ./build/swarmllm master --dir /data/swarm/master --host 0.0.0.0 --port 7000 --http 7080
+
+**Each worker machine** (say `10.0.0.11`, `10.0.0.12`, ...), with a directory on the disk you want to contribute:
+
+    ./build/swarmllm worker --name nodeA --dir /data/swarm/disk --host 10.0.0.11 --port 7101 --master 10.0.0.1:7000 \
+                            --quota 500G --ram 16G --threads 16 --force-quota
+
+- `--host` on a worker is the address **other machines use to reach this worker** (the master and the other workers connect to it).
+  It is also the address the worker listens on. Do not use `0.0.0.0` or leave the default (`127.0.0.1`) on a real network.
+- `--master` is the master's address and *control* port.
+- `--name` must be unique among live workers (a second live worker with the same name is refused).
+- `--force-quota` is needed for `--quota` above 8G or `--ram` above 1G (see [Quotas](#quotas)).
+- Network: open the master's two ports (7000, 7080) and every worker's port between the machines (workers need to reach each other
+  and the master needs to reach every worker). The machine on which you run `swarmllm push` must reach the workers' ports as well.
+- The master's `--host` controls where it listens: the default `127.0.0.1` accepts local connections only; `0.0.0.0` listens on all
+  interfaces, or give one interface address. **There is no authentication or encryption - read [Security](#security).**
+
+Check from anywhere that can reach the master: `./build/swarmllm ctl 10.0.0.1:7080 status`, or open `http://10.0.0.1:7080/ui`.
+
+## Adding and removing workers
+- **Add**: start another `swarmllm worker ...` with a new `--name`, its own `--dir` and port. It registers within a second and the
+  master starts putting shards on it (preferring nodes with the most free quota). With fewer workers than the replication factor the
+  cluster stays yellow (shards readable but not fully replicated); you need at least as many workers as copies.
+- **Remove / crash**: stop the process. After ~4 seconds without heartbeats the master calls it `dead` and rebuilds the missing
+  copies on the remaining workers (peer to peer). There is no graceful "drain" command yet: to retire a node safely, add its
+  replacement first, wait for `GREEN`, then stop the old one.
+- **Restart**: start a worker again with the **same name and directory** and it rejoins with the shards it still has (stale copies
+  are refreshed or dropped). The master restarts the same way: same `--dir`, it picks up its state and re-learns the nodes from heartbeats.
+- **Change redundancy live**: `./build/swarmllm ctl HOST:7080 replication 3` (copies are added or dropped in the background).
+
+`scripts/local-cluster.sh add [NAME]` does the "add" step on a local test cluster.
+
+## Training
+There are two ways, and they give **the same result bit for bit** (the tests check this).
+
+**1. On one machine, then deploy.** Train a local model and push it into the running swarm:
+
+    # a local model with the SAME dimensions as the cluster (push refuses a mismatch)
+    ./build/swarmllm init  /tmp/swarm/local --nodes 1 --d 128 --heads 4 --layers 8 --ctx 128 --seed 1
+    ./build/swarmllm train /tmp/swarm/local --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
+    ./build/swarmllm sample /tmp/swarm/local --prompt "The " --n 200            # try it locally
+    ./build/swarmllm push  /tmp/swarm/local --master 127.0.0.1:7080            # deploy to the running swarm
+
+**2. Across the swarm.** The workers do the forward and backward passes on the shards they hold:
+
+    ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
+    ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory
+
+`corpus.txt` is any text file (the model is byte-level: no tokenizer, 256 symbols) of at least 4 x (ctx+1) bytes. Notes:
+- The master keeps the model **out of service while it trains** (the dashboard badge says MAINTENANCE, API requests get HTTP 503) and brings it
+  back when the run ends. `--steps` is the length of the whole run (the learning-rate schedule covers it); `--stop-after N` pauses after step N.
+- **Resuming**: run the same command again. Every shard's optimizer state records the step it was left at, so training continues there, also
+  after a crash of the trainer or of the whole swarm. A worker that dies mid-step makes the trainer redo that step on the remaining workers.
+- Each worker needs room for the weights, the optimizer state (2x the weights) and, briefly, a staged copy of the next version. The optimizer
+  state travels with the shard to every replica, so repairs and failover keep it.
+- It is slow compared with training on one machine (every step crosses the network several times), which does not matter for the goal of
+  scale and robustness. Progress is shown in `ctl status`, in `ctl watch` and in the dashboard (step, loss curve, gradient norm).
+- `push` writes the new weights to every worker holding a copy as a new version while the master briefly refuses requests (HTTP 503); it resumes
+  only when all shards are consistent. Weights survive restarts of the whole swarm. `swarmllm sum DIR` prints a fingerprint of a model's
+  weights and `swarmllm diff DIR_A DIR_B` compares two models element by element.
+
+## Using the API
+The master's HTTP port serves an Anthropic-compatible and an OpenAI-compatible API (the model is a base model: messages are
+formatted as `User: ...` / `Assistant:` text).
+
+    # Anthropic Messages API (add "stream": true for server-sent events)
+    curl -s localhost:7080/v1/messages -H 'content-type: application/json' \
+         -d '{"max_tokens":100,"temperature":0.8,"messages":[{"role":"user","content":"Hello"}]}'
+    # OpenAI chat completions
+    curl -s localhost:7080/v1/chat/completions -d '{"max_tokens":100,"messages":[{"role":"user","content":"Hello"}]}'
+    # also: GET /v1/models, POST /v1/messages/count_tokens, GET /status, GET /health
+
+To point Claude Code at it: `ANTHROPIC_BASE_URL=http://127.0.0.1:7080 ANTHROPIC_AUTH_TOKEN=x ANTHROPIC_MODEL=swarmllm-0 claude`
+(the model name is set by `master --name`). The interface works; the tiny model will not be a useful coding agent.
+
+## Monitoring
+- `swarmllm ctl HOST:7080 status` - one-shot text view; `... watch` refreshes every second. Shows the master (name, uptime, load), network
+  totals (nodes, machines, threads, disk quota used/total, RAM quota, free space on the nodes' disks, how full the swarm is), every node
+  (state, disk and RAM use against quota, RAM hit rate, sessions, CPU load, shards), the pipeline route, latency, running and recent
+  requests, and the health of every shard.
+- `http://HOST:7080/ui` - the same as a browser dashboard with a prompt box.
+- `GET http://HOST:7080/status` - everything as JSON; `swarmllm ctl HOST:7080 health` prints `green`, `yellow` or `red`.
+  Health: green = every shard has the configured number of fresh copies; yellow = readable but degraded; red = a shard has no live copy.
+
+## Screenshots
+Taken from a real run (one master, five workers, small model); `scripts/make-screenshots.sh` makes them again.
+
+**Serving under load** - four clients at once, about 1,600 tokens per second in total:
+
+![dashboard while serving](docs/screenshots/dashboard-serving.png)
+
+**Terminal view** (`swarmllm ctl HOST:7080 status`):
+
+![terminal status](docs/screenshots/terminal-status.png)
+
+<details><summary>Distributed training in progress, and a worker that was killed</summary>
+
+![dashboard during training](docs/screenshots/dashboard-training.png)
+
+![dashboard after a worker died](docs/screenshots/dashboard-worker-failure.png)
+</details>
+
+## Command reference
+`swarmllm` takes a command first. Sizes accept `K M G T` (decimal: `1G` = 10^9 bytes).
+
+| command | purpose and options (defaults in brackets) |
+|---|---|
+| `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm`. Writes the master's state. The model dimensions are fixed here. `--heads` must divide `--d`. |
+| `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
+| `worker` | `--name w` `--dir D` `--host 127.0.0.1` `--port 7101` `--master 127.0.0.1:7000` `--quota 8G` `--ram 1G` `--threads 2` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
+| `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
+| `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
+| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` - train across the swarm; run again to resume |
+| `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
+| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--stop-after N` `--threads N` |
+| `sample DIR` | `--prompt "The "` `--n 200` `--temp 0.8` |
+| `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
+| `status DIR` | show a local model directory |
+| `sum DIR` / `diff A B` | fingerprint of a model's weights / element-by-element comparison of two models |
+
+## Quotas
+Every worker has two budgets: **disk** (`--quota`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
+split dynamically - KV may use at most `--kv-max` of it). The defaults (8 GB disk, 1 GB RAM) are deliberately small *caps*: a bigger value
+is clamped to the cap with a warning unless you add `--force-quota`. A worker never stores or caches more than its quotas; the master
+only places shards where they fit. The model needs `size x replication` bytes of total quota, shared across the workers.
+
+## Tests
+`build/test_basic` and `build/test_model` are unit tests (kernels, gradients, KV cache, batching, UTF-8). The scripts in `tests/` start
+real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, write under `/tmp`, and need `python3` and `curl`; do not
+run them next to a real swarm on the same ports):
+
+| script | what it checks |
+|---|---|
+| `tests/dtrain_demo.sh` | distributed training equals single-machine training bit for bit (loss curve and a fingerprint of all weights); every replica identical incl. optimizer state; also with a worker killed mid-training and with the trainer killed and restarted |
+| `tests/pipeline_demo.sh` | the swarm answers exactly like one process; a worker is killed in the middle of a 3,000-token generation and the answer is unchanged |
+| `tests/cluster_demo.sh` | 1 master + 10 workers: kill workers, watch self-healing, restart one, change the replication factor live |
+| `tests/import_demo.sh` | train locally, `push`, identical answers; maintenance gate; worker kill; full restart |
+| `tests/ramsplit_demo.sh` | dynamic RAM split under 8 and 24 concurrent sessions, quota never exceeded |
+| `tests/tier_demo.sh` | RAM tier versus disk tier on a 455 MB model (about 2 minutes, ~1 GB under `/tmp`) |
+| `tests/batch_demo.sh` | continuous batching (opt-in): correctness and throughput |
+
+## Troubleshooting
+- **`pipeline unavailable: no live node holds a fresh copy of shard ...`** - not enough live workers, or the shards are not created/replicated yet.
+  Check `ctl ... status`: wait for `GREEN`, or start more workers (you need at least as many as the replication factor).
+- **A worker shows address `127.0.0.1` and requests fail** - you forgot `--host <its real address>` on a multi-machine setup.
+- **`master refused: name '...' is already in use`** - another live worker already registered that `--name`.
+- **HTTP 503 `model update in progress`** - a `push` or a training run is in progress (or was interrupted). It clears when the run ends. After a
+  crash, run the same `dtrain` command again (it resumes and finishes cleanly), or run `push` again.
+- **`training stopped: ...`** - the trainer gave up after its retries (for example too few live workers). The model is consistent at the last
+  committed step; fix the cause and run the same `dtrain` command again.
+- **`cannot start: shards are at different optimizer steps`** - a previous run was killed in the very middle of its commit and the staged
+  update is gone. Restore a saved model with `push` (see `pull`) and train again.
+- **`quota exceeded`** - raise `--quota` (add `--force-quota` above 8G) or add workers; the model needs `size x replication` in total.
+- **`bind/listen` or `Address already in use`** - another process uses that port; choose different `--port` / `--http` values.
+- **`model config mismatch` on push** - the local model's dimensions differ from the cluster's; recreate one of them with the same `--d --layers --heads --ctx --ff`.
+
+## Security
+**There is no authentication and no encryption** on the master's API, the control port or the worker ports; anyone who can reach a
+port can read the model, replace its weights or stop the service. By default everything listens on `127.0.0.1` only. Use a trusted private
+network, a VPN or SSH tunnels, firewall the ports, and never expose them to the internet in this state.
+
+## Project layout
+    src/            header-only implementation
+      model.hpp       transformer, forward/backward, KV cache, AdamW        gemm.hpp / parallel.hpp   AVX-512 kernels, thread pool
+      master.hpp      registry, placement, self-healing, routing, status    worker.hpp                shards, sessions, quotas, compute
+      ramtier.hpp     RAM tier (eviction policy, prefetch)                  weight_store.hpp          shard file format
+      server.hpp      HTTP API (Anthropic + OpenAI)   dashboard.hpp  /ui   net.hpp, json.hpp         networking, JSON
+    tools/main.cpp  the `swarmllm` command-line program
+    tests/          unit tests and cluster scenario scripts
+    scripts/        local-cluster.sh (a swarm on one machine)
+    docs/DESIGN.md  design, measurements, roadmap
+
+## License
+MIT. See [LICENSE](LICENSE).

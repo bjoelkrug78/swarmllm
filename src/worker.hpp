@@ -1,0 +1,492 @@
+// Worker node. Two storage tiers, each with its own byte quota:
+//   DISK (--quota, default 8 GB): the shard files in <dir>/shards (the complete set this node holds)
+//   RAM  (--ram,   default 1 GB): shard weights resident for compute (ShardCache, evicted/prefetched
+//         under that budget) + per-session KV caches. 3/4 of the RAM quota (minus a small scratch
+//         reserve) is for weights, 1/4 for KV caches.
+// It heartbeats (HELLO + shard inventory + tier stats) to the master every second.
+// Commands: PING | INIT | GET | PUT | FETCH | DROP | RUN | END
+//   RUN <sid> <pos> <n> <cfg..> <shard,shard,..> : run a chain of shards on n new positions starting
+//   at position `pos` of session `sid`, using/extending that session's KV cache for these layers.
+//   pos=0 (re)starts the session; a pos beyond what this node has cached answers "ERR nocache <len>".
+//   First shard "emb": payload = n int32 tokens, else n*d floats. Last shard "head": reply = logits
+//   of the last position, else n*d floats.
+#pragma once
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <algorithm>
+#include <map>
+#include <numeric>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include "net.hpp"
+#include "ramtier.hpp"
+#include "shards.hpp"
+
+namespace swarm {
+namespace fs = std::filesystem;
+
+struct WorkerOpts {
+  std::string name = "w", dir, host = "127.0.0.1", master_host = "127.0.0.1";
+  int port = 7101, master_port = 7000, threads = 1;
+  size_t disk_quota = 0, ram_quota = 0;   // bytes; 0 = unlimited
+  double kv_frac = 0.5;   // KV caches may use at most this share of the RAM quota
+  ShardCache::Policy policy = ShardCache::Policy::Scan; bool prefetch = false;   // look-ahead prefetch: opt-in (see README: no gain when IO-bound)
+};
+
+class Worker {
+ public:
+  explicit Worker(WorkerOpts o)
+      : o_(std::move(o)), reserve_(o_.ram_quota ? std::min<size_t>(64u << 20, o_.ram_quota / 8) : 0), kv_max_(o_.ram_quota ? (size_t)(o_.ram_quota * o_.kv_frac) : 0),
+        cache_([this](const std::string& s) { return path(s, ".bin"); }, [this] { return weight_cap(); }, o_.policy, o_.prefetch) {}
+
+  void run() {
+    fs::create_directories(o_.dir + "/shards");
+    for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
+    int ls = net::listen_on(o_.host, o_.port);
+    if (ls < 0) { perror("worker listen"); exit(1); }
+    printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", o_.name.c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
+           fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
+    fflush(stdout);
+    std::thread([this] { for (;;) { hello(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
+  }
+
+ private:
+  struct Sess { std::mutex m; std::vector<KVLayer> layers; double last = 0; size_t bytes = 0; };
+  WorkerOpts o_; size_t reserve_, kv_max_; ShardCache cache_;
+  std::mutex mu_;   // disk operations
+  std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
+
+  static std::string fmt(size_t b) { if (!b) return "unlimited"; char t[32]; snprintf(t, 32, b >= (1u << 30) ? "%.1f GiB" : "%.0f MiB", b >= (1u << 30) ? b / 1073741824.0 : b / 1048576.0); return t; }
+  // The weight cache gets whatever the quota leaves after the KV caches and a scratch reserve: it shrinks
+  // as sessions allocate KV and grows back when they end.
+  size_t weight_cap_for(size_t kv) const { if (!o_.ram_quota) return (size_t)1 << 62; return o_.ram_quota > reserve_ + kv ? o_.ram_quota - reserve_ - kv : 0; }
+  size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
+  static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  static size_t rss_bytes() { std::ifstream f("/proc/self/statm"); size_t a = 0, b = 0; f >> a >> b; return b * (size_t)sysconf(_SC_PAGESIZE); }
+  static void sync_drop(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; fdatasync(fd); posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }  // the disk tier must not secretly live in the page cache
+  static std::string read_nocache(const std::string& p) {
+    int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return {};
+    struct stat st; fstat(fd, &st); std::string d(st.st_size, '\0');
+    for (size_t o = 0; o < d.size();) { ssize_t n = pread(fd, &d[o], d.size() - o, o); if (n <= 0) { d.clear(); break; } o += n; }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); return d;
+  }
+
+  std::string path(const std::string& s, const char* ext) { return o_.dir + "/shards/" + s + ext; }
+  long version(const std::string& s) { std::ifstream f(path(s, ".ver")); long v; return (f >> v) ? v : -1; }
+  bool have(const std::string& s) { return version(s) >= 0 && fs::exists(path(s, ".bin")); }
+  size_t used(const std::string& except = "") {   // all files of all shards (weights, optimizer state, staged updates), except those of `except`
+    size_t t = 0;
+    for (auto& e : fs::directory_iterator(o_.dir + "/shards")) {
+      if (!e.is_regular_file() || e.path().extension() == ".ver") continue;
+      if (!except.empty() && e.path().filename().string().rfind(except + ".", 0) == 0) continue;
+      t += e.file_size();
+    }
+    return t;
+  }
+  std::string write_atomic(const std::string& p, const std::string& data) {
+    { std::ofstream f(p + ".tmp", std::ios::binary); f.write(data.data(), data.size()); if (!f) return "disk write failed"; }
+    sync_drop(p + ".tmp"); fs::rename(p + ".tmp", p); return "";
+  }
+  void write_ver(const std::string& s, long v) { { std::ofstream f(path(s, ".ver.tmp")); f << v << "\n"; } fs::rename(path(s, ".ver.tmp"), path(s, ".ver")); }
+
+  // ---- sessions / KV cache (counted against the RAM quota) ----
+  std::shared_ptr<Sess> get_session(uint64_t sid, const Config& cf) {
+    std::lock_guard<std::mutex> lk(smu_); auto& sp = sess_[sid];
+    if (!sp) { sp = std::make_shared<Sess>(); sp->layers.resize(cf.layers); }
+    sp->last = now_s(); return sp;
+  }
+  // Reserve `need` bytes of KV space for session s (caller holds smu_). KV is limited to a share of the RAM
+  // quota and the weight cache gives back what KV takes. "busy:" = other sessions are mid-step right now.
+  std::string try_reserve_kv_locked(const Sess& s, size_t need) {
+    if (!o_.ram_quota) { kv_bytes_ += need; return ""; }
+    while (kv_bytes_ + need > kv_max_) {   // KV share is full: drop the least recently used IDLE session (it is re-prefilled on demand)
+      auto victim = sess_.end();
+      for (auto it = sess_.begin(); it != sess_.end(); ++it) if (it->second.use_count() == 1 && it->second.get() != &s && (victim == sess_.end() || it->second->last < victim->second->last)) victim = it;
+      if (victim == sess_.end()) return "busy: KV cache budget exhausted (other sessions are mid-step)";
+      kv_bytes_ -= victim->second->bytes; sess_.erase(victim);
+    }
+    kv_bytes_ += need;
+    if (!cache_.shrink_to_fit()) { kv_bytes_ -= need; return "busy: cannot shrink the weight cache (resident shards are in use)"; }
+    return "";
+  }
+  std::string ensure_kv(Sess& s, int l, const Config& cf) {
+    if (!s.layers[l].k.empty()) return "";
+    size_t need = 2ull * cf.ctx * cf.d * sizeof(float); std::string err;
+    for (int attempt = 0; attempt < 200; attempt++) {   // space is only short while OTHER sessions are mid-step: wait up to ~1 s (backpressure) before failing
+      { std::lock_guard<std::mutex> lk(smu_); err = try_reserve_kv_locked(s, need); if (err.empty()) { s.bytes += need; break; } }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!err.empty()) return err;
+    s.layers[l].k.resize((size_t)cf.ctx * cf.d); s.layers[l].v.resize((size_t)cf.ctx * cf.d); return "";
+  }
+  void end_session(uint64_t sid) {
+    std::lock_guard<std::mutex> lk(smu_); auto it = sess_.find(sid);
+    if (it != sess_.end() && it->second.use_count() == 1) { kv_bytes_ -= it->second->bytes; sess_.erase(it); }
+  }
+  void expire_sessions(double ttl) {
+    std::lock_guard<std::mutex> lk(smu_); double t = now_s();
+    for (auto it = sess_.begin(); it != sess_.end();) {
+      if (it->second.use_count() == 1 && t - it->second->last > ttl) { kv_bytes_ -= it->second->bytes; it = sess_.erase(it); } else ++it;
+    }
+  }
+
+  std::string run(const Config& cf, uint64_t sid, int pos, int n, const std::string& list, const std::string& in, std::string& out) {
+    if (n < 1 || pos < 0 || pos + n > cf.ctx) return "bad position range";
+    std::vector<std::string> names; { std::istringstream ls(list); std::string t; while (std::getline(ls, t, ',')) if (!t.empty()) names.push_back(t); }
+    if (names.empty()) return "no shards";
+    const int d = cf.d, ring = cf.layers + 2;
+    std::shared_ptr<Sess> sp; std::unique_lock<std::mutex> sl;
+    if (sid) { sp = get_session(sid, cf); sl = std::unique_lock<std::mutex>(sp->m); }
+    KVLayer tmpkv;   // sid == 0: stateless call, throwaway cache
+    std::vector<float> x((size_t)n * d); size_t i = 0; std::string err;
+    if (names.size() > 1) cache_.prefetch(names[1], ring);
+    if (names[0] == "emb") {
+      if (in.size() != (size_t)n * 4) return "bad token payload";
+      std::vector<int32_t> tok(n); memcpy(tok.data(), in.data(), in.size());
+      for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range";
+      auto ls = cache_.acquire("emb", ring, err); if (!ls) return err;
+      embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), tok.data(), n, x.data(), pos); i = 1;
+    } else {
+      if (in.size() != (size_t)n * d * 4) return "bad activation payload";
+      memcpy(x.data(), in.data(), in.size());
+    }
+    for (; i < names.size(); i++) {
+      const std::string& nm = names[i];
+      if (i + 1 < names.size()) cache_.prefetch(names[i + 1], ring);   // overlap the next shard's disk read with this one's compute
+      auto ls = cache_.acquire(nm, ring, err); if (!ls) return err;
+      auto& ws = *ls.ws;
+      if (nm == "head") {
+        if (i + 1 != names.size()) return "head must be the last shard";
+        std::vector<float> lg(cf.vocab); head_last(cf, ws.data("final_norm"), ws.data("lm_head"), &x[(size_t)(n - 1) * d], lg.data());
+        out.assign((const char*)lg.data(), lg.size() * 4); return "";
+      }
+      if (nm.size() < 2 || nm[0] != 'l' || !isdigit((unsigned char)nm[1])) return "bad shard name " + nm;
+      int l = atoi(nm.c_str() + 1); if (l >= cf.layers) return "layer out of range";
+      KVLayer* kv = sp ? &sp->layers[l] : &tmpkv;
+      if (pos > kv->len) return "nocache " + std::to_string(kv->len);
+      if (sp) { err = ensure_kv(*sp, l, cf); if (!err.empty()) return err; }
+      LayerW w{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))};
+      layer_forward_kv(cf, w, x.data(), n, pos, *kv);
+    }
+    out.assign((const char*)x.data(), x.size() * 4); return "";
+  }
+
+
+  // RUNB: one pipeline hop for SEVERAL sessions at once (continuous batching). payload = B x {u64 sid, i32 pos,
+  // i32 n}, then the rows of all sequences back to back (int32 tokens if the first shard is "emb", else float
+  // activations). Reply = logits [B, vocab] (last position of each sequence) if the chain ends with "head",
+  // else the rows [sum n, d]. Each layer's weights are acquired ONCE for the whole batch.
+  std::string run_batch(const Config& cf, const std::string& list, int B, const std::string& in, std::string& out) {
+    struct Q { uint64_t sid; int32_t pos, n; };
+    static_assert(sizeof(Q) == 16, "batch table entry must be 16 bytes");
+    const size_t tab = (size_t)B * sizeof(Q);
+    if (B < 1 || in.size() < tab) return "bad batch payload";
+    std::vector<Q> q(B); memcpy(q.data(), in.data(), tab);
+    std::vector<int> row0(B + 1, 0);
+    for (int i = 0; i < B; i++) {
+      if (q[i].sid == 0 || q[i].n < 1 || q[i].pos < 0 || q[i].pos + q[i].n > cf.ctx) return "bad position range";
+      for (int j = 0; j < i; j++) if (q[j].sid == q[i].sid) return "duplicate session in batch";
+      row0[i + 1] = row0[i] + q[i].n;
+    }
+    const int total = row0[B], d = cf.d, ring = cf.layers + 2;
+    std::vector<std::string> names; { std::istringstream ls(list); std::string t; while (std::getline(ls, t, ',')) if (!t.empty()) names.push_back(t); }
+    if (names.empty()) return "no shards";
+    std::vector<std::shared_ptr<Sess>> ss(B); for (int i = 0; i < B; i++) ss[i] = get_session(q[i].sid, cf);
+    std::vector<int> ord(B); std::iota(ord.begin(), ord.end(), 0); std::sort(ord.begin(), ord.end(), [&](int a, int b) { return q[a].sid < q[b].sid; });
+    std::vector<std::unique_lock<std::mutex>> locks; for (int i : ord) locks.emplace_back(ss[i]->m);   // sid order: no deadlock between overlapping batches
+    std::vector<float> x((size_t)total * d); std::string err; size_t i = 0;
+    const char* rows = in.data() + tab; const size_t rowbytes = in.size() - tab;
+    if (names.size() > 1) cache_.prefetch(names[1], ring);
+    if (names[0] == "emb") {
+      if (rowbytes != (size_t)total * 4) return "bad token payload";
+      std::vector<int32_t> tok(total); memcpy(tok.data(), rows, rowbytes);
+      for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range";
+      auto ls = cache_.acquire("emb", ring, err); if (!ls) return err;
+      for (int k = 0; k < B; k++) embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[row0[k]], q[k].n, &x[(size_t)row0[k] * d], q[k].pos);
+      i = 1;
+    } else {
+      if (rowbytes != (size_t)total * d * 4) return "bad activation payload";
+      memcpy(x.data(), rows, rowbytes);
+    }
+    for (; i < names.size(); i++) {
+      const std::string& nm = names[i];
+      if (i + 1 < names.size()) cache_.prefetch(names[i + 1], ring);
+      auto ls = cache_.acquire(nm, ring, err); if (!ls) return err;
+      auto& ws = *ls.ws;
+      if (nm == "head") {
+        if (i + 1 != names.size()) return "head must be the last shard";
+        std::vector<float> last((size_t)B * d), lg((size_t)B * cf.vocab);
+        for (int k = 0; k < B; k++) memcpy(&last[(size_t)k * d], &x[(size_t)(row0[k + 1] - 1) * d], d * sizeof(float));
+        head_rows(cf, ws.data("final_norm"), ws.data("lm_head"), last.data(), B, lg.data());
+        out.assign((const char*)lg.data(), lg.size() * 4); return "";
+      }
+      if (nm.size() < 2 || nm[0] != 'l' || !isdigit((unsigned char)nm[1])) return "bad shard name " + nm;
+      int l = atoi(nm.c_str() + 1); if (l >= cf.layers) return "layer out of range";
+      std::vector<SeqRef> refs(B);
+      for (int k = 0; k < B; k++) {
+        KVLayer* kv = &ss[k]->layers[l];
+        if (q[k].pos > kv->len) return "nocache " + std::to_string(k);
+        err = ensure_kv(*ss[k], l, cf); if (!err.empty()) return err;
+        refs[k] = SeqRef{q[k].n, q[k].pos, kv};
+      }
+      LayerW w{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))};
+      layer_forward_kv_multi(cf, w, x.data(), refs);
+    }
+    out.assign((const char*)x.data(), x.size() * 4); return "";
+  }
+
+  void hello() {
+    std::string pl; size_t u; size_t kvb;
+    { std::lock_guard<std::mutex> lk(mu_);
+      for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".bin") { long v = version(e.path().stem()); if (v >= 0) pl += e.path().stem().string() + " " + std::to_string(v) + "\n"; }
+      u = used(); }
+    kvb = kv_bytes_.load();
+    auto st = cache_.stats();
+    std::ostringstream l;
+    l << "HELLO " << o_.name << ' ' << o_.host << ' ' << o_.port << ' ' << o_.disk_quota << ' ' << u << ' ' << o_.ram_quota << ' ' << cache_.resident_bytes() << ' ' << kvb << ' '
+      << st.hits << ' ' << st.misses << ' ' << st.prefetch_loads << ' ' << st.evictions << ' ' << st.read_bytes << ' ' << (long)(st.stall_s * 1000) << ' ' << o_.threads << ' ' << rss_bytes() << ' ' << weight_cap_for(kvb);
+    struct statvfs vf{}; statvfs(o_.dir.c_str(), &vf); struct stat sd{}; stat(o_.dir.c_str(), &sd); double la[1] = {0}; getloadavg(la, 1);   // the machine this node runs on
+    l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
+    auto r = net::rpc(o_.master_host, o_.master_port, l.str(), &pl, 500, 2000);
+    static double last_warn = 0; double t = now_s();
+    if (!r.ok && r.line.rfind("ERR name", 0) == 0 && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", o_.name.c_str(), r.line.c_str()); last_warn = t; }
+  }
+
+  // Install a received shard: a plain weights image (push) or a bundle with optimizer state (replication, repair, training).
+  std::string store(const std::string& s, long ver, const std::string& data) {
+    std::lock_guard<std::mutex> lk(mu_);
+    { long cur = version(s); if (cur >= 0 && ver <= cur) return ""; }   // never go back in time: a late/duplicate copy of an older version must not overwrite a newer one (repair vs. training)
+    std::string w, o; bool bundled = split_bundle(data, w, o);
+    if (o_.disk_quota && used(s) + data.size() > o_.disk_quota) return "quota exceeded";
+    std::string err = write_atomic(path(s, ".bin"), w); if (!err.empty()) return err;
+    if (bundled && !o.empty()) { err = write_atomic(path(s, ".opt"), o); if (!err.empty()) return err; }
+    else fs::remove(path(s, ".opt"));   // new weights without optimizer state (push): the old moments no longer apply
+    write_ver(s, ver); cache_.invalidate(s); return "";
+  }
+  std::string init(const std::string& s, uint64_t seed, const Config& cf) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto specs = shard_specs(cf, s); if (specs.empty()) return "unknown shard";
+    if (o_.disk_quota && used(s) + shard_bytes(cf, s) > o_.disk_quota) return "quota exceeded";
+    std::string tmp = path(s, ".bin.tmp"); WeightStore::create(tmp, specs);
+    { WeightStore ws; ws.open(tmp); for (auto& sp : specs) init_tensor(cf, sp.name, ws.data(sp.name), spec_numel(sp), seed); }
+    sync_drop(tmp);
+    fs::rename(tmp, path(s, ".bin")); write_ver(s, 0); cache_.invalidate(s); return "";
+  }
+
+  // ====================== training ======================
+  // Driven by `swarmllm dtrain`. A worker keeps nothing per batch except gradient accumulators: activations are RECOMPUTED in the
+  // backward hop. Every call names the shard versions it expects, so a stale replica can never compute with old weights. An
+  // optimizer update is STAGED (new weights + AdamW state in *.next files, here and on every replica) and only then COMMITTED, so
+  // a failure never leaves the model half-updated: the step is aborted and redone.
+  std::mutex tmu_; std::map<std::string, std::vector<float>> tgrad_;   // gradient accumulators by tensor name
+
+  static std::vector<std::pair<std::string, long>> parse_specs(const std::string& list) {   // "l3@57,l4@57"
+    std::vector<std::pair<std::string, long>> r; std::istringstream ls(list); std::string t;
+    while (std::getline(ls, t, ',')) { auto at = t.find('@'); if (at != std::string::npos) r.emplace_back(t.substr(0, at), atol(t.c_str() + at + 1)); }
+    return r;
+  }
+  std::string check_versions(const std::vector<std::pair<std::string, long>>& specs) {
+    for (auto& [n, want] : specs) { long have_v = version(n); if (have_v != want) return "stale shard " + n + " (here v" + std::to_string(have_v) + ", expected v" + std::to_string(want) + ")"; }
+    return "";
+  }
+  float* grad(const std::string& tensor, size_t n) { auto& v = tgrad_[tensor]; if (v.size() != n) v.assign(n, 0.f); return v.data(); }
+  static LayerW layer_weights(WeightStore& ws, int l) { return LayerW{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))}; }
+  LayerG layer_grads(WeightStore& ws, int l) { auto g = [&](const char* t) { std::string n = lname(l, t); return grad(n, ws.numel(n)); }; return LayerG{g("norm1"), g("wqkv"), g("wo"), g("norm2"), g("w1"), g("w2")}; }
+  void clear_staged() { for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".next") fs::remove(e.path()); }
+
+  // mode 0 = forward only (TFWD: rows in -> rows out)   mode 1 = backward (TBWD: rows + dy in -> dx out)
+  // mode 2 = chain ends with `head` (TSTEP: rows + targets in -> losses + dx out; loss and head backward happen here)
+  // A chain starting with `emb` takes int32 tokens instead of rows and returns no dx. Sequences are processed one after the other, so
+  // per tensor the gradient accumulates in the same order as in single-process training.
+  std::string train_chain(int mode, const Config& cf, const std::string& list, int S, int T, float scale, const std::string& in, std::string& out) {
+    if (S < 1 || T < 1 || T > cf.ctx) return "bad batch shape";
+    auto specs = parse_specs(list); if (specs.empty()) return "no shards";
+    std::string err = check_versions(specs); if (!err.empty()) return err;
+    std::vector<std::string> names; for (auto& sp : specs) names.push_back(sp.first);
+    const int d = cf.d, ring = cf.layers + 2; const size_t rows = (size_t)S * T;
+    const bool has_emb = names.front() == "emb", has_head = names.back() == "head";
+    if ((mode == 2) != has_head) return mode == 2 ? "TSTEP needs a chain that ends with head" : "a chain with head must use TSTEP";
+    const size_t k0 = has_emb ? 1 : 0, k1 = names.size() - (has_head ? 1 : 0);
+    for (size_t k = k0; k < k1; k++) if (names[k].size() < 2 || names[k][0] != 'l' || !isdigit((unsigned char)names[k][1]) || atoi(names[k].c_str() + 1) >= cf.layers) return "bad shard " + names[k];
+    size_t off = 0; std::vector<int32_t> tok, tg; std::vector<float> xin, dy;
+    if (has_emb) { if (in.size() < rows * 4) return "bad token payload"; tok.resize(rows); memcpy(tok.data(), in.data(), rows * 4); off = rows * 4; for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range"; }
+    else { if (in.size() < rows * d * 4) return "bad activation payload"; xin.resize(rows * d); memcpy(xin.data(), in.data(), rows * d * 4); off = rows * d * 4; }
+    if (mode == 1) { if (in.size() != off + rows * d * 4) return "bad gradient payload"; dy.resize(rows * d); memcpy(dy.data(), in.data() + off, rows * d * 4); }
+    else if (mode == 2) { if (in.size() != off + rows * 4) return "bad target payload"; tg.resize(rows); memcpy(tg.data(), in.data() + off, rows * 4); for (int t : tg) if (t < 0 || t >= cf.vocab) return "target out of range"; }
+    else if (in.size() != off) return "bad payload size";
+    std::lock_guard<std::mutex> tl(tmu_);
+    std::vector<float> outx((mode == 0 || !has_emb) ? rows * d : 0), losses(mode == 2 ? S : 0);
+    for (int s = 0; s < S; s++) {
+      std::vector<float> x((size_t)T * d);
+      if (has_emb) { auto ls = cache_.acquire("emb", ring, err); if (!ls) return err; embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[(size_t)s * T], T, x.data(), 0); }
+      else memcpy(x.data(), &xin[(size_t)s * T * d], (size_t)T * d * 4);
+      std::vector<LayerAct> acts(mode == 0 ? 1 : k1 - k0);   // forward-only keeps nothing; backward modes keep this sequence's activations
+      for (size_t k = k0; k < k1; k++) {
+        auto ls = cache_.acquire(names[k], ring, err); if (!ls) return err;
+        layer_forward(cf, layer_weights(*ls.ws, atoi(names[k].c_str() + 1)), x.data(), T, acts[mode == 0 ? 0 : k - k0]);
+      }
+      if (mode == 0) { memcpy(&outx[(size_t)s * T * d], x.data(), (size_t)T * d * 4); continue; }
+      std::vector<float> dx((size_t)T * d);
+      if (mode == 2) {
+        auto ls = cache_.acquire("head", ring, err); if (!ls) return err;
+        losses[s] = head_loss_backward(cf, ls.ws->data("final_norm"), ls.ws->data("lm_head"), grad("final_norm", ls.ws->numel("final_norm")), grad("lm_head", ls.ws->numel("lm_head")),
+                                       x.data(), &tg[(size_t)s * T], T, scale, dx.data());
+      } else memcpy(dx.data(), &dy[(size_t)s * T * d], (size_t)T * d * 4);
+      for (size_t k = k1; k-- > k0;) {
+        auto ls = cache_.acquire(names[k], ring, err); if (!ls) return err;
+        int l = atoi(names[k].c_str() + 1);
+        layer_backward(cf, layer_weights(*ls.ws, l), layer_grads(*ls.ws, l), acts[k - k0], dx.data(), T);
+      }
+      if (has_emb) embed_backward(cf, grad("tok_emb", (size_t)cf.vocab * d), grad("pos_emb", (size_t)cf.ctx * d), &tok[(size_t)s * T], dx.data(), T);
+      else memcpy(&outx[(size_t)s * T * d], dx.data(), (size_t)T * d * 4);
+    }
+    out.assign((const char*)losses.data(), losses.size() * 4); out.append((const char*)outx.data(), outx.size() * 4);
+    return "";
+  }
+
+  // Stage the AdamW update of one shard (this node is its primary for the step): the new weights + optimizer state go to *.next
+  // files here and, as one bundle, to every replica. Nothing becomes visible until TCOMMIT. `failed` lists replicas that did not take it.
+  std::string stage_update(const Config& cf, const std::string& shard, long want_ver, long step, const AdamHyper& h, const std::vector<std::pair<std::string, int>>& reps, std::string& failed) {
+    std::lock_guard<std::mutex> tl(tmu_);
+    std::string err = check_versions({{shard, want_ver}}); if (!err.empty()) return err;
+    auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
+    const size_t nf = shard_numel(cf, shard); std::string bundle;
+    { std::lock_guard<std::mutex> lk(mu_);
+      WeightStore ws; try { ws.load(path(shard, ".bin")); } catch (std::exception& e) { return e.what(); }
+      std::vector<float> m(nf, 0.f), v(nf, 0.f);
+      if (fs::exists(path(shard, ".opt"))) {
+        long t0 = 0; if (!parse_opt(read_nocache(path(shard, ".opt")), nf, t0, m, v)) return "corrupt optimizer state";
+        if (t0 != step - 1) return "optimizer state is at step " + std::to_string(t0) + ", expected " + std::to_string(step - 1);
+      }
+      size_t off = 0;
+      for (auto& sp : specs) {
+        size_t n = spec_numel(sp); auto it = tgrad_.find(sp.name);
+        if (it == tgrad_.end() || it->second.size() != n) return "no gradient for " + sp.name;
+        adamw_tensor(ws.data(sp.name), it->second.data(), &m[off], &v[off], n, h, adamw_decays(sp.name)); off += n;
+      }
+      std::string wimg((const char*)ws.image(), ws.image_size()), oimg = make_opt(step, m, v);
+      bundle = make_bundle(wimg, oimg);
+      if (o_.disk_quota && used() + bundle.size() > o_.disk_quota) return "quota exceeded (staging needs room for the new version next to the old)";
+      if (!(err = write_atomic(path(shard, ".bin.next"), wimg)).empty() || !(err = write_atomic(path(shard, ".opt.next"), oimg)).empty()) return err;
+      std::ofstream(path(shard, ".stg.next")) << want_ver << " " << step << "\n";
+    }
+    for (auto& [host, port] : reps) {
+      auto r = net::rpc(host, port, "TSTAGEPUT " + shard + " " + std::to_string(want_ver) + " " + std::to_string(step), &bundle, 2000, 120000);
+      if (!r.ok) failed += (failed.empty() ? "" : " ") + host + ":" + std::to_string(port) + "(" + r.line + ")";
+    }
+    return "";
+  }
+  std::string stage_receive(const std::string& shard, long base, long step, const std::string& bundle) {   // replica side of stage_update
+    std::lock_guard<std::mutex> tl(tmu_);
+    std::string err = check_versions({{shard, base}}); if (!err.empty()) return err;
+    std::string w, o; if (!split_bundle(bundle, w, o) || o.empty()) return "not a bundle";
+    std::lock_guard<std::mutex> lk(mu_);
+    if (o_.disk_quota && used() + bundle.size() > o_.disk_quota) return "quota exceeded (staging)";
+    if (!(err = write_atomic(path(shard, ".bin.next"), w)).empty() || !(err = write_atomic(path(shard, ".opt.next"), o)).empty()) return err;
+    std::ofstream(path(shard, ".stg.next")) << base << " " << step << "\n"; return "";
+  }
+  // Make the staged update of these shards the live one (rename, bump the version). Idempotent. Returns the shards it committed.
+  std::string commit_staged(long step, const std::string& list) {
+    std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_);
+    std::istringstream ls(list); std::string sh_, done;
+    while (std::getline(ls, sh_, ',')) {
+      std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0; if (!(mf >> base >> st) || st != step) continue;
+      mf.close(); if (version(sh_) != base) { for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
+      fs::rename(path(sh_, ".opt.next"), path(sh_, ".opt")); fs::rename(path(sh_, ".bin.next"), path(sh_, ".bin"));
+      write_ver(sh_, base + 1); fs::remove(path(sh_, ".stg.next")); cache_.invalidate(sh_);
+      for (auto it = tgrad_.begin(); it != tgrad_.end();) it = (shard_of(it->first) == sh_) ? tgrad_.erase(it) : std::next(it);
+      done += (done.empty() ? "" : " ") + sh_;
+    }
+    return done;
+  }
+
+  void handle(int fd) {
+    net::Conn c(fd); net::set_timeout(fd, 30000);
+    std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
+    std::istringstream is(line); std::string cmd, shard; is >> cmd >> shard;
+    auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
+    auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
+    if (cmd == "PING") return reply("OK " + o_.name);
+    if (cmd == "INIT") { uint64_t seed; Config cf; is >> seed >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff; return status(init(shard, seed, cf), "0"); }
+    if (cmd == "GET") {
+      std::lock_guard<std::mutex> lk(mu_); if (!have(shard)) return reply("ERR no such shard");
+      std::string w = read_nocache(path(shard, ".bin")), o = fs::exists(path(shard, ".opt")) ? read_nocache(path(shard, ".opt")) : "";
+      return reply("OK " + std::to_string(version(shard)), o.empty() ? w : make_bundle(w, o));
+    }
+    if (cmd == "PUT") { long v; is >> v; return status(store(shard, v, payload), std::to_string(v)); }
+    if (cmd == "FETCH") {
+      std::string h; int p; is >> h >> p;
+      auto r = net::rpc(h, p, "GET " + shard, nullptr, 2000, 120000);
+      if (!r.ok) return reply("ERR fetch from " + h + ":" + std::to_string(p) + " failed: " + r.line);
+      long v = atol(r.line.c_str() + 2); return status(store(shard, v, r.payload), std::to_string(v));
+    }
+    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); fs::remove(path(shard, ".ver")); fs::remove(path(shard, ".bin")); fs::remove(path(shard, ".opt")); cache_.invalidate(shard); return reply("OK"); }
+    if (cmd == "END") { end_session(strtoull(shard.c_str(), nullptr, 10)); return reply("OK"); }
+    if (cmd == "RUN") {
+      uint64_t sid = strtoull(shard.c_str(), nullptr, 10); int pos, n; Config cf; std::string list;
+      is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list;
+      std::string out, err; auto t0 = std::chrono::steady_clock::now();
+      try { err = run(cf, sid, pos, n, list, payload, out); } catch (std::exception& e) { err = e.what(); }
+      long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+      return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);   // OK reply carries compute time (us)
+    }
+    if (cmd == "RUNB") {
+      Config cf; cf.vocab = atoi(shard.c_str()); int B = 0; std::string list;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> B;
+      std::string out, err; auto t0 = std::chrono::steady_clock::now();
+      try { err = run_batch(cf, list, B, payload, out); } catch (std::exception& e) { err = e.what(); }
+      long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+      return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);
+    }
+    if (cmd == "TFWD" || cmd == "TBWD" || cmd == "TSTEP") {
+      Config cf; cf.vocab = atoi(shard.c_str()); std::string list; int S = 0, T = 0; unsigned sb = 0;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> S >> T; if (cmd == "TSTEP") is >> sb;
+      float scale; memcpy(&scale, &sb, 4);
+      std::string out, err; auto t0 = std::chrono::steady_clock::now();
+      try { err = train_chain(cmd == "TFWD" ? 0 : cmd == "TBWD" ? 1 : 2, cf, list, S, T, scale, payload, out); } catch (std::exception& e) { err = e.what(); }
+      long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+      return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);
+    }
+    if (cmd == "TNORM") {   // sum of squares of every gradient tensor held here (double, printed exactly)
+      std::lock_guard<std::mutex> tl(tmu_); std::string o; char buf[64];
+      for (auto& [n, g] : tgrad_) { snprintf(buf, sizeof buf, " %.17g %016llx\n", grad_sumsq(g.data(), g.size()), (unsigned long long)fnv_bytes(g.data(), g.size() * 4)); o += n + buf; }
+      return reply("OK", o);
+    }
+    if (cmd == "TZERO" || cmd == "TABORT") { std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); tgrad_.clear(); clear_staged(); return reply("OK"); }
+    if (cmd == "TVER") {   // payload: "<shard> <version>" per line - the TRUE state (the master's view is a heartbeat old)
+      std::lock_guard<std::mutex> lk(mu_); std::string o;
+      for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".bin") { std::string sh_ = e.path().stem().string(); long v = version(sh_); if (v >= 0) o += sh_ + " " + std::to_string(v) + "\n"; }
+      return reply("OK", o);
+    }
+    if (cmd == "TINFO") {   // "OK <version> <optimizer step or -1>"
+      std::lock_guard<std::mutex> lk(mu_); long t = -1;
+      if (fs::exists(path(shard, ".opt"))) { std::string o = read_nocache(path(shard, ".opt")); if (o.size() >= 24) { uint64_t tt; memcpy(&tt, o.data() + 8, 8); t = (long)tt; } }
+      return reply("OK " + std::to_string(version(shard)) + " " + std::to_string(t));
+    }
+    if (cmd == "TSTAGE") {   // TSTAGE <cfg..> <shard@ver> <step> <lr> <wd> <b1> <b2> <clip (float bits)> [replica host:port ...]
+      Config cf; cf.vocab = atoi(shard.c_str()); std::string spec; long step = 0; unsigned b[5] = {0, 0, 0, 0, 0};
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> spec >> step >> b[0] >> b[1] >> b[2] >> b[3] >> b[4];
+      float f[5]; memcpy(f, b, 20); AdamHyper h{f[0], f[1], f[2], f[3], f[4], (int)step};
+      std::vector<std::pair<std::string, int>> reps; std::string r; while (is >> r) { auto c = r.rfind(':'); if (c != std::string::npos) reps.emplace_back(r.substr(0, c), atoi(r.c_str() + c + 1)); }
+      auto at = spec.find('@'); std::string sh_ = spec.substr(0, at), failed, err;
+      try { err = stage_update(cf, sh_, atol(spec.c_str() + at + 1), step, h, reps, failed); } catch (std::exception& e) { err = e.what(); }
+      return err.empty() ? reply("OK", failed) : reply("ERR " + err);   // payload = replicas that could not take the staged update
+    }
+    if (cmd == "TSTAGEPUT") { long base = 0, step = 0; is >> base >> step; std::string err = stage_receive(shard, base, step, payload); return err.empty() ? reply("OK") : reply("ERR " + err); }
+    if (cmd == "TCOMMIT") { std::string list; is >> list; return reply("OK", commit_staged(atol(shard.c_str()), list)); }   // payload = shards committed here
+    reply("ERR unknown command");
+  }
+};
+
+}  // namespace swarm

@@ -1,0 +1,499 @@
+// Master node: registry + shard placement + self-healing. Holds NO weights.
+//  - workers heartbeat in (HELLO + shard inventory) on the control port
+//  - every second the reconciler compares reality with the goal "each shard has R fresh
+//    copies on R different nodes" and issues INIT / FETCH (peer-to-peer copy) / DROP
+//  - a small HTTP admin interface on --http: GET /status, GET /health, POST /admin/replication
+// Persistent state (master.txt): config, replication factor R, seed, which shards exist.
+// Node membership is rebuilt from heartbeats, so workers can come and go freely.
+#pragma once
+#include <algorithm>
+#include <cstdarg>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <thread>
+#include "backend.hpp"
+#include "dashboard.hpp"
+#include "json.hpp"
+#include "net.hpp"
+#include "shards.hpp"
+
+namespace swarm {
+
+class Master {
+ public:
+  struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false; std::map<std::string, long> shards;
+              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; };  // tiers: reported by heartbeat
+  struct Sh { bool created = false; long version = 0; };
+  struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
+  struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; };  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
+
+  explicit Master(const std::string& dir) : dir_(dir) { load(); started_ = now(); }
+  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& name = "swarm") {
+    std::filesystem::create_directories(dir);
+    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.name_ = name;
+    for (auto& s : shard_names(c)) m.sh[s];
+    m.save();
+  }
+  Config cfg;
+
+  void set_info(const std::string& host, int http_port) { host_ = host; http_port_ = http_port; }
+  void run(const std::string& host, int port) {
+    port_ = port; if (host_.empty()) host_ = host; started_ = now();
+    std::thread([this] { long last = st_prefills.load() + st_decodes.load(); for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); long cur = st_prefills.load() + st_decodes.load();
+      { std::lock_guard<std::mutex> lk(tpmu_); tput_.push_back((double)(cur - last)); while (tput_.size() > 120) tput_.pop_front(); } last = cur; } }).detach();
+    int cf = net::listen_on(host, port);
+    if (cf < 0) { perror("master listen"); exit(1); }
+    printf("[master] control %s:%d  R=%d  shards=%zu  params=%zu\n", host.c_str(), port, R, sh.size(), count_params(cfg)); fflush(stdout);
+    accept_loop(cf, [this](int fd) { handle_ctl(fd); });
+    for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); try { pass(); } catch (std::exception& e) { fprintf(stderr, "[master] pass error: %s\n", e.what()); } }
+  }
+
+ private:
+  Master() = default;
+  std::string dir_, name_ = "swarm", host_; int R = 2, port_ = 0, http_port_ = 0; uint64_t seed = 1; double started_ = 0;
+  std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
+  // ---- continuous batching state (see infer_step_batched) ----
+  struct BReq { Session* s; const std::vector<int>* win; int pos; std::vector<float>* logits; std::mutex m; std::condition_variable cv; bool done = false, ok = false;
+                BReq(Session* s_, const std::vector<int>* w, int p, std::vector<float>* l) : s(s_), win(w), pos(p), logits(l) {} };
+  static constexpr size_t kMaxBatch = 32; static constexpr int kBatchWindowUs = 1500; static constexpr long kBatchMinHopUs = 600;   // batching only pays when a hop costs real compute
+  std::mutex bmu_; std::condition_variable bcv_; std::deque<BReq*> bq_; bool bthread_ = false;
+  std::atomic<int> active_{0}; std::atomic<bool> batching_{false};   // opt-in (--batch): measured slower with the model in RAM, neutral when disk-bound
+   std::atomic<long> st_batches{0}, st_batched_rows{0};
+  std::atomic<long> single_hop_us_{0};   // EWMA of worker compute per hop for a lone session (decides whether batching pays)
+  // ---- request log (what the model is doing right now / just did) ----
+  struct ReqInfo { uint64_t id = 0; double start = 0, end = 0; int prompt_tokens = 0, new_tokens = 0; std::string error; };
+  std::mutex rmu_; std::map<uint64_t, ReqInfo> active_reqs_; std::deque<ReqInfo> recent_reqs_;
+  // ---- training progress, reported by `swarmllm dtrain` after every step ----
+  struct TrainInfo { bool active = false; int step = 0, steps = 0; double loss = 0, gnorm = 0, lr = 0, tok_s = 0, updated = 0; std::deque<double> hist; };
+  std::mutex trmu_; TrainInfo train_;
+  // ---- tokens/s history (one sample per second, so the dashboard has a curve from its very first paint) ----
+  std::mutex tpmu_; std::deque<double> tput_;
+  std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
+  std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
+
+  static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  static bool alive(const Node& n) { return now() - n.last < 4.0; }
+  template <class F> static void accept_loop(int lfd, F f) {
+    std::thread([lfd, f] { for (;;) { int c = accept(lfd, nullptr, nullptr); if (c >= 0) std::thread([f, c] { try { f(c); } catch (std::exception& e) { fprintf(stderr, "[master] %s\n", e.what()); } }).detach(); } }).detach();
+  }
+  __attribute__((format(printf, 1, 2))) static void log(const char* fmt, ...) { va_list ap; va_start(ap, fmt); printf("[master] "); vprintf(fmt, ap); printf("\n"); fflush(stdout); va_end(ap); }
+
+  void save() {
+    std::string tmp = dir_ + "/master.txt.tmp";
+    { std::ofstream f(tmp);
+      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\nname " << name_ << "\n";
+      for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n"; }
+    std::filesystem::rename(tmp, dir_ + "/master.txt");
+  }
+  void load() {
+    std::ifstream f(dir_ + "/master.txt"); if (!f) throw std::runtime_error("no master.txt in " + dir_ + " (run cluster-init)");
+    std::string k;
+    while (f >> k) {
+      if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
+      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") f >> name_;
+      else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
+    }
+  }
+
+  void handle_ctl(int fd) {
+    net::Conn c(fd); net::set_timeout(fd, 3000);
+    std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
+    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid;
+    if (cmd != "HELLO") { net::send_msg(c, "ERR unknown command"); return; }
+    { std::lock_guard<std::mutex> lk(mu_);
+      auto ex = nodes.find(name);   // a name is an identity: refuse a second live node claiming it from a different address
+      if (ex != nodes.end() && alive(ex->second) && (ex->second.host != host || ex->second.port != port)) {
+        std::string who = ex->second.host + ":" + std::to_string(ex->second.port);
+        static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", name.c_str(), host.c_str(), port, who.c_str()); last = now(); }
+        net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
+      }
+      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.shards.clear();
+      n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
+      std::istringstream ps(payload); std::string s; long v;
+      while (ps >> s >> v) {
+        auto it = sh.find(s); if (it == sh.end()) continue;
+        n.shards[s] = v; if (!it->second.created) { it->second.created = true; dirty_ = true; }
+        if (v > it->second.version) { it->second.version = v; dirty_ = true; }
+      } }
+    net::send_msg(c, "OK");
+  }
+
+  struct Act { std::string kind, shard, target, source; };
+
+  void pass() {
+    std::vector<Act> acts; Config c; uint64_t sd;
+    { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
+      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", nm.c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; }
+      std::map<std::string, int> planned;
+      auto free_frac = [&](const Node& n) { return n.quota ? ((double)n.quota - n.used - n.pending) / n.quota : 1.0; };
+      for (auto& shard : shard_names(c)) {
+        Sh& s = sh[shard]; size_t need = shard_bytes(c, shard);
+        std::vector<Node*> fresh, stale;
+        for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.shards.find(shard); if (it == n.shards.end()) continue; (it->second >= s.version ? fresh : stale).push_back(&n); }
+        auto pick = [&]() -> Node* {
+          Node* best = nullptr; double bs = -1e9;
+          for (auto& [nm, n] : nodes) {
+            if (!alive(n) || n.shards.count(shard)) continue;
+            if (n.quota && (double)n.quota - n.used - n.pending < (double)need) continue;
+            double score = free_frac(n) - 0.01 * (n.shards.size() + planned[nm]);
+            if (score > bs) { bs = score; best = &n; }
+          }
+          return best;
+        };
+        if (!s.created) { if (Node* tn = pick()) { acts.push_back({"INIT", shard, tn->name, ""}); tn->pending += need; planned[tn->name]++; } continue; }
+        if (maintenance_) continue;   // a weight update (push / training) is running: its writer owns the versions, repairing now would race with it. Repair resumes afterwards.
+        if (fresh.empty()) continue;  // nothing to copy from (lost, or waiting for a node to return)
+        if ((int)fresh.size() < R) {
+          Node* tn = !stale.empty() ? stale[0] : pick();
+          if (tn) { acts.push_back({"FETCH", shard, tn->name, fresh[0]->name}); if (stale.empty()) { tn->pending += need; planned[tn->name]++; } }
+        } else if ((int)fresh.size() > R) {
+          Node* w = *std::min_element(fresh.begin(), fresh.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
+          acts.push_back({"DROP", shard, w->name, ""});
+        } else if (!stale.empty()) acts.push_back({"DROP", shard, stale[0]->name, ""});
+      } }
+    for (auto& a : acts) {
+      Node tn, sn; { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source]; }
+      net::Reply r;
+      if (a.kind == "INIT")
+        r = net::rpc(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(sd) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff), nullptr, 1000, 60000);
+      else if (a.kind == "FETCH") r = net::rpc(tn.host, tn.port, "FETCH " + a.shard + " " + sn.host + " " + std::to_string(sn.port), nullptr, 1000, 180000);
+      else r = net::rpc(tn.host, tn.port, "DROP " + a.shard);
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), r.line.c_str()); continue; }
+      if (a.kind == "DROP") { nodes[a.target].shards.erase(a.shard); log("DROP %s from %s (surplus)", a.shard.c_str(), a.target.c_str()); }
+      else { long v = a.kind == "INIT" ? 0 : atol(r.line.c_str() + 2); nodes[a.target].shards[a.shard] = v; if (a.kind == "INIT") { sh[a.shard].created = true; dirty_ = true; }
+             log("%s %s -> %s%s%s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), a.source.empty() ? "" : " from ", a.source.c_str()); }
+    }
+    std::lock_guard<std::mutex> lk(mu_); if (dirty_) { save(); dirty_ = false; }
+  }
+
+  // Tie-break between equal replicas. With batching ON, pack sessions onto the same replica (up to 16) so they share
+  // weight reads; beyond that, or with batching off, spread them.
+  int pack_key(int sessions) const { const int kPack = 16; return !batching_ ? sessions : (sessions < kPack ? kPack - sessions : kPack + sessions); }
+  bool fresh_on(const Node& n, const std::string& shard) {
+    auto it = n.shards.find(shard); auto s = sh.find(shard);
+    return it != n.shards.end() && s != sh.end() && s->second.created && it->second >= s->second.version;
+  }
+  // (caller holds mu_) Choose the node for the pipeline step starting at shard index `pos`: a live,
+  // non-suspect node holding a FRESH copy, preferring the longest run of consecutive shards
+  // (fewest network hops), then the least busy.
+  bool plan_one_locked(const std::vector<std::string>& order, size_t pos, const std::set<std::string>& bad, Seg& out, std::string& err) {
+    double t = now(); Node* best = nullptr; size_t best_run = 0;
+    for (auto& [nm, n] : nodes) {
+      if (!alive(n) || n.suspect > t || bad.count(nm)) continue;
+      size_t run = 0; while (pos + run < order.size() && fresh_on(n, order[pos + run])) run++;
+      if (run == 0) continue;
+      if (run > best_run || (run == best_run && std::make_pair(pack_key(n.sessions), n.inflight) < std::make_pair(pack_key(best->sessions), best->inflight))) { best = &n; best_run = run; }
+    }
+    if (!best) { err = "no live node holds a fresh copy of shard '" + order[pos] + "'"; return false; }
+    out.node = best->name; out.host = best->host; out.port = best->port; out.shards.assign(order.begin() + pos, order.begin() + pos + best_run);
+    return true;
+  }
+
+ public:
+  bool maintenance() const { return maintenance_.load(); }
+  void train_report(const Json& j) {
+    std::lock_guard<std::mutex> lk(trmu_); int step = (int)j.get("step").num();
+    if (step <= train_.step) train_.hist.clear();   // a new run (or a redone step) starts the curve again
+    train_.active = j.get("active").b; train_.step = step; train_.steps = (int)j.get("steps").num(); train_.loss = j.get("loss").num(); train_.gnorm = j.get("gnorm").num();
+    train_.lr = j.get("lr").num(); train_.tok_s = j.get("tok_s").num(); train_.updated = now();
+    train_.hist.push_back(train_.loss); while (train_.hist.size() > 200) train_.hist.pop_front();
+  }
+  void req_begin(uint64_t id, int prompt_tokens) { std::lock_guard<std::mutex> lk(rmu_); ReqInfo r; r.id = id; r.start = now(); r.prompt_tokens = prompt_tokens; active_reqs_[id] = r; }
+  void req_progress(uint64_t id, int new_tokens) { std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it != active_reqs_.end()) it->second.new_tokens = new_tokens; }
+  void req_end(uint64_t id, const std::string& err) {
+    std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return;
+    ReqInfo r = it->second; r.end = now(); r.error = err; active_reqs_.erase(it); recent_reqs_.push_back(r); while (recent_reqs_.size() > 20) recent_reqs_.pop_front();
+  }
+  // Every shard must exist, have a live copy at its latest version, and ALL shards must be at the
+  // same version - otherwise layers of two different models would be mixed.
+  bool consistent(std::string& msg) {
+    std::lock_guard<std::mutex> lk(mu_); long v = -1;
+    for (auto& shard : shard_names(cfg)) {
+      Sh& s = sh[shard];
+      if (!s.created) { msg = "shard " + shard + " does not exist yet"; return false; }
+      int fresh = 0; for (auto& [nm, n] : nodes) if (alive(n) && fresh_on(n, shard)) fresh++;
+      if (!fresh) { msg = "shard " + shard + " has no live copy at its latest version"; return false; }
+      if (v < 0) v = s.version;
+      else if (s.version != v) { msg = "shards are at different versions (" + shard + " is at " + std::to_string(s.version) + ", others at " + std::to_string(v) + ")"; return false; }
+    }
+    msg = "all shards at version " + std::to_string(v); return true;
+  }
+  // Take the model out of service for a weight update / bring it back (only if consistent).
+  // Resuming first waits until EVERY live node has sent a heartbeat after this request (so the shard
+  // versions we check are what the workers hold now, not a stale view from before the update).
+  bool set_maintenance(bool on, std::string& msg) {
+    if (on) { maintenance_ = true; log("MAINTENANCE on: model out of service"); msg = "maintenance on"; return true; }
+    const double t0 = now();
+    for (int i = 0; i < 80; i++) {
+      bool all_reported = true;
+      { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.last < t0) all_reported = false; }
+      if (all_reported) {
+        if (consistent(msg)) { maintenance_ = false; log("MAINTENANCE off: back in service (%s)", msg.c_str()); return true; }
+        log("MAINTENANCE stays on: %s", msg.c_str()); return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    msg = "timed out waiting for node heartbeats"; return false;
+  }
+  void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
+
+  bool plan_route_locked(const std::set<std::string>& bad, std::vector<Seg>& out, std::string& err) {
+    auto order = shard_names(cfg); out.clear(); size_t pos = 0;
+    while (pos < order.size()) { Seg sg; if (!plan_one_locked(order, pos, bad, sg, err)) return false; pos += sg.shards.size(); out.push_back(sg); }
+    return true;
+  }
+  bool route_valid_locked(const std::vector<Seg>& route) {
+    double t = now();
+    for (auto& sg : route) { auto it = nodes.find(sg.node); if (it == nodes.end() || !alive(it->second) || it->second.suspect > t) return false; for (auto& sh_ : sg.shards) if (!fresh_on(it->second, sh_)) return false; }
+    return true;
+  }
+  void release_route_locked(Session& s) { for (auto& sg : s.route) { auto it = nodes.find(sg.node); if (it != nodes.end()) it->second.sessions--; } s.route.clear(); s.route_ok = false; }
+
+ public:
+  Session begin_session() {
+    static std::atomic<uint64_t> ctr{0}; static const uint64_t base = ((uint64_t)std::random_device{}() << 32) ^ std::random_device{}();
+    Session s; s.id = (base + 0x9E3779B97F4A7C15ull * (++ctr)) | 1; active_++; return s;
+  }
+  void set_batching(bool on) { batching_ = on; }
+  void end_session(Session& s) {   // free its KV caches on the workers (they also expire on their own after 120 s)
+    active_--;
+    std::vector<Seg> r; { std::lock_guard<std::mutex> lk(mu_); r = s.touched; s.touched.clear(); release_route_locked(s); }
+    for (auto& sg : r) net::rpc(sg.host, sg.port, "END " + std::to_string(s.id), nullptr, 300, 500);
+  }
+
+  // One model step. `win` = the whole current window, `pos` = how many of its leading tokens are
+  // already in the KV caches along the session's route; only the rest is sent (decode: 1 token).
+  // Returns last-position logits. If a hop fails, the route is re-planned onto other replicas, whose
+  // caches are cold ("nocache"), so the step restarts as a full prefill of the window - transparent
+  // to the caller, no state is lost.
+  void infer_step(Session& s, const std::vector<int>& win, int pos, std::vector<float>& logits) {
+    if (maintenance_) throw ServiceUnavailable("model update in progress; try again shortly");
+    if (batching_ && active_.load() >= 2 && s.route_ok && single_hop_us_.load() >= kBatchMinHopUs && infer_step_batched(s, win, pos, logits)) return;
+    infer_step_single(s, win, pos, logits);   // alone, or the batch could not run: the robust path (re-routing, recovery, backpressure)
+  }
+
+  // ---- continuous batching ----
+  // Concurrent sessions that sit on the same route are advanced together: ONE RUNB request per hop carries all
+  // their rows, so each worker reads a layer's weights once for the whole batch (decode is memory/disk-bandwidth
+  // bound: extra rows are nearly free). Any problem -> every member falls back to infer_step_single.
+  std::string cfg_str() const { return std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + std::to_string(cfg.ff); }
+  static std::string route_sig(const std::vector<Seg>& r) { std::string k; for (auto& sg : r) { k += sg.node + ":"; for (auto& x : sg.shards) k += x + ","; k += ";"; } return k; }
+  bool infer_step_batched(Session& s, const std::vector<int>& win, int pos, std::vector<float>& logits) {
+    BReq r(&s, &win, pos, &logits);
+    { std::lock_guard<std::mutex> lk(bmu_); bq_.push_back(&r); if (!bthread_) { bthread_ = true; std::thread([this] { batcher_loop(); }).detach(); } }
+    bcv_.notify_one();
+    std::unique_lock<std::mutex> lk(r.m); r.cv.wait(lk, [&] { return r.done; });
+    return r.ok;
+  }
+  void batcher_loop() {
+    for (;;) {
+      std::vector<BReq*> batch;
+      { std::unique_lock<std::mutex> lk(bmu_);
+        bcv_.wait(lk, [&] { return !bq_.empty(); });
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(kBatchWindowUs);   // steps of concurrent sessions land within ~1 ms of each other
+        while ((int)bq_.size() < active_.load() && bq_.size() < kMaxBatch) if (bcv_.wait_until(lk, deadline) == std::cv_status::timeout) break;
+        while (!bq_.empty() && batch.size() < kMaxBatch) { batch.push_back(bq_.front()); bq_.pop_front(); } }
+      std::map<std::string, std::vector<BReq*>> groups;
+      { std::lock_guard<std::mutex> lk(mu_); for (auto* r : batch) groups[route_sig(r->s->route)].push_back(r); }
+      for (auto& kv : groups) { std::vector<BReq*> g = kv.second; std::thread([this, g] { run_group(g); }).detach(); }
+    }
+  }
+  void run_group(std::vector<BReq*> g) {
+    bool ok = false; try { ok = run_group_impl(g); } catch (...) { ok = false; }
+    for (auto* r : g) { std::lock_guard<std::mutex> lk(r->m); r->ok = ok; r->done = true; r->cv.notify_one(); }
+  }
+  bool run_group_impl(std::vector<BReq*>& g) {
+    std::vector<Seg> route; { std::lock_guard<std::mutex> lk(mu_); route = g[0]->s->route; if (route.empty() || !route_valid_locked(route)) return false; for (auto* r : g) if (!r->s->route_ok) return false; }
+    const int B = (int)g.size(); const std::string cfgs = cfg_str();
+    std::string table((size_t)B * 16, '\0'), body; long prefills = 0, decodes = 0;
+    for (int i = 0; i < B; i++) {
+      const auto& win = *g[i]->win; const int W = (int)win.size(), pos = g[i]->pos; const bool prefill = (pos <= 0 || pos >= W); const int p0 = prefill ? 0 : pos, n = W - p0;
+      uint64_t sid = g[i]->s->id; int32_t p32 = p0, n32 = n; memcpy(&table[(size_t)i * 16], &sid, 8); memcpy(&table[(size_t)i * 16 + 8], &p32, 4); memcpy(&table[(size_t)i * 16 + 12], &n32, 4);
+      body.append((const char*)&win[p0], (size_t)n * sizeof(int)); (prefill ? prefills : decodes)++;
+    }
+    for (size_t h = 0; h < route.size(); h++) {
+      const Seg& sg = route[h]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
+      std::string payload = table + body;
+      { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
+      auto t0 = std::chrono::steady_clock::now();
+      auto r = net::rpc(sg.host, sg.port, "RUNB " + cfgs + " " + list + " " + std::to_string(B), &payload, 1000, 15000);
+      { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
+      if (!r.ok) {
+        if (r.line.rfind("ERR busy", 0) != 0 && r.line.rfind("ERR nocache", 0) != 0) { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; log("pipeline: batch [%s] failed on %s (%s)", list.c_str(), sg.node.c_str(), r.line.c_str()); }
+        return false;
+      }
+      st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); st_worker_us += atol(r.line.c_str() + 2);
+      body = std::move(r.payload);
+    }
+    if (body.size() != (size_t)B * cfg.vocab * 4) return false;
+    for (int i = 0; i < B; i++) { g[i]->logits->resize(cfg.vocab); memcpy(g[i]->logits->data(), body.data() + (size_t)i * cfg.vocab * 4, (size_t)cfg.vocab * 4); }
+    st_batches++; st_batched_rows += B; st_prefills += prefills; st_decodes += decodes;
+    return true;
+  }
+
+  // Robust single-session step: re-routing, recovery, backpressure.
+  void infer_step_single(Session& s, const std::vector<int>& win, int pos, std::vector<float>& logits) {
+    if (maintenance_) throw ServiceUnavailable("model update in progress; try again shortly");
+    const int W = (int)win.size();
+    const std::string cfgs = std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + std::to_string(cfg.ff);
+    std::set<std::string> bad; int failures = 0, busy_n = 0; bool prefill = (pos <= 0 || pos >= W); bool busy = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (;;) {
+      { std::lock_guard<std::mutex> lk(mu_); std::string err;
+        if (!s.route_ok || !route_valid_locked(s.route)) {
+          release_route_locked(s);
+          if (!plan_route_locked(bad, s.route, err)) throw std::runtime_error("pipeline unavailable: " + err);
+          s.route_ok = true; for (auto& sg : s.route) { nodes[sg.node].sessions++; bool seen = false; for (auto& t : s.touched) if (t.node == sg.node) seen = true; if (!seen) s.touched.push_back(sg); }
+          if (pos > 0) prefill = true;   // new route => its KV caches are cold
+        } }
+      const int p0 = prefill ? 0 : pos, n = W - p0;
+      std::string x((const char*)&win[p0], (size_t)n * sizeof(int)), why; bool ok = true; busy = false;
+      for (size_t h = 0; h < s.route.size() && ok; h++) {
+        const Seg& sg = s.route[h]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
+        { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
+        auto t0 = std::chrono::steady_clock::now();
+        auto r = net::rpc(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list, &x, 1000, 15000);
+        { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
+        if (r.ok) { st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); long us = atol(r.line.c_str() + 2); st_worker_us += us;
+                    long o = single_hop_us_.load(); single_hop_us_.store(o == 0 ? us : o + (us - o) / 8); x = std::move(r.payload); continue; }
+        ok = false; why = sg.node + ": " + r.line;
+        if (r.line.rfind("ERR busy", 0) == 0) busy = true;           // capacity, not failure: wait and retry, do not blame the node
+        else if (r.line.rfind("ERR nocache", 0) != 0) {   // a real failure (not just a cold cache): avoid that node
+          bad.insert(sg.node); { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; s.route_ok = false; }
+          log("pipeline: [%s] failed on %s (%s) - re-routing", list.c_str(), sg.node.c_str(), r.line.c_str());
+        }
+      }
+      if (ok) {
+        if (x.size() != (size_t)cfg.vocab * 4) throw std::runtime_error("bad logits payload");
+        logits.resize(cfg.vocab); memcpy(logits.data(), x.data(), x.size()); (prefill ? st_prefills : st_decodes)++; return;
+      }
+      if (busy) {   // backpressure from a worker whose KV/RAM share is momentarily full
+        st_busy++; if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("pipeline overloaded: " + why);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(200, 10 * ++busy_n + (int)(s.id % 7)))); continue;
+      }
+      prefill = true; st_recoveries++;
+      if (++failures > 8) throw std::runtime_error("pipeline failed repeatedly: " + why);
+    }
+  }
+
+  Json status() {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t total_quota = 0, model_bytes = 0; bool unlimited = false; int nalive = 0;
+    Json nj = Json::array(), sj = Json::array(); bool any_lost = false, any_deg = false;
+    size_t net_used = 0, net_ramq = 0, net_ramu = 0, net_fs_free = 0, net_fs_total = 0; int net_threads = 0; size_t net_hw = 0; std::set<std::string> machines, filesystems;
+    for (auto& [nm, n] : nodes) {
+      bool a = alive(n); if (a) { nalive++; if (n.quota) total_quota += n.quota; else unlimited = true;
+        net_used += n.used; net_ramq += n.ram_quota; net_ramu += n.ram_weights + n.ram_kv; net_threads += n.threads;
+        if (machines.insert(n.host).second) net_hw += n.cores;                                              // hardware threads: count each machine once
+        if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
+      Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
+      nj.push(Json::object().set("name", nm).set("state", a ? "alive" : "dead").set("address", n.host + ":" + std::to_string(n.port))
+          .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
+          .set("last_seen_s_ago", now() - n.last).set("shards", shs)
+          .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
+          .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
+          .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
+          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("sessions", n.sessions));
+    }
+    for (auto& shard : shard_names(cfg)) {
+      Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);
+      Json copies = Json::array(); int fresh = 0;
+      for (auto& [nm, n] : nodes) { auto it = n.shards.find(shard); if (it == n.shards.end()) continue; bool f = alive(n) && it->second >= s.version; fresh += f;
+        copies.push(Json::object().set("node", nm).set("version", it->second).set("alive", alive(n)).set("fresh", f)); }
+      const char* h = !s.created ? "pending" : fresh >= R ? "ok" : fresh >= 1 ? "degraded" : "lost";
+      any_lost |= (s.created && fresh == 0); any_deg |= (!s.created || fresh < R);
+      sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies", copies));
+    }
+    Json model = Json::object(); model.set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d);
+    Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
+    Json pipe = Json::object(), route = Json::array(); { auto order = shard_names(cfg); size_t pos = 0; std::set<std::string> none; bool ok = true;
+      while (pos < order.size()) { Seg seg; std::string err; if (!plan_one_locked(order, pos, none, seg, err)) { ok = false; pipe.set("error", err); break; }
+        Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("shards", ss)); pos += seg.shards.size(); }
+      pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
+    Json perf = Json::object(); long np = st_rpcs.load();
+    perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);
+    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff);
+    Json net = Json::object();
+    net.set("nodes_alive", nalive).set("nodes_total", nodes.size()).set("machines", machines.size()).set("threads_configured", net_threads).set("hw_threads_total", net_hw)
+        .set("disk_quota_bytes", total_quota).set("disk_quota_unlimited_nodes", unlimited).set("disk_used_bytes", net_used)
+        .set("ram_quota_bytes", net_ramq).set("ram_in_use_bytes", net_ramu)
+        .set("machine_fs_free_bytes", net_fs_free).set("machine_fs_total_bytes", net_fs_total)
+        .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
+        .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
+    Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
+      mj.set("name", name_).set("role", "master").set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
+        .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
+    Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
+    { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
+      auto one = [&](const ReqInfo& r, bool done) { snprintf(idb, sizeof idb, "%08llx", (unsigned long long)(r.id & 0xffffffffull)); double secs = (done ? r.end : t) - r.start;
+        Json j = Json::object(); j.set("id", std::string(idb)).set("prompt_tokens", r.prompt_tokens).set("new_tokens", r.new_tokens).set("seconds", secs).set("tok_per_s", secs > 0 ? r.new_tokens / secs : 0.0).set("error", r.error); return j; };
+      for (auto& kv : active_reqs_) ra.push(one(kv.second, false));
+      for (auto& r : recent_reqs_) rr.push(one(r, true)); }
+    reqs.set("active", ra).set("recent", rr);
+    Json tr = Json::object();
+    { std::lock_guard<std::mutex> lk2(trmu_); bool act = train_.active && now() - train_.updated < 60; Json h = Json::array(); for (double v : train_.hist) h.push(v);
+      tr.set("active", act).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
+    { std::lock_guard<std::mutex> lk2(tpmu_); Json th = Json::array(); for (double v : tput_) th.push(v); perf.set("tok_s_history", th).set("tok_s_now", tput_.empty() ? 0.0 : tput_.back()); }
+    Json out = Json::object();
+    out.set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+        .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
+    return out;
+  }
+
+ private:
+};
+
+// API backend that runs generation through the worker pipeline.
+class DistBackend : public Backend {
+ public:
+  explicit DistBackend(Master& m) : m_(m) {}
+  void generate(std::vector<int> toks, int max_new, float temp, int top_k, std::mt19937_64& rng, const std::function<bool(int)>& emit) override {
+    if (toks.empty()) toks.push_back(10);
+    auto ses = m_.begin_session(); struct End { Master& m; Master::Session& s; ~End() { m.end_session(s); } } end{m_, ses};
+    WindowState ws; std::vector<float> lg;   // same window policy as Model::generate => identical output
+    m_.req_begin(ses.id, (int)toks.size()); struct Log { Master& m; uint64_t id; std::string err; ~Log() { m.req_end(id, err); } } rlog{m_, ses.id, ""};
+    try {
+    for (int n = 0; n < max_new; n++) {
+      window_advance(ws, (int)toks.size(), m_.cfg.ctx);
+      std::vector<int> win(toks.begin() + ws.start, toks.end());
+      m_.infer_step(ses, win, ws.have, lg);
+      ws.have = (int)win.size();
+      int next = sample_logits(lg, temp, top_k, rng); toks.push_back(next);
+      m_.req_progress(ses.id, n + 1);
+      if (!emit(next)) break;
+    }
+    } catch (std::exception& e) { rlog.err = e.what(); throw; }
+  }
+  Json status() override { return m_.status(); }
+  std::string ui() override { return dashboard_html(m_.status().dump()); }
+  std::string describe() override { char b[160]; snprintf(b, sizeof b, "(distributed master, %zu params)", count_params(m_.cfg)); return b; }
+  bool admin(const std::string& method, const std::string& path, const std::string& body, std::string& out, int& code) override {
+    if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/maintenance") {
+      try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_maintenance(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
+      return true;
+    }
+    if (method != "POST" || path != "/admin/replication") return false;
+    try { int r = (int)Json::parse(body).get("replication").num(0);
+      if (r < 1 || r > 16) { code = 400; out = "{\"error\":\"replication must be 1..16\"}"; return true; }
+      m_.set_replication(r); out = Json::object().set("replication", r).dump();
+    } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
+    return true;
+  }
+ private:
+  Master& m_;
+};
+
+}  // namespace swarm

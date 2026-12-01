@@ -1,0 +1,12 @@
+# build output
+/build/
+/build-*/
+# editor / OS
+*.swp
+.DS_Store
+.vscode/
+.idea/
+# local cluster working data (see scripts/local-cluster.sh) and test scratch
+/swarm-local/
+*.bin
+*.opt

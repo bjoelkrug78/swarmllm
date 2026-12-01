@@ -1,0 +1,141 @@
+# swarmllm - design, measurements and roadmap
+
+This document is the "why and how well" companion to the [README](../README.md) (which is about setting things up).
+
+## Goal
+Thousands of machines, each with terabytes of disk, cooperating on ONE giant model over LAN or internet - **training and
+inference both distributed**, the model able to grow by adding nodes. It does not have to be fast; it has to scale, survive
+nodes coming and going, and be able to train itself.
+
+## Architecture
+- **Master** (one per cluster): registry, shard placement, self-healing, pipeline routing, public HTTP API, dashboard. It holds
+  no weights. Its state is one small file (`master.txt`: model config, replication factor, seed, which shards exist, cluster
+  name); node membership is rebuilt from heartbeats.
+- **Workers** (many, joinable/removable): own a directory standing in for their disk, with a disk quota and a RAM quota. They
+  heartbeat their shard inventory and tier statistics once a second, copy shards peer to peer, and execute layers.
+- **Shard** = unit of storage, replication and compute: one transformer layer (`l<i>`), the embeddings (`emb`) or the output head
+  (`head`). On disk a shard is one self-describing file (header, tensor table, page-aligned fp32 tensors) plus a version.
+- **Replication** (RAID-1 style, R=2 default, changeable on a live cluster): the master keeps R *fresh* copies of every shard on
+  distinct nodes. A reconciler loop issues `INIT` (create a shard), `FETCH` (peer-to-peer copy from a fresh holder) and `DROP`
+  (surplus) to converge. Health: green (every shard has R fresh copies), yellow (degraded but readable), red (a shard has none).
+- **Inference**: each generation is a *session*. The master plans a route (a node per run of consecutive shards - one network hop
+  per run) and keeps it for the session. Workers keep the **KV cache** of their layers per session, so decoding sends one token and
+  each layer computes one row. If a hop fails the master re-plans onto other replicas; their caches are cold, so the step restarts
+  as a full prefill - nothing is lost and the answer is unchanged. Absolute position embeddings cannot slide, so a full window keeps
+  its newest ctx/2 tokens and re-prefills (the local model and the cluster use the same policy and therefore agree exactly).
+- **Versions and weight updates**: every shard has a version. `push` writes a new version to every node holding a copy while the
+  master keeps the model out of service (HTTP 503). It resumes only when every shard has a live copy and ALL shards are at one
+  version, judged on heartbeats received *after* the update (a stale view would make the check meaningless).
+- **Numerics contract**: every matrix element is one sequential fma chain over k, independent of the kernel, the thread count and the
+  batching. So cached == recomputed == pipelined == batched, bit for bit (all tested).
+- **Observability**: `ctl status|watch`, `/status` JSON, browser dashboard `/ui`, per-request log.
+
+## Compute hierarchy
+1. *Cores in a CPU*: one persistent thread pool per process, AVX-512 kernels (packed 8x32 register-tiled GEMM for prefill/training,
+   streaming kernel for decode), attention heads in parallel. A scalar fma fallback gives the same bits without AVX-512.
+2. *Worker nodes*: pipeline parallelism over layers; replicas also spread concurrent sessions.
+3. *Dedicated hardware as workers* (future): anything that speaks the worker protocol (`HELLO RUN RUNB GET PUT FETCH DROP END INIT`)
+   is a worker. Still needed: capability advertisement (device type, dtypes, measured speed) for placement, quantized shard formats,
+   and tolerance-based equivalence tests across different hardware.
+
+## Memory hierarchy (per worker, each tier with its own quota)
+- **Disk** (`--quota`): the complete set of shard files this node stores.
+- **RAM** (`--ram`): resident shard weights + KV caches. The split is dynamic: weight capacity = RAM quota - scratch reserve - KV in
+  use; KV may use at most `--kv-max` (50%) of the quota. When KV space is short, sessions wait briefly (backpressure) or the least
+  recently used idle session is dropped and re-prefilled on demand.
+- A miss reads the whole shard from disk into owned memory and drops the kernel page-cache copy, so RAM use is exactly what is
+  accounted and a miss really costs a disk read.
+- Eviction policy `scan` (default) evicts the shard whose next use is farthest away in the cyclic layer order (Belady for cyclic
+  scans); `lru` is the worst case for that pattern (every access misses once the working set exceeds RAM). Look-ahead prefetch
+  (`--prefetch`) is opt-in because it did not help (see below).
+
+## Distributed training
+`swarmllm dtrain` trains the model across the workers and produces **exactly the weights single-machine training produces** with the same
+data and seed. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
+
+One optimizer step:
+1. The trainer samples the batch as a pure function of (seed, step), so any step can be repeated or resumed.
+2. **Forward** through the route's hops (`TFWD`); the trainer keeps each hop's input.
+3. **Last hop** (`TSTEP`): head forward, cross-entropy, head backward, then backward through its own layers. It returns the losses and
+   the gradient at its input.
+4. **Earlier hops** (`TBWD`) recompute their forward pass from the stored input (activation checkpointing: workers keep nothing per
+   batch), run backward, and accumulate gradients in a local buffer.
+5. **Gradient norm**: every worker reports the sum of squares of each of its gradient tensors (`TNORM`); the trainer adds them in
+   tensor-name order and derives the clipping scale.
+6. **Update**: each shard's primary computes the AdamW update and *stages* it (`TSTAGE`) as `*.next` files on itself and, as one bundle
+   (weights + optimizer state), on every replica (`TSTAGEPUT`). When everybody has it, all nodes *commit* (`TCOMMIT`): a rename and a version
+   bump. Nothing is visible before the commit.
+
+Safety rules:
+- Every training call names the shard versions it expects; a stale replica refuses instead of computing with old weights.
+- A node never installs an older or equal version over what it has, and a staged update is only committed on top of the version it was
+  based on. (Without these, the master's repair `FETCH` of a replica it believed stale overwrote newer weights, found by the first test run.)
+- While a weight update (training or `push`) runs, the master does not repair existing shards: the updater owns the versions.
+- The optimizer state (AdamW moments and the step number) is stored next to each shard and travels with it, so replicas, repairs and
+  failover keep it. Its step number is what a restarted trainer resumes from.
+- Failure before the commit: abort everywhere (`TABORT`), re-plan on other replicas, redo the step with the same data. Failure during the
+  commit leaves some nodes one version ahead; those are the only copies the next plan uses, the others are refreshed from them. A trainer
+  killed in the middle of the commit loop is detected at the next start: if the staged updates still exist the commit is finished, otherwise
+  the trainer refuses to continue on a torn model.
+
+Determinism (what makes "identical" true): every matrix element is one sequential fma chain; gradients accumulate per tensor in sequence
+order; the global norm adds per-tensor sums in name order; and every numeric helper both paths use exists as ONE compiled function. The last
+point was learned the hard way: the learning-rate function was inlined at two call sites, `-ffast-math` rounded the two copies differently by
+one bit, and single-machine and distributed training drifted apart after step 47. Bisecting by fingerprint (identical gradients through step
+47, different weights after the update) found it.
+
+Limits: forward passes are computed twice (recompute); the trainer holds every hop's input for the batch; there is no data parallelism (the
+replicas are for redundancy, one primary does each shard's work in a step); the model is out of service while training; a replica costs about
+3x the weights on disk (weights + AdamW state) plus a staged copy in flight; the toy model trains at ~1,600 tokens/s across the swarm versus
+~15,000 on one machine because each step crosses the network several times; all workers are assumed to run the same build.
+
+Measured (4 workers, replication 2, 183k-parameter model, 200 steps, batch 4 x 32): all 200 loss/gradient-norm/learning-rate lines and the
+final weights are identical to single-machine training; every replica holds identical weights and optimizer state; the trained swarm
+answers like the trained local model. A worker killed with `kill -9` at step 39 cost one retried step and the same final weights. A trainer
+killed after step 52 resumed at 53 and ended with the same weights.
+
+## Measured
+Simulation on one shared 144-core machine; absolute numbers are not representative of a real cluster.
+- GEMM: 140-167 GFLOP/s on one thread (the old OpenMP kernel: 123 on 144 threads); 900-990 on 8 threads; decode shapes are
+  memory-bandwidth bound (~20 GB/s per thread, ~85 GB/s on 8).
+- Serving an 8-layer d=128 model: cluster ~650 tok/s, single process ~1,900; one pipeline hop 0.25 ms of which 0.11 ms is worker
+  compute. Training the 234k-parameter model: ~10,000 tok/s.
+- Killing a worker in the middle of a 3,000-token generation gives byte-identical output (one recovery).
+- `push`: the cluster answers exactly like the trained local model, also after killing a worker and after a full restart.
+- Dynamic RAM split (100 MB quota, 12-layer d=512): weight capacity 87.5 MB idle (a fixed 3/4 split would give 62.5), 37.7 MB with 24
+  concurrent sessions (KV 49.8 MB), back to 87.5 MB afterwards; capacity == quota - reserve - KV in every sample; weights + KV
+  peaked at 87% of the quota; all 32 answers identical to a single process even through 87 forced re-prefills.
+- RAM tier (455 MB model, 4 workers, disk quota 1280 MB each, 40 tokens):
+
+| worker RAM quota | tok/s | RAM hit | disk read / token |
+|---|---|---|---|
+| 1 GB (everything fits) | 18.1 | 100% | 0 |
+| 160 MB (disk:RAM 8:1), `scan` | 2.8 | 43% | 259 MB |
+| 160 MB, `scan` + prefetch | 2.8 | 63%* | 304 MB |
+| 160 MB, `lru` | 1.8 | 0% | 455 MB (the whole model, every token) |
+
+  An 8:1 ratio costs ~6x throughput because every token scans more weights than fit. (*prefetched hits count as hits.)
+- Continuous batching (`--batch`, opt-in): answers are bit-identical but it is NOT a win here - model in RAM: 73 vs 97 tok/s
+  aggregate (batches run in lockstep and lose the free overlap between workers); disk-bound: identical (concurrent sessions
+  already share each disk load through the RAM cache). It only engages when a hop costs >= 0.6 ms of worker compute.
+
+## What breaks at scale (thousands of nodes, TB disks) - not built
+1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
+   loop, per-shard tables. Needs delta heartbeats, sharded + replicated coordination, deterministic placement (hash/CRUSH-style),
+   failure domains, rate-limited repair and rebalancing.
+2. **Shard granularity**: a shard is a whole layer; at TB scale layers/experts must be split across nodes (tensor / expert
+   parallelism) or paged below shard size.
+3. **Sparse models** (only part of the weights active): MoE layers (router, experts as shards, top-k routing, load-balancing loss),
+   data-dependent routing per layer, a frequency-aware cache policy (`scan` assumes every shard is used every token), per-shard
+   replication by popularity, erasure coding for cold shards.
+4. **Wide area**: latency per hop (pipelined micro-batches or asynchronous training), NAT traversal, bandwidth heterogeneity.
+5. **Trust**: authentication/TLS, nodes you do not control (verify by redundant compute).
+6. **Training** at scale: built for the small model (see above). Missing: data parallelism across replicas, asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
+
+## Roadmap
+1. Make distributed training scale: data parallelism across replicas, fewer round trips per step, asynchronous variants for slow links, checkpoints.
+2. Scale-out control plane, failure domains, rebalancing, checksums.
+3. Sub-layer sharding and sparse (MoE) models.
+4. Security and WAN transport; dedicated-hardware workers.
+
+The file signature inside weight files still reads "TINYLLM1" (the project's original name) so existing files stay readable.

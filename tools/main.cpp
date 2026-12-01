@@ -1,0 +1,271 @@
+// swarmllm CLI:  init | status | train | sample | serve
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include "master.hpp"
+#include "server.hpp"
+#include "dtrain.hpp"
+#include "train.hpp"
+#include "worker.hpp"
+
+using namespace swarm;
+static std::vector<std::string> A;
+static std::string opt(const char* k, const char* def) { for (size_t i = 0; i + 1 < A.size(); i++) if (A[i] == k) return A[i + 1]; return def; }
+static double optd(const char* k, double def) { return atof(opt(k, std::to_string(def).c_str()).c_str()); }
+
+static size_t parse_size(const std::string& t) {
+  double v = atof(t.c_str()); char u = t.empty() ? 0 : toupper(t.back());
+  return (size_t)(v * (u == 'T' ? 1e12 : u == 'G' ? 1e9 : u == 'M' ? 1e6 : u == 'K' ? 1e3 : 1));
+}
+static std::string hs(double b) { const char* u[] = {"B", "KB", "MB", "GB", "TB"}; int i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } char buf[32]; snprintf(buf, 32, i ? "%.1f %s" : "%.0f %s", b, u[i]); return buf; }
+using net::http_call;
+
+// Upload a (trained) local model into the running cluster: build each shard's file image from the local
+// weights and write it to EVERY node holding a copy, as one new version, while the master keeps the
+// model out of service so no request ever sees layers of two versions.
+static int cmd_push(const std::string& local_dir, const std::string& master_http) {
+  Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver()); const Config& c = cl.cfg;
+  Json st = Json::parse(http_call(master_http, "GET", "/status"));
+  const Json& cj = st.get("config");
+  if (cj.is_null()) throw std::runtime_error("master did not report a model config");
+  if ((int)cj.get("vocab").num() != c.vocab || (int)cj.get("d").num() != c.d || (int)cj.get("layers").num() != c.layers || (int)cj.get("heads").num() != c.heads || (int)cj.get("ctx").num() != c.ctx || (int)cj.get("ff").num() != c.ff)
+    throw std::runtime_error("model config mismatch: cluster " + cj.dump() + " vs local vocab=" + std::to_string(c.vocab) + " d=" + std::to_string(c.d) + " layers=" + std::to_string(c.layers) + " heads=" + std::to_string(c.heads) + " ctx=" + std::to_string(c.ctx) + " ff=" + std::to_string(c.ff));
+  std::map<std::string, std::pair<std::string, int>> addr;   // alive nodes
+  for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string a = n.get("address").s; auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
+  long newv = 0; for (auto& s : st.get("shards").a) newv = std::max<long>(newv, (long)s.get("version").num()); newv++;
+  printf("pushing %s (%zu params) as version %ld to %zu alive nodes\n", local_dir.c_str(), count_params(c), newv, addr.size());
+  http_call(master_http, "POST", "/admin/maintenance", "{\"on\":true}");
+  size_t bytes = 0; int copies = 0;
+  for (auto& s : st.get("shards").a) {
+    std::string shard = s.get("name").s;
+    std::string img = WeightStore::build(shard_specs(c, shard), [&](const std::string& t) -> const float* { return m.W(t); });
+    int ok = 0;
+    for (auto& cp : s.get("copies").a) {   // stale copies too; copies on dead nodes are refreshed by the master when those nodes return
+      auto it = addr.find(cp.get("node").s); if (it == addr.end()) continue;
+      auto r = net::rpc(it->second.first, it->second.second, "PUT " + shard + " " + std::to_string(newv), &img, 2000, 120000);
+      if (!r.ok) throw std::runtime_error("PUT " + shard + " to " + cp.get("node").s + " failed: " + r.line + " (model left in maintenance mode)");
+      ok++; copies++; bytes += img.size();
+    }
+    if (!ok) throw std::runtime_error("shard " + shard + " has no live holder (model left in maintenance mode)");
+    printf("  %-5s %9s -> %d node(s)\n", shard.c_str(), hs((double)img.size()).c_str(), ok); fflush(stdout);
+  }
+  Json r = Json::parse(http_call(master_http, "POST", "/admin/maintenance", "{\"on\":false}"));
+  if (!r.get("ok").b) throw std::runtime_error("master refuses to resume serving: " + r.get("message").s + " (model left in maintenance mode)");
+  printf("done: %d shard copies written (%s); %s; back in service\n", copies, hs((double)bytes).c_str(), r.get("message").s.c_str());
+  return 0;
+}
+
+static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0fs", s); else if (s < 5400) snprintf(b, 32, "%.0fm%02.0fs", s / 60, std::fmod(s, 60)); else snprintf(b, 32, "%.1fh", s / 3600); return b; }
+
+
+// Export the cluster's current weights into a local model directory (the inverse of push). Refuses if the shards are not all at one version.
+static int cmd_pull(const std::string& local_dir, const std::string& master_http) {
+  Json st = Json::parse(http_call(master_http, "GET", "/status")); const Json& cj = st.get("config");
+  if (cj.is_null()) throw std::runtime_error("master did not report a model config");
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num();
+  if (!std::filesystem::exists(local_dir + "/cluster.txt")) Cluster::create(local_dir, c, 1);
+  Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver());
+  if (cl.cfg.d != c.d || cl.cfg.layers != c.layers || cl.cfg.heads != c.heads || cl.cfg.ctx != c.ctx || cl.cfg.ff != c.ff) throw std::runtime_error("local model dimensions differ from the cluster's");
+  std::map<std::string, std::pair<std::string, int>> addr;
+  for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string a = n.get("address").s; auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
+  long v0 = -1;
+  for (auto& s : st.get("shards").a) { long v = (long)s.get("version").num(); if (v0 < 0) v0 = v; else if (v != v0) throw std::runtime_error("shards are at different versions (" + s.get("name").s + " is at " + std::to_string(v) + ", others at " + std::to_string(v0) + "): a push or training run is not finished"); }
+  for (auto& s : st.get("shards").a) {
+    std::string shard = s.get("name").s, w, o; bool got = false;
+    for (auto& cp : s.get("copies").a) {
+      auto it = addr.find(cp.get("node").s); if (it == addr.end() || !cp.get("fresh").b) continue;
+      auto r = net::rpc(it->second.first, it->second.second, "GET " + shard, nullptr, 2000, 120000); if (!r.ok) continue;
+      split_bundle(r.payload, w, o); got = true; break;
+    }
+    if (!got) throw std::runtime_error("no live fresh copy of shard " + shard);
+    WeightStore ws; ws.adopt(w);
+    for (auto& sp : shard_specs(c, shard)) memcpy(m.W(sp.name), ws.data(sp.name), spec_numel(sp) * sizeof(float));
+  }
+  for (auto& n : cl.nodes) n->ws.flush();
+  printf("pulled version %ld (%zu parameters) into %s\n", v0, count_params(c), local_dir.c_str()); return 0;
+}
+
+static void print_cluster(const Json& s) {
+  std::string h = s.get("health").s; for (auto& ch : h) ch = toupper(ch);
+  auto& m = s.get("model"); auto& cp = s.get("capacity");
+  printf("cluster %s | replication R=%d | nodes %d/%d alive | model %s (x%d = %s stored) | usable capacity %s%s\n", h.c_str(), (int)s.get("replication").num(),
+         (int)s.get("nodes_alive").num(), (int)s.get("nodes_total").num(), hs(m.get("bytes").num()).c_str(), (int)s.get("replication").num(), hs(cp.get("bytes_stored_at_full_replication").num()).c_str(),
+         hs(cp.get("usable_model_bytes").num()).c_str(), cp.get("has_unlimited_nodes").b ? " (+unlimited nodes)" : "");
+  auto& pl = s.get("pipeline");
+  if (!pl.is_null()) {
+    if (pl.get("available").b) { std::string r; for (auto& h : pl.get("route").a) { std::string ss; for (auto& x : h.get("shards").a) ss += (ss.empty() ? "" : ",") + x.s; r += (r.empty() ? "" : " -> ") + h.get("node").s + "[" + ss + "]"; }
+      printf("pipeline: %d hops: %s\n", (int)pl.get("hops").num(), r.c_str()); }
+    else printf("pipeline: UNAVAILABLE (%s)\n", pl.get("error").s.c_str());
+  }
+  { auto& pf = s.get("perf"); if (!pf.is_null() && pf.get("hops_done").num() > 0)
+      printf("latency: %.0f hops, avg %.2f ms per hop (worker compute %.2f ms) | steps: %.0f prefill, %.0f cached decode, %.0f recoveries | batching %s%s: %.0f batches, avg %.1f sessions each\n", pf.get("hops_done").num(), pf.get("avg_hop_ms").num(), pf.get("avg_worker_compute_ms").num(),
+             pf.get("prefill_steps").num(), pf.get("decode_steps").num(), pf.get("recoveries").num(), pf.get("batching").b ? "on" : "off", pf.get("batching").b ? (pf.get("batching_engaged").b ? " (engaged)" : " (idle: hops cost only < 0.6 ms)") : "", pf.get("batches").num(), pf.get("avg_batch").num()); }
+  { auto& ms = s.get("master"); auto& nt = s.get("network");
+    if (!ms.is_null() && !nt.is_null()) {
+      printf("MASTER  '%s'  api %s  control :%d | up %s | rss %s | load %.1f on %d hw threads | state dir free %s\n", ms.get("name").s.c_str(), ms.get("address").s.c_str(), (int)ms.get("control_port").num(), dur(ms.get("uptime_s").num()).c_str(),
+             hs(ms.get("rss_bytes").num()).c_str(), ms.get("load1").num(), (int)ms.get("hw_threads").num(), hs(ms.get("state_dir_fs_free_bytes").num()).c_str());
+      printf("NETWORK %d/%d nodes alive on %d machine(s) | %d compute threads in use of %d hw threads | disk quota %s (used %s) | RAM quota %s (in use %s) | machine disks: %s free of %s\n",
+             (int)nt.get("nodes_alive").num(), (int)nt.get("nodes_total").num(), (int)nt.get("machines").num(), (int)nt.get("threads_configured").num(), (int)nt.get("hw_threads_total").num(),
+             nt.get("disk_quota_unlimited_nodes").b ? "unlimited+" : hs(nt.get("disk_quota_bytes").num()).c_str(), hs(nt.get("disk_used_bytes").num()).c_str(), hs(nt.get("ram_quota_bytes").num()).c_str(), hs(nt.get("ram_in_use_bytes").num()).c_str(),
+             hs(nt.get("machine_fs_free_bytes").num()).c_str(), hs(nt.get("machine_fs_total_bytes").num()).c_str());
+      printf("        model %s x%d replicas = %s stored = %.2f%% of the disk quota; usable model capacity %s\n", hs(nt.get("model_bytes").num()).c_str(), (int)s.get("replication").num(), hs(nt.get("model_stored_bytes").num()).c_str(),
+             100 * nt.get("model_fill").num(), hs(nt.get("usable_model_bytes").num()).c_str());
+    } }
+  printf("%-5s %-5s %-15s %-17s %-8s %-17s %6s %4s %-11s %s\n", "NODE", "STATE", "ADDRESS", "DISK used/quota", "FS free", "RAM used/quota", "RAMhit", "SESS", "THR load/hw", "SHARDS");
+  for (auto& n : s.get("nodes").a) {
+    std::string sh; for (auto& x : n.get("shards").a) sh += (sh.empty() ? "" : ",") + x.s;
+    auto pair = [](double used, double quota) { return hs(used) + "/" + (quota ? hs(quota) : std::string("inf")); };
+    double hits = n.get("cache_hits").num(), miss = n.get("cache_misses").num(); char hr[16]; if (hits + miss > 0) snprintf(hr, 16, "%.0f%%", 100 * hits / (hits + miss)); else snprintf(hr, 16, "-");
+    char cpu[32]; snprintf(cpu, 32, "%d %.1f/%d", (int)n.get("threads").num(), n.get("load1").num(), (int)n.get("hw_threads").num());
+    printf("%-5s %-5s %-15s %-17s %-8s %-17s %6s %4d %-11s %s\n", n.get("name").s.c_str(), n.get("state").s.substr(0, 5).c_str(), n.get("address").s.c_str(), pair(n.get("used_bytes").num(), n.get("quota_bytes").num()).c_str(),
+           hs(n.get("fs_free_bytes").num()).c_str(), pair(n.get("ram_weights_bytes").num() + n.get("ram_kv_bytes").num(), n.get("ram_quota_bytes").num()).c_str(), hr, (int)n.get("sessions").num(), cpu, sh.c_str());
+  }
+  { auto& tr = s.get("training"); if (!tr.is_null() && tr.get("step").num() > 0)
+      printf("TRAINING %s: step %d/%d | loss %.3f | gnorm %.2f | lr %.5f | %.0f tok/s\n", tr.get("active").b ? "running" : "last run", (int)tr.get("step").num(), (int)tr.get("steps").num(), tr.get("loss").num(), tr.get("gnorm").num(), tr.get("lr").num(), tr.get("tok_s").num()); }
+  { auto& rq = s.get("requests"); if (!rq.is_null()) {
+      size_t na = rq.get("active").a.size(); printf("REQUESTS %zu running", na);
+      for (auto& x : rq.get("active").a) printf(" | %s: %d tok in %.1fs", x.get("id").s.c_str(), (int)x.get("new_tokens").num(), x.get("seconds").num());
+      auto& rc = rq.get("recent").a; if (!rc.empty()) { printf("\n  recent:"); for (size_t i = rc.size() > 4 ? rc.size() - 4 : 0; i < rc.size(); i++) printf(" [%s %d+%d tok %.1f tok/s%s]", rc[i].get("id").s.c_str(), (int)rc[i].get("prompt_tokens").num(), (int)rc[i].get("new_tokens").num(), rc[i].get("tok_per_s").num(), rc[i].get("error").s.empty() ? "" : " FAILED"); }
+      printf("\n"); } }
+  printf("%-6s %4s  %-6s %s\n", "SHARD", "VER", "HEALTH", "COPIES (* = fresh, alive)");
+  for (auto& x : s.get("shards").a) {
+    std::string cs; for (auto& c : x.get("copies").a) cs += (cs.empty() ? "" : " ") + c.get("node").s + (c.get("fresh").b ? "*" : c.get("alive").b ? "(stale)" : "(dead)");
+    printf("%-6s %4d  %-6s %s\n", x.get("name").s.c_str(), (int)x.get("version").num(), x.get("health").s.c_str(), cs.c_str());
+  }
+}
+
+static void print_status(Cluster& cl) {
+  auto s = cl.status(); auto& m = s.get("model");
+  printf("nodes: %d | params: %.0f (%.2f MB fp32) | d=%d layers=%d heads=%d ctx=%d\n", (int)s.get("node_count").num(),
+         m.get("params").num(), m.get("bytes_fp32").num() / 1e6, (int)m.get("d_model").num(), (int)m.get("layers").num(), (int)m.get("heads").num(), (int)m.get("context").num());
+  for (auto& n : s.get("nodes").a) {
+    printf("  node%d  layers [%d..%d]%s%s  %8.0f params  %s\n", (int)n.get("id").num(), (int)n.get("layer_lo").num(), (int)n.get("layer_hi").num(),
+           n.get("holds_embeddings").b ? " +embeddings" : "", n.get("holds_head").b ? " +head" : "", n.get("params").num(), n.get("dir").s.c_str());
+    if (n.get("quota_unlimited").b) printf("         quota: unlimited, fs free %.1f GB\n", n.get("filesystem_free_bytes").num() / 1e9);
+    else printf("         quota: %.2f GB, model uses %.4f GB, quota free %.2f GB, fs free %.1f GB\n", n.get("quota_bytes").num() / 1e9, n.get("file_bytes").num() / 1e9, n.get("quota_free_bytes").num() / 1e9, n.get("filesystem_free_bytes").num() / 1e9);
+  }
+}
+
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; i++) A.push_back(argv[i]);
+  if (A.size() < 2) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker --name w1 --dir D --port 7101 --master 127.0.0.1:7000 --quota 8G --ram 1G [--threads N --ram-policy scan|lru --prefetch --kv-max 0.5] | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+      "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
+  try {
+    if (A[0] == "cluster-init") {
+      Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), opt("--cluster-name", "swarm"));
+      printf("master state created in %s: %zu params, %zu shards, R=%d\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2)); return 0;
+    }
+    if (A[0] == "master") {   // add --batch to enable continuous batching (off by default)  // control port for workers + the public HTTP API (Anthropic/OpenAI/admin) on --http
+      Master m(opt("--dir", "")); DistBackend be(m); std::string host = opt("--host", "127.0.0.1"), name = opt("--name", "swarmllm-0"); int http = (int)optd("--http", 7080);
+      m.set_info(host, http); for (auto& a : A) if (a == "--batch") m.set_batching(true);
+      std::thread([&] { Server(be, name).run(host, http); }).detach();
+      m.run(host, (int)optd("--port", 7000)); return 0;
+    }
+    if (A[0] == "worker") {
+      std::string mh = opt("--master", "127.0.0.1:7000"); auto cpos = mh.find(':');
+      const size_t kDisk = 8000000000ull, kRam = 1000000000ull;   // agreed per-worker budgets (8 GB disk, 1 GB RAM) unless --force-quota
+      bool force = false, prefetch = false; for (auto& a : A) { if (a == "--force-quota") force = true; if (a == "--prefetch") prefetch = true; }
+      size_t disk = parse_size(opt("--quota", "8G")), ram = parse_size(opt("--ram", "1G"));
+      if ((disk == 0 || disk > kDisk) && !force) { fprintf(stderr, "worker disk quota clamped to 8G (asked for %s; pass --force-quota to override)\n", opt("--quota", "unlimited").c_str()); disk = kDisk; }
+      if ((ram == 0 || ram > kRam) && !force) { fprintf(stderr, "worker RAM quota clamped to 1G (asked for %s; pass --force-quota to override)\n", opt("--ram", "unlimited").c_str()); ram = kRam; }
+      WorkerOpts wo; wo.name = opt("--name", "w"); wo.dir = opt("--dir", ""); wo.host = opt("--host", "127.0.0.1"); wo.port = (int)optd("--port", 7101);
+      wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); wo.disk_quota = disk; wo.ram_quota = ram; wo.prefetch = prefetch;
+      wo.policy = opt("--ram-policy", "scan") == "lru" ? ShardCache::Policy::Lru : ShardCache::Policy::Scan; wo.threads = (int)optd("--threads", 2); wo.kv_frac = optd("--kv-max", 0.5);
+      set_threads(wo.threads); Worker(wo).run(); return 0;
+    }
+    if (A[0] == "pull") return cmd_pull(A.size() > 1 ? A[1] : "", opt("--master", "127.0.0.1:7080"));
+    if (A[0] == "dtrain") {   // distributed training over the worker pipeline
+      DTrainOpts o; o.master = opt("--master", "127.0.0.1:7080"); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
+      o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);
+      return DistTrainer(o).run();
+    }
+    if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", opt("--master", "127.0.0.1:7080"));
+    if (A[0] == "ctl") {  // swarmllm ctl HOST:HTTPPORT status | health | replication N
+      std::string what = A.size() > 2 ? A[2] : "status";
+      if (what == "replication") { printf("%s\n", http_call(A[1], "POST", "/admin/replication", "{\"replication\":" + A[3] + "}").c_str()); return 0; }
+      if (what == "watch") {   // live view: refresh every second (Ctrl-C to quit)
+        for (;;) { Json w; try { w = Json::parse(http_call(A[1], "GET", "/status")); } catch (std::exception& e) { printf("\033[H\033[2Jcannot reach %s: %s\n", A[1].c_str(), e.what()); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }
+          printf("\033[H\033[2J"); print_cluster(w); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); }
+      }
+      Json s = Json::parse(http_call(A[1], "GET", "/status"));
+      if (what == "health") puts(s.get("health").s.c_str()); else print_cluster(s);
+      return 0;
+    }
+  } catch (std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }
+  if (optd("--threads", 0) > 0 && A[0] != "worker") set_threads((int)optd("--threads", 0));
+  std::string cmd = A[0], dir = A[1];
+  try {
+    if (cmd == "init") {
+      Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4);
+      c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+      int nodes = (int)optd("--nodes", 1);
+      std::vector<size_t> quotas;  // --quota 500G,200G,...  (one value = same for all nodes)
+      { std::string q = opt("--quota", ""); size_t pos = 0;
+        while (!q.empty() && pos <= q.size()) { size_t e = q.find(',', pos); if (e == std::string::npos) e = q.size();
+          std::string t = q.substr(pos, e - pos); double v = atof(t.c_str()); char u = t.empty() ? 0 : toupper(t.back());
+          quotas.push_back((size_t)(v * (u == 'T' ? 1e12 : u == 'G' ? 1e9 : u == 'M' ? 1e6 : u == 'K' ? 1e3 : 1))); pos = e + 1; }
+        if (quotas.size() == 1) quotas.assign(nodes, quotas[0]); }
+      Cluster::create(dir, c, nodes, quotas);
+      Cluster cl; cl.open(dir); Model m(cl.cfg, cl.resolver()); m.init_random((uint64_t)optd("--seed", 1));
+      print_status(cl); return 0;
+    }
+    Cluster cl; cl.open(dir);
+    if (cmd == "status") { print_status(cl); return 0; }
+    Model m(cl.cfg, cl.resolver());
+    if (cmd == "diff") {   // swarmllm diff DIR_A DIR_B : per tensor, how many weights differ (bitwise) and by how much
+      Cluster cb; cb.open(A.size() > 2 ? A[2] : ""); Model mb(cb.cfg, cb.resolver()); size_t nd_total = 0;
+      for (auto& sp : model_specs(cl.cfg)) {
+        const float* x = m.W(sp.name); const float* y = mb.W(sp.name); size_t n = spec_numel(sp), nd = 0; double mx = 0;
+        for (size_t i = 0; i < n; i++) if (memcmp(&x[i], &y[i], 4) != 0) { nd++; mx = std::max(mx, (double)std::fabs(x[i] - y[i])); }
+        if (nd) printf("  %-12s %7zu of %7zu weights differ, max |difference| %.3g\n", sp.name.c_str(), nd, n, mx);
+        nd_total += nd;
+      }
+      printf("%zu weights differ in total\n", nd_total); return 0;
+    }
+    if (cmd == "sum") {   // fingerprint of all weights (FNV-1a over the raw bytes): equal hash == bit-identical model
+      uint64_t h = 1469598103934665603ull; size_t total = 0;
+      for (auto& sp : model_specs(cl.cfg)) { const unsigned char* b = (const unsigned char*)m.W(sp.name); size_t n = spec_numel(sp); total += n; for (size_t i = 0; i < n * 4; i++) { h ^= b[i]; h *= 1099511628211ull; } }
+      printf("%016llx  (%zu parameters)\n", (unsigned long long)h, total); return 0;
+    }
+    if (cmd == "train") {
+      std::ifstream f(opt("--data", ""), std::ios::binary); std::string data((std::istreambuf_iterator<char>(f)), {});
+      int T = cl.cfg.ctx, B = (int)optd("--batch", 8), steps = (int)optd("--steps", 500); float lr0 = (float)optd("--lr", 3e-3);
+      if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
+      size_t nval = data.size() / 20, ntr = data.size() - nval;
+      const uint64_t seed = (uint64_t)optd("--seed", 42); const int log_every = (int)optd("--log-every", 25);
+      std::mt19937_64 rng(42); m.zero_grads();   // rng: validation windows only; training batches are a function of (seed, step)
+      auto window = [&](size_t lo, size_t hi, std::vector<int>& s) { size_t st = lo + rng() % (hi - lo - T - 1); for (int i = 0; i <= T; i++) s[i] = (unsigned char)data[st + i]; };
+      auto val = [&] { std::vector<int> s(T + 1); double l = 0; for (int i = 0; i < 20; i++) { window(ntr, data.size(), s); l += m.fwd_bwd(s.data(), T, 0.f); } return l / 20; };
+      printf("training on %zu bytes (%zu val), %zu params, batch %d x ctx %d\n", data.size(), nval, count_params(cl.cfg), B, T);
+      auto t0 = std::chrono::steady_clock::now(); std::vector<int> s(T + 1);
+      const int stop_after = (int)optd("--stop-after", 0);
+      for (int step = 1; step <= steps; step++) {
+        if (stop_after > 0 && step > stop_after) break;
+        float lr = lr_at(step, steps, lr0);
+        m.zero_grads(); double loss = 0;
+        auto batch = sample_batch(data, ntr, T, B, seed, step);
+        for (int b = 0; b < B; b++) loss += m.fwd_bwd(batch[b].data(), T, 1.f / B);
+        float gn = m.adam_step(lr);
+        if (step % log_every == 0 || step == 1 || step == steps) {
+          double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss / B, gn, lr, (double)step * B * T / secs); fflush(stdout);
+        }
+      }
+      printf("val loss %.3f (uniform baseline %.3f)\n", val(), std::log(256.0));
+      for (auto& n : cl.nodes) n->ws.flush();
+      return 0;
+    }
+    std::mt19937_64 rng(std::random_device{}());
+    if (cmd == "sample") {
+      std::string pr = opt("--prompt", "The "); std::vector<int> t; for (unsigned char ch : pr) t.push_back(ch);
+      fputs(pr.c_str(), stdout);
+      m.generate(t, (int)optd("--n", 200), (float)optd("--temp", 0.8), 40, rng, [](int b) { putchar(b); return true; }); puts("");
+      return 0;
+    }
+    if (cmd == "serve") { LocalBackend be(m, cl); Server(be, opt("--name", "swarmllm-0")).run(opt("--host", "127.0.0.1"), (int)optd("--port", 8080)); return 0; }
+  } catch (std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }
+  fprintf(stderr, "unknown command %s\n", cmd.c_str()); return 1;
+}
