@@ -260,6 +260,7 @@ int main(int argc, char** argv) {
       if ((ram == 0 || ram > kRam) && !force) { fprintf(stderr, "worker RAM quota clamped to 1G (asked for %s; pass --force-quota to override)\n", opt("--ram", "unlimited").c_str()); ram = kRam; }
       const char* home = getenv("HOME");
       WorkerOpts wo; wo.name = opt("--name", ""); wo.host = opt("--host", ""); wo.advertise = opt("--advertise", ""); wo.port = (int)optd("--port", 0);
+      wo.ram_dir = opt("--ram-dir", ""); wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
       wo.eligible = !nomaster;
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
@@ -280,6 +281,7 @@ int main(int argc, char** argv) {
     if (A[0] == "dtrain") {   // distributed training over the worker pipeline
       DTrainOpts o; o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
       o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);
+      o.snapshot_every = (int)optd("--snapshot-every", 100); for (auto& a : A) if (a == "--no-ram") o.ram = false;
       return DistTrainer(o).run();
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));

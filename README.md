@@ -162,6 +162,12 @@ which wears an SSD for no benefit: it measured about 3 MB/s for a 44 MB model. T
     ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
     ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory
 
+**Training state lives in the workers' RAM.** Overwriting the weights and the Adam state at every step would wear the workers' SSDs (about 3x the
+model per replica per step), so `dtrain` keeps the working state in a RAM-backed directory on each worker and writes snapshots to disk every
+`--snapshot-every N` steps (default 100) and at the end. A restarted worker keeps its state; after a reboot the trainer goes back to the newest snapshot
+every shard has and replays the lost steps, so the result is still bit-identical (`tests/ramstate_demo.sh`: 20x fewer bytes written, and a reboot of
+all or most workers changes nothing in the end). `--no-ram` commits every step to disk instead; a worker without tmpfs makes the whole run do that.
+
 **What "distributed" means here.** The model is split across the workers: each one runs the forward and backward pass for the layers it holds
 and keeps their gradients and optimizer state, replicated on other workers. That is *model (pipeline) parallelism*: it is what lets a model
 larger than one machine be trained. It is **not a speed-up**. One trainer process drives each step, the batch and all activations pass through
@@ -238,11 +244,11 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm`. Writes the master's state. The model dimensions are fixed here. `--heads` must divide `--d`. |
 | `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
 | `leader` | print the swarm(s) announcing themselves on this network: name, term, API and control address |
-| `worker` | `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `worker` | `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
 | `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
-| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` - train across the swarm; run again to resume |
+| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
 | `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
 | `grow SRC NEW` | `--add-layers N` `--at POS` `--ff NEW_FF` `--ckpt DIR` `--out-ckpt DIR` `--seed 1` - a bigger model that computes the same function (see Growing a model) |
@@ -267,6 +273,7 @@ run them next to a real swarm on the same ports):
 | script | what it checks |
 |---|---|
 | `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
+| `tests/ramstate_demo.sh` | RAM-resident training state: far fewer bytes written to disk than per-step commits, and a reboot of every worker (or of most of them) still ends with weights identical to single-process training |
 | `tests/join_demo.sh` | workers started with only `--master` and quotas: random IDs, free ports, identity survives a restart, a shared data directory is refused |
 | `tests/growth_demo.sh` | grow a model and its checkpoint: identical generation, the grown run resumes and its next loss is bit-for-bit the old model's, it keeps training; the source is untouched |
 | `tests/determinism_demo.sh` | training at 1, 3 and 16 threads gives identical weights (and fails on a crash or an untouched model) |

@@ -26,6 +26,7 @@ struct DTrainOpts {
   std::string master = "127.0.0.1:7080", data;
   int steps = 100, batch = 8, retries = 6, log_every = 1, stop_after = 0;   // stop_after: pause after this step (the schedule still covers `steps`); run again to continue
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
+  bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
 };
 
 class DistTrainer {
@@ -39,6 +40,7 @@ class DistTrainer {
     if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
     const size_t ntr = data.size() - data.size() / 20;
     long done = 0; std::string err;
+    if (o_.ram) sync_with_snapshots();   // after a reboot or a partial loss: go back to the newest snapshot every shard has
     if (!find_start(done, err)) { fprintf(stderr, "cannot start: %s\n", err.c_str()); return 1; }   // resumes where the shards' AdamW state says training stopped
     st = status(); Plan p0; if (!plan(st, p0, err)) { fprintf(stderr, "cannot plan a route: %s\n", err.c_str()); return 1; }
     printf("distributed training on %zu hops: %zu bytes of data, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), data.size(), count_params(cfg_), o_.batch, T, done + 1, o_.steps);
@@ -46,17 +48,25 @@ class DistTrainer {
     if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
     set_maintenance(true);   // the model changes with every step: keep it out of service
     struct Resume { DistTrainer* t; ~Resume() { t->set_maintenance(false); } } resume{this};
-    auto t0 = std::chrono::steady_clock::now();
+    if (o_.ram) {
+      ram_ = enter_ram_mode();
+      if (ram_) printf("working state kept in the workers' RAM, snapshot to disk every %d steps and at the end\n", o_.snapshot_every);
+      else fprintf(stderr, "note: a worker cannot keep the training state in RAM (no tmpfs, or not enough RAM): committing every step to disk instead\n");
+    }
+    auto t0 = std::chrono::steady_clock::now(); long cur = done;
     try {
       for (int step = (int)done + 1; step <= last; step++) {
-        float gn = 0; double loss = run_step(step, data, ntr, gn);
+        float gn = 0; double loss = run_step(step, data, ntr, gn); cur = step;
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         report(step, loss, gn, lr_at(step, o_.steps, o_.lr), (double)(step - done) * o_.batch * T / secs, step < last);
         if (step % o_.log_every == 0 || step == (int)done + 1 || step == last) {
           printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, lr_at(step, o_.steps, o_.lr), (double)(step - done) * o_.batch * T / secs); fflush(stdout);
         }
+        if (ram_ && o_.snapshot_every > 0 && step % o_.snapshot_every == 0 && step != last) snapshot(step);
       }
-    } catch (std::exception& e) { fprintf(stderr, "training stopped: %s\n(the model is consistent at the last committed step; run the same command again to resume)\n", e.what()); return 1; }
+    } catch (FatalStep& e) { fprintf(stderr, "training stopped: %s\n", e.what()); return 1; }   // a torn commit: leave the RAM state exactly as it is, the next run completes it
+    catch (std::exception& e) { fprintf(stderr, "training stopped: %s\n(the model is consistent at the last committed step; run the same command again to resume)\n", e.what()); finish_ram(cur); return 1; }
+    finish_ram(cur);
     return 0;
   }
 
@@ -144,6 +154,62 @@ class DistTrainer {
     }
     err = "shards are at different optimizer steps and the staged update is gone; restore a consistent model (re-push a saved one) first";
     return false;
+  }
+
+  // ---- RAM-resident working state (the workers' side: TRAMON / TSNAP / TSNAPGC / TSNAPS / TRESTORE; docs/DESIGN.md, "Write endurance") ----------------
+  bool ram_ = false;
+  std::vector<Addr> alive_nodes() {
+    Json st = status(); std::vector<Addr> v;
+    for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); v.push_back(Addr{n.get("name").s, ad.substr(0, c), atoi(ad.c_str() + c + 1)}); }
+    return v;
+  }
+  std::vector<net::Reply> ask_all(const std::vector<Addr>& nodes, const std::string& line, int io_ms = 600000) {   // the same request to every node, in parallel
+    std::vector<net::Reply> r(nodes.size()); std::vector<std::thread> th;
+    for (size_t i = 0; i < nodes.size(); i++) th.emplace_back([&, i] { r[i] = net::rpc(nodes[i].host, nodes[i].port, line, nullptr, 2000, io_ms); });
+    for (auto& t : th) t.join();
+    return r;
+  }
+  std::string all_shards() const { std::string a; for (auto& s : shard_names(cfg_)) a += (a.empty() ? "" : ",") + s; return a; }
+  // Every node moves the shards it holds into RAM. All or nothing: if any node cannot, none does and the run commits every step to disk.
+  bool enter_ram_mode() {
+    auto nodes = alive_nodes(); auto rs = ask_all(nodes, "TRAMON " + all_shards()); bool ok = true;
+    for (auto& r : rs) { if (!r.ok) { ok = false; continue; } std::istringstream ls(r.payload); std::string s, m; while (ls >> s >> m) if (m == "disk") ok = false; }
+    if (!ok) ask_all(nodes, "TRESTORE -1");
+    return ok;
+  }
+  bool snapshot(long step) {   // every node writes its RAM-resident shards to disk as a set; only when all have, the older sets are deleted
+    auto nodes = alive_nodes(); auto rs = ask_all(nodes, "TSNAP " + std::to_string(step));
+    for (auto& r : rs) if (!r.ok) { fprintf(stderr, "warning: the snapshot at step %ld failed (%s): the previous one stays valid\n", step, r.line.c_str()); return false; }
+    ask_all(nodes, "TSNAPGC " + std::to_string(step)); return true;
+  }
+  void finish_ram(long step) {   // training ended with a consistent model at `step`: make it durable and go back to ordinary files
+    if (!ram_) return;
+    if (!snapshot(step)) { fprintf(stderr, "the final snapshot failed: the training state stays in the workers' RAM; run the same command again to continue or to retry\n"); return; }
+    auto nodes = alive_nodes(); ask_all(nodes, "TRESTORE " + std::to_string(step)); ask_all(nodes, "TSNAPGC 4611686018427387904"); ram_ = false;
+  }
+  long common_snapshot(const std::vector<Addr>& nodes) {   // the newest step for which every shard has a complete set on some node, or -1
+    std::map<std::string, std::set<long>> have;
+    for (auto& r : ask_all(nodes, "TSNAPS", 60000)) if (r.ok) { std::istringstream ls(r.payload); std::string s; long st, v; while (ls >> s >> st >> v) have[s].insert(st); }
+    long best = -1; if (have.empty() || have.size() < shard_names(cfg_).size()) return -1;
+    for (long st : have.begin()->second) { bool all = true; for (auto& sh : shard_names(cfg_)) if (!have[sh].count(st)) { all = false; break; } if (all) best = std::max(best, st); }
+    return best;
+  }
+  // After a reboot the RAM state is gone and the disk holds the last snapshot; after a partial loss the survivors are ahead of the rebooted. If some shard has
+  // no copy at the newest step, or the disk is behind the snapshots, go back to the newest snapshot every shard has (training then replays the same steps).
+  void sync_with_snapshots() {
+    auto nodes = alive_nodes(); const long snap = common_snapshot(nodes); if (snap < 0) return;
+    std::map<std::string, long> best; for (auto& sh : shard_names(cfg_)) best[sh] = -1;
+    for (auto& a : nodes) {
+      auto x = net::rpc(a.host, a.port, "TVER", nullptr, 1000, 10000); if (!x.ok) continue;
+      std::istringstream ls(x.payload); std::string sh; long v; while (ls >> sh >> v) {
+        auto r = net::rpc(a.host, a.port, "TINFO " + sh, nullptr, 2000, 20000); long vv = 0, t = -1; if (r.ok) sscanf(r.line.c_str(), "OK %ld %ld", &vv, &t);
+        if (best.count(sh)) best[sh] = std::max(best[sh], std::max(0L, t));
+      }
+    }
+    long lo = LONG_MAX, hi = -1; for (auto& [sh, t] : best) { lo = std::min(lo, t); hi = std::max(hi, t); }
+    if (lo >= 0 && hi - lo <= 1 && hi >= snap) return;   // the live state is complete, consistent and not older than the snapshots (a one-step gap is a torn commit: find_start completes it)
+    fprintf(stderr, "restoring the snapshot at step %ld (the live shards are at steps %ld..%ld)\n", snap, lo, hi);
+    ask_all(nodes, "TRESTORE " + std::to_string(snap));
   }
   void abort_all(const Json* st) {
     try { Json s = st ? *st : status(); for (auto& n : s.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); net::rpc(ad.substr(0, c), atoi(ad.c_str() + c + 1), "TABORT", nullptr, 1000, 10000); } } catch (...) {}

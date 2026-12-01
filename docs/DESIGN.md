@@ -263,16 +263,35 @@ trainer, CLI). What is missing:
 4. Running as a service, restart after a crash, signed auto-update.
 5. The identity (and later the key pair) is already created on first start; nothing to configure.
 
-## Write endurance: keep the working state of training in RAM (partly built)
+## Write endurance: keep the working state of training in RAM (built; the daily write budget is not)
 Overwriting weights over and over wears SSDs, so the working state of training belongs in RAM and the disk should only receive snapshots.
 - **Measured** on the enwik8 run (10.9M parameters, 44 MB of weights, weights memory-mapped): the OS wrote the weights back about every 14
   seconds, **~3 MB/s = ~270 GB/day** for a model that fits in a few MB of changes per step. The write volume is "model size / flush interval"
   regardless of how little changed, so it grows with the model. Single-process `train` now keeps the weights in RAM and writes them only at
   checkpoints and at the end: 0.04 GB instead of 0.22 GB in a 70-second test, the same weights bit for bit (`--mmap-weights` keeps the old,
   disk-backed behaviour for models larger than RAM). The log reports how much the process has written to disk.
-- **Distributed training has the real problem.** A committed step stages the bundle (weights + Adam m and v = 3W per shard) on disk on every
+- **Distributed training had the real problem** (fixed, see "Built" below). A committed step stages the bundle (weights + Adam m and v = 3W per shard) on disk on every
   replica and then renames it: R x 3W written per step. For a 1B-parameter model (W = 4 GB), R = 2 that is 24 GB per step, about 200 TB/day at
   one step per 10 s - an SSD would be dead within days. Nothing is lost for the small demo model; it has to change before real scale.
+- **Built for distributed training** (`dtrain` default; `--no-ram` gives the old per-step disk commits; `tests/ramstate_demo.sh`):
+  - A worker moves the shards it trains into a RAM-backed directory (`/dev/shm/swarmllm-<hash of its data directory>`, tmpfs only; if any worker cannot,
+    none does and the run commits every step to disk, with a note). All file access goes through one `path()` function, so stage, commit, versions,
+    replication and the heartbeat inventory work unchanged but write nothing to disk per step.
+  - Every `--snapshot-every N` steps (default 100) and at the end, every worker writes its shards to disk as a **snapshot set**
+    (`<shard>.s<step>.bin/.opt/.meta`, the meta written last: a set is complete only with it). Older sets are deleted only after every worker has written
+    the new one. There is no two-phase commit to recover: a torn snapshot is just an incomplete set.
+  - A restarted worker keeps its RAM state (tmpfs outlives the process; the RAM directory is keyed by the data directory and carries an owner marker, so
+    it can only be adopted by the directory it belongs to). After a reboot the trainer **restores the newest snapshot every shard has** when the disk is
+    behind it or some shard has no surviving copy of the newest step, and replays: the batch is a pure function of (seed, step), so the replay is
+    bit-identical. If the survivors still cover every shard it simply continues from their RAM and heals the rebooted replicas.
+  - A worker that sees no training for `--ram-idle` seconds (600) writes its RAM state to disk and goes back to ordinary files, so a worker that missed the
+    end of a run cannot keep a stale RAM state.
+  - Measured (demo model, 100 steps, 4 workers, R = 2): **459 MB written with per-step commits, 22 MB with the state in RAM and a snapshot every 25 steps:
+    20x less.** The write volume is now (steps / snapshot interval) x 3W per replica instead of steps x 3W. Reboot of every worker and reboot of three
+    of four workers (kill -9 and delete the RAM directory) both end with weights bit-identical to single-process training.
+  - Costs and limits: the working set in RAM is about 6W per shard replica (live plus the staged update), so the trainable model size is bounded by the
+    training nodes' RAM (at most 60% of a worker's `--ram` quota is used for it); while snapshotting the disk needs room for the baseline and two sets
+    (about 9W); a total loss of RAM costs up to one snapshot interval of recomputation; Linux (tmpfs) only. **Not built**: the daily write budget below.
 - **Design: disk for resting state, RAM for working state.**
   1. A *train* replica keeps weights, gradients, Adam state and activations in RAM; a step commit is an in-memory version change.
   2. Durability comes from **RAM replication** (R_train >= 2 on different machines) plus **periodic consistent snapshots**: after a committed

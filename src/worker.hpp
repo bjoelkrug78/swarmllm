@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
@@ -28,6 +29,8 @@
 #include <algorithm>
 #include <map>
 #include <numeric>
+#include <set>
+#include <tuple>
 #include <memory>
 #include <random>
 #include <mutex>
@@ -48,6 +51,8 @@ struct WorkerOpts {
   std::string name, dir, host, advertise, master_host = "127.0.0.1";
   int port = 0, master_port = 7000, threads = 1, nice = 0;
   bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
+  std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/swarmllm-<hash of the data directory> (must be RAM)
+  int ram_idle_s = 600;   // no training for this long: write the RAM state to disk and go back to ordinary files (0 = never)
   size_t disk_quota = 0, ram_quota = 0;   // bytes; 0 = unlimited
   double kv_frac = 0.5;   // KV caches may use at most this share of the RAM quota
   ShardCache::Policy policy = ShardCache::Policy::Scan; bool prefetch = false;   // look-ahead prefetch: opt-in (see README: no gain when IO-bound)
@@ -64,6 +69,7 @@ class Worker {
     lock_dir(); identity();
     if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
+    ram_rebuild(); last_train_ = now_s();
     std::string listen_host = o_.host;
     if (o_.host.empty()) {   // automatic: listen on what can reach the master, advertise the address the OS uses towards it
       std::string mine = net::local_address_towards(o_.master_host, o_.master_port); if (mine.empty()) mine = "127.0.0.1";
@@ -77,7 +83,7 @@ class Worker {
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); maybe_elect(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); maybe_elect(); ram_settle(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
@@ -199,7 +205,7 @@ class Worker {
   static std::string fmt(size_t b) { if (!b) return "unlimited"; char t[32]; snprintf(t, 32, b >= (1u << 30) ? "%.1f GiB" : "%.0f MiB", b >= (1u << 30) ? b / 1073741824.0 : b / 1048576.0); return t; }
   // The weight cache gets whatever the quota leaves after the KV caches and a scratch reserve: it shrinks
   // as sessions allocate KV and grows back when they end.
-  size_t weight_cap_for(size_t kv) const { if (!o_.ram_quota) return (size_t)1 << 62; return o_.ram_quota > reserve_ + kv ? o_.ram_quota - reserve_ - kv : 0; }
+  size_t weight_cap_for(size_t kv) const { if (!o_.ram_quota) return (size_t)1 << 62; const size_t tr = ram_train_.load(); return o_.ram_quota > reserve_ + kv + tr ? o_.ram_quota - reserve_ - kv - tr : 0; }   // training state kept in RAM comes off the weight cache
   size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static size_t rss_bytes() { std::ifstream f("/proc/self/statm"); size_t a = 0, b = 0; f >> a >> b; return b * (size_t)sysconf(_SC_PAGESIZE); }
@@ -211,7 +217,127 @@ class Worker {
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); return d;
   }
 
-  std::string path(const std::string& s, const char* ext) { return o_.dir + "/shards/" + s + ext; }
+  // ---- RAM-resident training state (docs/DESIGN.md, "Write endurance") ---------------------------------------------------------------------
+  // While a shard is trained, its working files (.bin .opt .ver and the staged .next files) live in a RAM-backed directory: path() resolves
+  // there for such shards, so stage, commit, version, replication and the heartbeat inventory work unchanged but nothing is written to disk per
+  // step. Durability = the replicas' RAM plus SNAPSHOT SETS the trainer asks for every N steps: <shard>.s<step>.bin/.opt/.meta on disk (the .meta
+  // is written last: a set is complete only with it). After a reboot the trainer restores the newest set that every shard has (TRESTORE).
+  std::mutex rmu_; std::set<std::string> ramset_; std::string ramdir_; std::atomic<bool> ram_active_{false}; std::atomic<size_t> ram_train_{0};
+  std::string dpath(const std::string& s, const std::string& ext) { return o_.dir + "/shards/" + s + ext; }   // the disk copy, whatever the mode
+  std::string path(const std::string& s, const char* ext) {
+    { std::lock_guard<std::mutex> lk(rmu_); if (!ramdir_.empty() && ramset_.count(s)) return ramdir_ + "/" + s + ext; }
+    return o_.dir + "/shards/" + s + ext;
+  }
+  std::string ram_default_dir() const {   // keyed by the DATA DIRECTORY: a RAM state can only ever be adopted by the directory it belongs to
+    if (!o_.ram_dir.empty()) return o_.ram_dir;
+    char h[32]; snprintf(h, sizeof h, "%012llx", (unsigned long long)(std::hash<std::string>{}(fs::absolute(o_.dir).string()) & 0xffffffffffffull)); return std::string("/dev/shm/swarmllm-") + h;
+  }
+  std::atomic<double> last_train_{0};
+  bool ram_ready() {   // callers hold mu_
+    if (!ramdir_.empty()) return true;
+    const std::string d = ram_default_dir(); std::error_code ec; fs::create_directories(d, ec); if (ec) return false;
+    struct statfs sf{}; if (statfs(d.c_str(), &sf) != 0) return false;
+    if (o_.ram_dir.empty() && sf.f_type != 0x01021994 && sf.f_type != 0x858458f6) return false;   // not tmpfs/ramfs: the point is RAM, never a disk directory
+    { std::ofstream f(d + "/owner"); f << fs::absolute(o_.dir).string() << "\n"; }
+    ramdir_ = d; return true;
+  }
+  size_t ram_bytes() { size_t t = 0; std::error_code ec; if (!ramdir_.empty()) for (auto& e : fs::directory_iterator(ramdir_, ec)) if (e.is_regular_file(ec)) t += e.file_size(ec); return t; }
+  void ram_account() { ram_train_ = ram_bytes(); }
+  void ram_rebuild() {   // a restarted worker keeps its RAM state (tmpfs outlives the process; a reboot clears it)
+    const std::string d = ram_default_dir(); std::error_code ec; if (!fs::is_directory(d, ec)) return;
+    { std::ifstream f(d + "/owner"); std::string who; std::getline(f, who); if (who != fs::absolute(o_.dir).string()) return; }   // not ours
+    ramdir_ = d; std::set<std::string> have_;
+    for (auto& e : fs::directory_iterator(d, ec)) if (e.path().extension() == ".ver") have_.insert(e.path().stem().string());
+    for (auto& e : fs::directory_iterator(d, ec)) { const std::string n = e.path().filename().string(); if (n == "owner") continue; if (!have_.count(n.substr(0, n.find('.'))) || e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path(), ec); }
+    { std::lock_guard<std::mutex> lk(rmu_); ramset_ = have_; } ram_active_ = !have_.empty(); ram_account();
+  }
+  std::string ram_enter(const std::string& s) {   // callers hold mu_; "ram", "disk" (cannot: fall back to per-step disk commits) or "missing"
+    { std::lock_guard<std::mutex> lk(rmu_); if (ramset_.count(s)) return "ram"; }
+    if (!have(s)) return "missing";
+    if (!ram_ready()) return "disk";
+    std::error_code ec; const size_t w = fs::file_size(dpath(s, ".bin"), ec), o = fs::exists(dpath(s, ".opt")) ? fs::file_size(dpath(s, ".opt"), ec) : 2 * w, need = 2 * (w + o);   // live + the staged update next to it
+    struct statvfs vf{}; if (statvfs(ramdir_.c_str(), &vf) != 0 || (size_t)vf.f_bavail * vf.f_frsize < need) return "disk";
+    if (o_.ram_quota && ram_train_.load() + need > o_.ram_quota * 6 / 10) return "disk";   // leave the weight cache and the KV caches their room
+    for (const char* e : {".bin", ".opt", ".ver"}) if (fs::exists(dpath(s, e))) { fs::copy_file(dpath(s, e), ramdir_ + "/" + s + e, fs::copy_options::overwrite_existing, ec); if (ec) return "disk"; }   // .ver last
+    { std::lock_guard<std::mutex> lk(rmu_); ramset_.insert(s); } ram_active_ = true; cache_.invalidate(s); return "ram";
+  }
+  void ram_settle() {   // no training for a while: the RAM state goes to disk and this node is an ordinary one again (a worker that missed the end of a run must not keep a stale RAM state)
+    if (!ram_active_ || o_.ram_idle_s <= 0 || now_s() - last_train_.load() < o_.ram_idle_s) return;
+    std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_);
+    std::set<std::string> mine; { std::lock_guard<std::mutex> rl(rmu_); mine = ramset_; }
+    for (auto& s : mine) {
+      const std::string w = read_nocache(path(s, ".bin")), o = fs::exists(path(s, ".opt")) ? read_nocache(path(s, ".opt")) : ""; const long v = version(s);
+      if (w.empty() || v < 0 || !write_atomic(dpath(s, ".bin"), w).empty() || (!o.empty() && !write_atomic(dpath(s, ".opt"), o).empty())) { fprintf(stderr, "[worker] settling the RAM state of %s failed; it stays in RAM\n", s.c_str()); last_train_ = now_s(); return; }
+      if (o.empty()) fs::remove(dpath(s, ".opt"));
+      { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
+    }
+    ram_drop_all(); clear_staged(); last_train_ = now_s();
+    fprintf(stderr, "[worker %s] no training for %d s: the RAM state of %zu shards was written to disk\n", net::disp(o_.name).c_str(), o_.ram_idle_s, mine.size());
+  }
+  void ram_adopt(const std::string& s) { if (!ram_ready()) return; std::lock_guard<std::mutex> lk(rmu_); ramset_.insert(s); }   // a replica healed during RAM mode lands in RAM too
+  void ram_forget(const std::string& s) {
+    std::lock_guard<std::mutex> lk(rmu_); std::error_code ec;
+    if (!ramdir_.empty()) for (const char* e : {".bin", ".opt", ".ver", ".bin.next", ".opt.next", ".stg.next"}) fs::remove(ramdir_ + "/" + s + e, ec);
+    ramset_.erase(s);
+  }
+  void ram_drop_all() {
+    std::set<std::string> v; { std::lock_guard<std::mutex> lk(rmu_); v = ramset_; } for (auto& s : v) { ram_forget(s); cache_.invalidate(s); }
+    ram_active_ = false; ram_account();
+    if (o_.ram_dir.empty() && !ramdir_.empty()) { std::lock_guard<std::mutex> lk(rmu_); std::error_code ec; fs::remove_all(ramdir_, ec); ramdir_.clear(); }   // our own default directory goes away with its content
+  }
+  std::set<std::string> present_shards() {   // every shard this node holds: disk copies and RAM-only ones
+    std::set<std::string> r; for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".bin") r.insert(e.path().stem().string());
+    { std::lock_guard<std::mutex> lk(rmu_); r.insert(ramset_.begin(), ramset_.end()); } return r;
+  }
+  // Snapshot sets: <shard>.s<step>.bin / .opt / .meta ("<version> <step> <has opt>"), the meta last.
+  std::string snap_write(long step, std::string& done) {
+    std::set<std::string> mine; { std::lock_guard<std::mutex> lk(rmu_); mine = ramset_; }
+    for (auto& s : mine) {
+      const std::string w = read_nocache(path(s, ".bin")), o = fs::exists(path(s, ".opt")) ? read_nocache(path(s, ".opt")) : ""; const long v = version(s);
+      if (w.empty() || v < 0) return "cannot read shard " + s;
+      if (o_.disk_quota && used() + w.size() + o.size() > o_.disk_quota) return "quota exceeded (snapshot)";
+      const std::string base = dpath(s, ".s" + std::to_string(step)); std::string err;
+      if (!(err = write_atomic(base + ".bin", w)).empty()) return err;
+      if (!o.empty() && !(err = write_atomic(base + ".opt", o)).empty()) return err;
+      if (!(err = write_atomic(base + ".meta", std::to_string(v) + " " + std::to_string(step) + " " + (o.empty() ? "0" : "1") + "\n")).empty()) return err;
+      done += (done.empty() ? "" : " ") + s;
+    }
+    return "";
+  }
+  std::vector<std::tuple<std::string, long, long>> snap_list() {   // complete sets: (shard, step, version)
+    std::vector<std::tuple<std::string, long, long>> r;
+    for (auto& e : fs::directory_iterator(o_.dir + "/shards")) {
+      if (e.path().extension() != ".meta") continue;
+      const std::string st = e.path().stem().string(); const size_t d = st.rfind(".s"); if (d == std::string::npos) continue;
+      long v = 0, step = 0; int hasopt = 0; { std::ifstream f(e.path()); if (!(f >> v >> step >> hasopt)) continue; }
+      if (!fs::exists(dpath(st, ".bin")) || (hasopt && !fs::exists(dpath(st, ".opt")))) continue;
+      r.emplace_back(st.substr(0, d), step, v);
+    }
+    return r;
+  }
+  void snap_gc(long below) {   // delete every set older than `below`
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(o_.dir + "/shards", ec)) {
+      const std::string n = e.path().filename().string(), st = e.path().stem().string(); const size_t d = n.find(".s"); if (d == std::string::npos || d + 2 >= n.size() || !isdigit((unsigned char)n[d + 2])) continue;
+      const std::string ext = e.path().extension().string(); if (ext != ".bin" && ext != ".opt" && ext != ".meta") continue;
+      const size_t d2 = st.rfind(".s"); if (d2 == std::string::npos) continue;
+      if (atol(st.c_str() + d2 + 2) < below) fs::remove(e.path(), ec);
+    }
+  }
+  std::string snap_restore(long step, std::string& done) {   // make the snapshot of `step` the live disk state and leave RAM mode (step < 0: just leave)
+    std::set<std::string> ramv; { std::lock_guard<std::mutex> lk(rmu_); ramv = ramset_; }
+    for (auto& [s, st, v] : snap_list()) {
+      if (st != step) continue;
+      const std::string base = dpath(s, ".s" + std::to_string(st)), w = read_nocache(base + ".bin"), o = fs::exists(base + ".opt") ? read_nocache(base + ".opt") : ""; std::string err;
+      if (w.empty()) return "snapshot of " + s + " is unreadable";
+      if (!(err = write_atomic(dpath(s, ".bin"), w)).empty()) return err;
+      if (!o.empty()) { if (!(err = write_atomic(dpath(s, ".opt"), o)).empty()) return err; } else fs::remove(dpath(s, ".opt"));
+      { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
+      cache_.invalidate(s); done += (done.empty() ? "" : " ") + s;
+    }
+    ram_drop_all(); clear_staged(); for (auto& s : ramv) cache_.invalidate(s);
+    return "";
+  }
   long version(const std::string& s) { std::ifstream f(path(s, ".ver")); long v; return (f >> v) ? v : -1; }
   bool have(const std::string& s) { return version(s) >= 0 && fs::exists(path(s, ".bin")); }
   size_t used(const std::string& except = "") {   // all files of all shards (weights, optimizer state, staged updates), except those of `except`
@@ -378,12 +504,12 @@ class Worker {
   void hello() {
     std::string pl; size_t u; size_t kvb;
     { std::lock_guard<std::mutex> lk(mu_);
-      for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".bin") { long v = version(e.path().stem()); if (v >= 0) pl += e.path().stem().string() + " " + std::to_string(v) + "\n"; }
+      for (auto& sn : present_shards()) { long v = version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }
       u = used(); }
     kvb = kv_bytes_.load();
     auto st = cache_.stats();
     std::ostringstream l;
-    l << "HELLO " << o_.name << ' ' << o_.host << ' ' << o_.port << ' ' << o_.disk_quota << ' ' << u << ' ' << o_.ram_quota << ' ' << cache_.resident_bytes() << ' ' << kvb << ' '
+    l << "HELLO " << o_.name << ' ' << o_.host << ' ' << o_.port << ' ' << o_.disk_quota << ' ' << u << ' ' << o_.ram_quota << ' ' << (cache_.resident_bytes() + ram_train_.load()) << ' ' << kvb << ' '
       << st.hits << ' ' << st.misses << ' ' << st.prefetch_loads << ' ' << st.evictions << ' ' << st.read_bytes << ' ' << (long)(st.stall_s * 1000) << ' ' << o_.threads << ' ' << rss_bytes() << ' ' << weight_cap_for(kvb);
     struct statvfs vf{}; statvfs(o_.dir.c_str(), &vf); struct stat sd{}; stat(o_.dir.c_str(), &sd); double la[1] = {0}; getloadavg(la, 1);   // the machine this node runs on
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
@@ -399,6 +525,7 @@ class Worker {
   std::string store(const std::string& s, long ver, const std::string& data) {
     std::lock_guard<std::mutex> lk(mu_);
     { long cur = version(s); if (cur >= 0 && ver <= cur) return ""; }   // never go back in time: a late/duplicate copy of an older version must not overwrite a newer one (repair vs. training)
+    if (ram_active_) ram_adopt(s);   // during a RAM-mode training run a healed replica joins it
     std::string w, o; bool bundled = split_bundle(data, w, o);
     if (o_.disk_quota && used(s) + data.size() > o_.disk_quota) return "quota exceeded";
     std::string err = write_atomic(path(s, ".bin"), w); if (!err.empty()) return err;
@@ -435,7 +562,10 @@ class Worker {
   float* grad(const std::string& tensor, size_t n) { auto& v = tgrad_[tensor]; if (v.size() != n) v.assign(n, 0.f); return v.data(); }
   static LayerW layer_weights(WeightStore& ws, int l) { return LayerW{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))}; }
   LayerG layer_grads(WeightStore& ws, int l) { auto g = [&](const char* t) { std::string n = lname(l, t); return grad(n, ws.numel(n)); }; return LayerG{g("norm1"), g("wqkv"), g("wo"), g("norm2"), g("w1"), g("w2")}; }
-  void clear_staged() { for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".next") fs::remove(e.path()); }
+  void clear_staged() {
+    for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".next") fs::remove(e.path());
+    std::lock_guard<std::mutex> lk(rmu_); std::error_code ec; if (!ramdir_.empty()) for (auto& e : fs::directory_iterator(ramdir_, ec)) if (e.path().extension() == ".next") fs::remove(e.path(), ec);
+  }
 
   // mode 0 = forward only (TFWD: rows in -> rows out)   mode 1 = backward (TBWD: rows + dy in -> dx out)
   // mode 2 = chain ends with `head` (TSTEP: rows + targets in -> losses + dx out; loss and head backward happen here)
@@ -540,6 +670,7 @@ class Worker {
       for (auto it = tgrad_.begin(); it != tgrad_.end();) it = (shard_of(it->first) == sh_) ? tgrad_.erase(it) : std::next(it);
       done += (done.empty() ? "" : " ") + sh_;
     }
+    ram_account();
     return done;
   }
 
@@ -557,6 +688,7 @@ class Worker {
     auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
     if (cmd == "PING") return reply("OK " + o_.name);
+    if (cmd.size() > 1 && cmd[0] == 'T' && cmd != "TVER" && cmd != "TINFO" && cmd != "TSNAPS") last_train_ = now_s();   // training is going on
     if (cmd == "VOTE") {   // VOTE <term> <candidate> <candidate's state version>
       const unsigned long t = strtoul(shard.c_str(), nullptr, 10); std::string cand; unsigned long cseq = 0; is >> cand >> cseq;
       std::lock_guard<std::mutex> lk(lmu_);
@@ -588,7 +720,7 @@ class Worker {
       if (!r.ok) return reply("ERR fetch from " + h + ":" + std::to_string(p) + " failed: " + r.line);
       long v = atol(r.line.c_str() + 2); return status(store(shard, v, r.payload), std::to_string(v));
     }
-    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); fs::remove(path(shard, ".ver")); fs::remove(path(shard, ".bin")); fs::remove(path(shard, ".opt")); cache_.invalidate(shard); return reply("OK"); }
+    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); ram_forget(shard); for (const char* e : {".ver", ".bin", ".opt"}) fs::remove(dpath(shard, e)); cache_.invalidate(shard); ram_account(); return reply("OK"); }
     if (cmd == "END") { end_session(strtoull(shard.c_str(), nullptr, 10)); return reply("OK"); }
     if (cmd == "RUN") {
       uint64_t sid = strtoull(shard.c_str(), nullptr, 10); int pos, n; Config cf; std::string list;
@@ -620,10 +752,25 @@ class Worker {
       for (auto& [n, g] : tgrad_) { snprintf(buf, sizeof buf, " %.17g %016llx\n", grad_sumsq(g.data(), g.size()), (unsigned long long)fnv_bytes(g.data(), g.size() * 4)); o += n + buf; }
       return reply("OK", o);
     }
+    if (cmd == "TRAMON") {   // TRAMON <shard,shard,...>: keep these shards' training state in RAM; payload "<shard> ram|disk|missing" per line
+      std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string out; std::istringstream ls(shard); std::string sn;
+      while (std::getline(ls, sn, ',')) if (!sn.empty()) out += sn + " " + ram_enter(sn) + "\n";
+      ram_account(); return reply("OK", out);
+    }
+    if (cmd == "TSNAP") {   // TSNAP <step>: write every RAM-resident shard to disk as a snapshot set
+      std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_write(atol(shard.c_str()), done);
+      return err.empty() ? reply("OK", done) : reply("ERR " + err);
+    }
+    if (cmd == "TSNAPGC") { std::lock_guard<std::mutex> lk(mu_); snap_gc(atol(shard.c_str())); return reply("OK"); }   // delete the sets older than <step>
+    if (cmd == "TSNAPS") { std::lock_guard<std::mutex> lk(mu_); std::string o; for (auto& [sn, st, v] : snap_list()) o += sn + " " + std::to_string(st) + " " + std::to_string(v) + "\n"; return reply("OK", o); }
+    if (cmd == "TRESTORE") {   // TRESTORE <step>: that snapshot becomes the live disk state and RAM mode ends (step -1: just end it)
+      std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_restore(atol(shard.c_str()), done);
+      return err.empty() ? reply("OK", done) : reply("ERR " + err);
+    }
     if (cmd == "TZERO" || cmd == "TABORT") { std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); tgrad_.clear(); clear_staged(); return reply("OK"); }
     if (cmd == "TVER") {   // payload: "<shard> <version>" per line - the TRUE state (the master's view is a heartbeat old)
       std::lock_guard<std::mutex> lk(mu_); std::string o;
-      for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".bin") { std::string sh_ = e.path().stem().string(); long v = version(sh_); if (v >= 0) o += sh_ + " " + std::to_string(v) + "\n"; }
+      for (auto& sh_ : present_shards()) { long v = version(sh_); if (v >= 0) o += sh_ + " " + std::to_string(v) + "\n"; }
       return reply("OK", o);
     }
     if (cmd == "TINFO") {   // "OK <version> <optimizer step or -1>"
