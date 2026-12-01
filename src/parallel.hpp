@@ -15,6 +15,14 @@
 
 namespace swarm {
 
+// While a SerialScope is alive on a thread, parallel_for calls made from that thread run inline, in order. Tests use it to compare
+// "this code on one thread" with "the same code on the pool" bit for bit (the pool itself is fixed at startup).
+struct SerialScope {
+  static int& depth() { thread_local int d = 0; return d; }
+  SerialScope() { depth()++; }
+  ~SerialScope() { depth()--; }
+};
+
 class ThreadPool {
   struct Job { const std::function<void(long)>* fn; long n; std::atomic<long> next{0}, done{0}; };
   int n_; std::vector<std::thread> th_; std::mutex mu_; std::condition_variable cv_;
@@ -43,7 +51,7 @@ class ThreadPool {
 
   void parallel_for(long n, const std::function<void(long)>& fn) {
     if (n <= 0) return;
-    if (n == 1 || n_ == 1) { for (long i = 0; i < n; i++) fn(i); return; }
+    if (n == 1 || n_ == 1 || SerialScope::depth() > 0) { for (long i = 0; i < n; i++) fn(i); return; }
     auto job = std::make_shared<Job>(); job->fn = &fn; job->n = n;
     { std::lock_guard<std::mutex> lk(mu_); q_.push_back(job); }
     cv_.notify_all();
@@ -60,5 +68,13 @@ inline int resolve_threads() {
   return (int)std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
 }
 inline ThreadPool& pool() { static ThreadPool p(resolve_threads()); return p; }
+
+// f(lo, hi) for consecutive blocks [lo, hi) of [0, n), `chunk` items each; over the pool when `parallel`. The blocks depend only on n and
+// chunk (never on the number of threads), so anything computed per block gives the same result for every thread count.
+template <class F> inline void for_blocks(size_t n, size_t chunk, bool parallel, F&& f) {
+  const long nb = (long)((n + chunk - 1) / chunk);
+  auto one = [&](long b) { f((size_t)b * chunk, std::min(n, ((size_t)b + 1) * chunk)); };
+  if (parallel && nb > 1) pool().parallel_for(nb, one); else for (long b = 0; b < nb; b++) one(b);
+}
 
 }  // namespace swarm

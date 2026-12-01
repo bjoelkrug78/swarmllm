@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
           printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss / B, gn, lr, (double)step * B * T / secs); fflush(stdout);
         }
       }
+      prof::report();   // only prints when built with -DSWARM_PROF
       printf("val loss %.3f (uniform baseline %.3f)\n", val(), std::log(256.0));
       for (auto& n : cl.nodes) n->ws.flush();
       return 0;

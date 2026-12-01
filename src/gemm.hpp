@@ -7,7 +7,8 @@
 // or from the old C when accumulating), whatever the kernel, thread count or M. Hence results are
 // bit-identical for any batching / threading, which is what lets the KV-cache path, the pipeline
 // workers and the monolithic model agree exactly. Without AVX-512 a scalar fma fallback gives the
-// same bits.
+// same bits. sgemm_ex() also takes A stored as [K,M] and/or B stored as [N,K] (what the backward pass needs): the operand
+// is read / packed in place instead of being transposed first - same arithmetic, so same bits as transposing explicitly.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -46,23 +47,56 @@ inline void skinny_block(const float* A, const float* B, float* C, size_t N, siz
   for (int r = 0; r < R; r++) for (int v = 0; v < 4; v++) _mm512_mask_storeu_ps(C + r * N + j0 + 16 * v, mk[v], c[r][v]);
 }
 
-// MR rows x 32 columns over a packed B panel Bp[klen][32].
-template <int MR>
-inline void micro_tile(const float* A, size_t K, const float* Bp, size_t klen, float* C, size_t N, bool acc, __mmask16 m0, __mmask16 m1) {
+// MR rows x 32 columns over a packed B panel Bp[klen][32]. A element (r,k) is A[r*ld + k], or A[k*ld + r] when TA (A stored [K,M]).
+template <int MR, bool TA>
+inline void micro_tile(const float* A, size_t ld, const float* Bp, size_t klen, float* C, size_t N, bool acc, __mmask16 m0, __mmask16 m1) {
   __m512 c0[MR], c1[MR];
   for (int r = 0; r < MR; r++) { c0[r] = acc ? _mm512_maskz_loadu_ps(m0, C + r * N) : _mm512_setzero_ps(); c1[r] = acc ? _mm512_maskz_loadu_ps(m1, C + r * N + 16) : _mm512_setzero_ps(); }
   for (size_t k = 0; k < klen; k++) {
     __m512 b0 = _mm512_loadu_ps(Bp + 32 * k), b1 = _mm512_loadu_ps(Bp + 32 * k + 16);
-    for (int r = 0; r < MR; r++) { __m512 a = _mm512_set1_ps(A[(size_t)r * K + k]); c0[r] = _mm512_fmadd_ps(a, b0, c0[r]); c1[r] = _mm512_fmadd_ps(a, b1, c1[r]); }
+    for (int r = 0; r < MR; r++) {
+      __m512 a = _mm512_set1_ps(TA ? A[k * ld + r] : A[(size_t)r * ld + k]);
+      c0[r] = _mm512_fmadd_ps(a, b0, c0[r]); c1[r] = _mm512_fmadd_ps(a, b1, c1[r]);
+    }
   }
   for (int r = 0; r < MR; r++) { _mm512_mask_storeu_ps(C + r * N, m0, c0[r]); _mm512_mask_storeu_ps(C + r * N + 16, m1, c1[r]); }
+}
+
+// In-register transpose of a 16x16 float block held in 16 zmm registers: r[i] = row i on entry, column i on return.
+inline void transpose16(__m512 r[16]) {
+  __m512 t[16], u[16];
+  for (int i = 0; i < 8; i++) { t[2 * i] = _mm512_unpacklo_ps(r[2 * i], r[2 * i + 1]); t[2 * i + 1] = _mm512_unpackhi_ps(r[2 * i], r[2 * i + 1]); }
+  for (int i = 0; i < 4; i++) {                       // u[4i+c], lane L = column 4L+c of rows 4i..4i+3
+    u[4 * i + 0] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[4 * i]), _mm512_castps_pd(t[4 * i + 2])));
+    u[4 * i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[4 * i]), _mm512_castps_pd(t[4 * i + 2])));
+    u[4 * i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[4 * i + 1]), _mm512_castps_pd(t[4 * i + 3])));
+    u[4 * i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[4 * i + 1]), _mm512_castps_pd(t[4 * i + 3])));
+  }
+  for (int c = 0; c < 4; c++) {                       // 4x4 transpose of 128-bit lanes over u[c], u[4+c], u[8+c], u[12+c]
+    __m512 s0 = _mm512_shuffle_f32x4(u[c], u[4 + c], 0x44), s1 = _mm512_shuffle_f32x4(u[c], u[4 + c], 0xEE);
+    __m512 s2 = _mm512_shuffle_f32x4(u[8 + c], u[12 + c], 0x44), s3 = _mm512_shuffle_f32x4(u[8 + c], u[12 + c], 0xEE);
+    r[0 + c] = _mm512_shuffle_f32x4(s0, s2, 0x88); r[4 + c] = _mm512_shuffle_f32x4(s0, s2, 0xDD);
+    r[8 + c] = _mm512_shuffle_f32x4(s1, s3, 0x88); r[12 + c] = _mm512_shuffle_f32x4(s1, s3, 0xDD);
+  }
+}
+// Pack the panel Bp[k][0..32) = Bt[j0 + c][k0 + k] (k < klen, c < w, zero beyond w) from B stored as [N,K].
+inline void pack_bt(const float* Bt, size_t K, size_t j0, size_t w, size_t k0, size_t klen, float* bp) {
+  for (size_t kk = 0; kk < klen; kk += 16) {
+    const size_t kn = std::min<size_t>(16, klen - kk); const __mmask16 km = tail_mask((long)kn);
+    for (int half = 0; half < 2; half++) {
+      __m512 r[16];
+      for (int c = 0; c < 16; c++) { const size_t col = (size_t)half * 16 + c; r[c] = col < w ? _mm512_maskz_loadu_ps(km, Bt + (j0 + col) * K + k0 + kk) : _mm512_setzero_ps(); }
+      transpose16(r);
+      for (size_t k = 0; k < kn; k++) _mm512_storeu_ps(bp + (kk + k) * 32 + half * 16, r[k]);
+    }
+  }
 }
 
 template <int R> inline void skinny_dispatch(int r, const float* A, const float* B, float* C, size_t N, size_t K, bool acc, size_t j0, size_t w) {
   if constexpr (R == 0) return; else if (r == R) skinny_block<R>(A, B, C, N, K, acc, j0, w); else skinny_dispatch<R - 1>(r, A, B, C, N, K, acc, j0, w);
 }
-template <int R> inline void tile_dispatch(int r, const float* A, size_t K, const float* Bp, size_t klen, float* C, size_t N, bool acc, __mmask16 m0, __mmask16 m1) {
-  if constexpr (R == 0) return; else if (r == R) micro_tile<R>(A, K, Bp, klen, C, N, acc, m0, m1); else tile_dispatch<R - 1>(r, A, K, Bp, klen, C, N, acc, m0, m1);
+template <int R, bool TA> inline void tile_dispatch(int r, const float* A, size_t ld, const float* Bp, size_t klen, float* C, size_t N, bool acc, __mmask16 m0, __mmask16 m1) {
+  if constexpr (R == 0) return; else if (r == R) micro_tile<R, TA>(A, ld, Bp, klen, C, N, acc, m0, m1); else tile_dispatch<R - 1, TA>(r, A, ld, Bp, klen, C, N, acc, m0, m1);
 }
 
 inline void gemm_skinny(ThreadPool& tp, const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool acc) {
@@ -78,7 +112,8 @@ inline void gemm_skinny(ThreadPool& tp, const float* A, const float* B, float* C
   if (2.0 * M * N * K < 3e6) { for (size_t c = 0; c < nchunks; c++) work(c); } else tp.parallel_for((long)nchunks, work);
 }
 
-inline void gemm_blocked(ThreadPool& tp, const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool acc) {
+// ta: A is stored [K,M]; tb: B is stored [N,K].
+inline void gemm_blocked(ThreadPool& tp, const float* A, bool ta, const float* B, bool tb, float* C, size_t M, size_t N, size_t K, bool acc) {
   constexpr size_t NR = 32, KB = 2048;
   size_t np = (N + NR - 1) / NR, P = tp.size();
   size_t rowsplit = std::clamp<size_t>((2 * P + np - 1) / np, 1, (M + 7) / 8);   // expose parallelism when N is narrow
@@ -91,12 +126,17 @@ inline void gemm_blocked(ThreadPool& tp, const float* A, const float* B, float* 
     thread_local std::vector<float> bp; bp.resize(std::min(K, KB) * NR);
     for (size_t k0 = 0; k0 < K; k0 += KB) {
       size_t klen = std::min(KB, K - k0);
-      for (size_t k = 0; k < klen; k++) {  // pack B[k0.., j0..j0+32) contiguously, zero-padded
+      if (tb) pack_bt(B, K, j0, w, k0, klen, bp.data());
+      else for (size_t k = 0; k < klen; k++) {  // pack B[k0.., j0..j0+32) contiguously, zero-padded
         const float* src = B + (k0 + k) * N + j0;
         _mm512_storeu_ps(&bp[k * NR], _mm512_maskz_loadu_ps(m0, src)); _mm512_storeu_ps(&bp[k * NR + 16], _mm512_maskz_loadu_ps(m1, src + 16));
       }
       bool a_ = acc || k0 > 0;
-      for (size_t i = r0; i < r1; i += 8) tile_dispatch<8>((int)std::min<size_t>(8, r1 - i), A + i * K + k0, K, bp.data(), klen, C + i * N + j0, N, a_, m0, m1);
+      for (size_t i = r0; i < r1; i += 8) {
+        const int rows = (int)std::min<size_t>(8, r1 - i);
+        if (ta) tile_dispatch<8, true>(rows, A + k0 * M + i, M, bp.data(), klen, C + i * N + j0, N, a_, m0, m1);
+        else tile_dispatch<8, false>(rows, A + i * K + k0, K, bp.data(), klen, C + i * N + j0, N, a_, m0, m1);
+      }
     }
   };
   long nchunks = (long)(np * rowsplit);
@@ -106,19 +146,25 @@ inline void gemm_blocked(ThreadPool& tp, const float* A, const float* B, float* 
 }  // namespace detail
 #endif
 
-inline void sgemm_with(ThreadPool& tp, const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool accumulate = false) {
+// C[M,N] (+)= op(A) * op(B) with op = identity, or transpose when ta (A stored [K,M]) / tb (B stored [N,K]).
+inline void sgemm_ex(ThreadPool& tp, const float* A, bool ta, const float* B, bool tb, float* C, size_t M, size_t N, size_t K, bool accumulate = false) {
   if (M == 0 || N == 0) return;
   if (K == 0) { if (!accumulate) std::fill(C, C + M * N, 0.f); return; }
 #ifdef SWARM_AVX512
-  if (M < 8) detail::gemm_skinny(tp, A, B, C, M, N, K, accumulate); else detail::gemm_blocked(tp, A, B, C, M, N, K, accumulate);
+  if (M >= 8) { detail::gemm_blocked(tp, A, ta, B, tb, C, M, N, K, accumulate); return; }
+  thread_local std::vector<float> abuf, bbuf;     // decode-sized M: lay the operands out plainly and use the streaming kernel
+  if (ta) { abuf.resize(M * K); for (size_t k = 0; k < K; k++) for (size_t m = 0; m < M; m++) abuf[m * K + k] = A[k * M + m]; A = abuf.data(); }
+  if (tb) { bbuf.resize(K * N); for (size_t n = 0; n < N; n++) for (size_t k = 0; k < K; k++) bbuf[k * N + n] = B[n * K + k]; B = bbuf.data(); }
+  detail::gemm_skinny(tp, A, B, C, M, N, K, accumulate);
 #else
   (void)tp;
   for (size_t i = 0; i < M; i++) {
     float* c = C + i * N; if (!accumulate) std::fill(c, c + N, 0.f);
-    for (size_t k = 0; k < K; k++) { float a = A[i * K + k]; const float* b = B + k * N; for (size_t j = 0; j < N; j++) c[j] = std::fma(a, b[j], c[j]); }
+    for (size_t k = 0; k < K; k++) { const float a = ta ? A[k * M + i] : A[i * K + k]; for (size_t j = 0; j < N; j++) c[j] = std::fma(a, tb ? B[j * K + k] : B[k * N + j], c[j]); }
   }
 #endif
 }
+inline void sgemm_with(ThreadPool& tp, const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool accumulate = false) { sgemm_ex(tp, A, false, B, false, C, M, N, K, accumulate); }
 inline void sgemm(const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool accumulate = false) {
   sgemm_with(pool(), A, B, C, M, N, K, accumulate);
 }

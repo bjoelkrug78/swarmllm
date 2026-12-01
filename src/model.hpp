@@ -10,7 +10,10 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "activation.hpp"
+#include "attention.hpp"
 #include "gemm.hpp"
+#include "prof.hpp"
 #include "weight_store.hpp"
 
 namespace swarm {
@@ -42,33 +45,33 @@ inline size_t spec_numel(const TensorSpec& s) { size_t n = 1; for (auto x : s.sh
 inline size_t count_params(const Config& c) { size_t n = 0; for (auto& s : model_specs(c)) n += spec_numel(s); return n; }
 
 // ---- kernels -------------------------------------------------------------
-inline void transpose(const float* X, float* Y, int R, int C) {
-  for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) Y[(size_t)c * R + r] = X[(size_t)r * C + c];
-}
-// C[M,N] (+)= A[M,K] @ B[N,K]^T
-inline void mm_nt(const float* A, const float* B, float* C, int M, int N, int K, bool acc = false) {
-  thread_local std::vector<float> t; t.resize((size_t)K * N);
-  transpose(B, t.data(), N, K); sgemm(A, t.data(), C, M, N, K, acc);
-}
+// C[M,N] (+)= A[M,K] @ B[N,K]^T   (B read in place, no transposed copy)
+inline void mm_nt(const float* A, const float* B, float* C, int M, int N, int K, bool acc = false) { sgemm_ex(pool(), A, false, B, true, C, M, N, K, acc); }
 // C[M,N] (+)= A[K,M]^T @ B[K,N]
-inline void mm_tn(const float* A, const float* B, float* C, int M, int N, int K, bool acc = false) {
-  thread_local std::vector<float> t; t.resize((size_t)M * K);
-  transpose(A, t.data(), K, M); sgemm(t.data(), B, C, M, N, K, acc);
-}
+inline void mm_tn(const float* A, const float* B, float* C, int M, int N, int K, bool acc = false) { sgemm_ex(pool(), A, true, B, false, C, M, N, K, acc); }
 [[gnu::noinline]] inline void rms_fwd(const float* x, const float* g, float* y, float* r, int T, int d) {
-  for (int t = 0; t < T; t++) {
-    float s = 0; for (int j = 0; j < d; j++) s += x[t * d + j] * x[t * d + j];
-    float rr = 1.f / std::sqrt(s / d + 1e-5f); r[t] = rr;
-    for (int j = 0; j < d; j++) y[t * d + j] = x[t * d + j] * rr * g[j];
-  }
+  for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) {   // rows are independent
+    for (size_t t = lo; t < hi; t++) {
+      float s = 0; for (int j = 0; j < d; j++) s += x[t * d + j] * x[t * d + j];
+      float rr = 1.f / std::sqrt(s / d + 1e-5f); r[t] = rr;
+      for (int j = 0; j < d; j++) y[t * d + j] = x[t * d + j] * rr * g[j];
+    }
+  });
 }
-inline void rms_bwd(const float* x, const float* g, const float* r, const float* dy, float* dx, float* dg, int T, int d) {
-  for (int t = 0; t < T; t++) {
-    float rr = r[t], dot = 0;
-    for (int j = 0; j < d; j++) { float xh = x[t * d + j] * rr; dg[j] += dy[t * d + j] * xh; dot += dy[t * d + j] * g[j] * xh; }
-    dot /= d;
-    for (int j = 0; j < d; j++) { float xh = x[t * d + j] * rr; dx[t * d + j] += rr * (dy[t * d + j] * g[j] - xh * dot); }
-  }
+// dx += ..., dg += ... . Rows are independent for dx; dg[j] is a sum over rows in ascending order, split over columns so that order is kept.
+[[gnu::noinline]] inline void rms_bwd(const float* x, const float* g, const float* r, const float* dy, float* dx, float* dg, int T, int d) {
+  const bool big = (double)T * d >= 32768;
+  for_blocks((size_t)T, 16, big, [&](size_t lo, size_t hi) {
+    for (size_t t = lo; t < hi; t++) {
+      const float rr = r[t]; float dot = 0;
+      for (int j = 0; j < d; j++) dot += dy[t * d + j] * g[j] * (x[t * d + j] * rr);
+      dot /= d;
+      for (int j = 0; j < d; j++) { float xh = x[t * d + j] * rr; dx[t * d + j] += rr * (dy[t * d + j] * g[j] - xh * dot); }
+    }
+  });
+  for_blocks((size_t)d, 64, big, [&](size_t lo, size_t hi) {
+    for (int t = 0; t < T; t++) { const float rr = r[t]; for (size_t j = lo; j < hi; j++) dg[j] += dy[(size_t)t * d + j] * (x[(size_t)t * d + j] * rr); }
+  });
 }
 inline float gelu(float x) { float u = 0.7978845608f * (x + 0.044715f * x * x * x); return 0.5f * x * (1.f + std::tanh(u)); }
 inline float gelu_grad(float x) {
@@ -106,27 +109,35 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
 [[gnu::noinline]] inline void layer_forward(const Config& c, const LayerW& w, float* x, int T, LayerAct& a) {
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff;
   const float sc = 1.f / std::sqrt((float)hd);
-  std::vector<float> tmp((size_t)T * d);
+  // Per-thread scratch (fresh big allocations page-fault). NEVER name a thread_local inside a lambda the pool runs: other threads would see THEIR copy. Use the pointer.
+  prof::Lap lap; thread_local std::vector<float> tmp_buf; tmp_buf.resize((size_t)T * d); float* const tmp = tmp_buf.data();
   a.xin.assign(x, x + (size_t)T * d); a.xn1.resize((size_t)T * d); a.r1.resize(T); a.qkv.resize((size_t)T * 3 * d);
-  a.pr.assign((size_t)H * T * T, 0.f); a.o.assign((size_t)T * d, 0.f);
-  rms_fwd(x, w.norm1, a.xn1.data(), a.r1.data(), T, d);
-  sgemm(a.xn1.data(), w.wqkv, a.qkv.data(), T, 3 * d, d);
-  auto head = [&](long h) {
-    for (int t = 0; t < T; t++)
+  a.pr.resize((size_t)H * T * T); a.o.assign((size_t)T * d, 0.f);   // pr: only u <= t of each row is ever written or read
+  lap("f.alloc+copy");
+  rms_fwd(x, w.norm1, a.xn1.data(), a.r1.data(), T, d); lap("f.rms");
+  sgemm(a.xn1.data(), w.wqkv, a.qkv.data(), T, 3 * d, d); lap("f.gemm qkv");
+  // tasks = (head, block of 16 query rows), latest rows first (they cost the most); rows are independent, so the bits do not depend on the split
+  const int RB = 16; const long nrb = (T + RB - 1) / RB;
+  auto rows = [&](long i) {
+    const int h = (int)(i / nrb), r0 = (int)(nrb - 1 - i % nrb) * RB, r1 = std::min(T, r0 + RB);
+    for (int t = r0; t < r1; t++)
       attend_row(&a.qkv[(size_t)t * 3 * d + h * hd], &a.qkv[d + h * hd], 3 * (size_t)d, &a.qkv[2 * d + h * hd], 3 * (size_t)d, t, hd, sc,
                  &a.pr[((size_t)h * T + t) * T], &a.o[(size_t)t * d + h * hd]);
   };
-  if ((double)H * T * T * hd >= 5e5) pool().parallel_for(H, head); else for (int h = 0; h < H; h++) head(h);
-  sgemm(a.o.data(), w.wo, tmp.data(), T, d, d);
+  if ((double)H * T * T * hd >= 5e5) pool().parallel_for(H * nrb, rows); else for (long i = 0; i < H * nrb; i++) rows(i);
+  lap("f.attention");
+  sgemm(a.o.data(), w.wo, tmp, T, d, d); lap("f.gemm wo");
   a.x1.resize((size_t)T * d);
-  for (size_t i = 0; i < a.x1.size(); i++) a.x1[i] = x[i] + tmp[i];
+  for_blocks(a.x1.size(), 16384, a.x1.size() >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) a.x1[i] = x[i] + tmp[i]; });
   a.xn2.resize((size_t)T * d); a.r2.resize(T);
-  rms_fwd(a.x1.data(), w.norm2, a.xn2.data(), a.r2.data(), T, d);
+  lap("f.residual");
+  rms_fwd(a.x1.data(), w.norm2, a.xn2.data(), a.r2.data(), T, d); lap("f.rms");
   a.h1.resize((size_t)T * ff); a.a.resize((size_t)T * ff);
-  sgemm(a.xn2.data(), w.w1, a.h1.data(), T, ff, d);
-  for (size_t i = 0; i < a.a.size(); i++) a.a[i] = gelu(a.h1[i]);
-  sgemm(a.a.data(), w.w2, tmp.data(), T, d, ff);
-  for (size_t i = 0; i < (size_t)T * d; i++) x[i] = a.x1[i] + tmp[i];
+  sgemm(a.xn2.data(), w.w1, a.h1.data(), T, ff, d); lap("f.gemm w1");
+  act::gelu_forward(a.h1.data(), a.a.data(), a.a.size()); lap("f.gelu");
+  sgemm(a.a.data(), w.w2, tmp, T, d, ff); lap("f.gemm w2");
+  for_blocks((size_t)T * d, 16384, (size_t)T * d >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) x[i] = a.x1[i] + tmp[i]; });
+  lap("f.residual");
 }
 
 // Same block, but for n NEW rows at positions pos..pos+n-1, attending over the cached rows 0..pos-1
@@ -166,7 +177,7 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   for (size_t i = 0; i < x1.size(); i++) x1[i] = x[i] + tmp[i];
   rms_fwd(x1.data(), w.norm2, xn2.data(), r2.data(), R, d);
   sgemm(xn2.data(), w.w1, h1.data(), R, ff, d);
-  for (auto& v : h1) v = gelu(v);
+  act::gelu_forward(h1.data(), h1.data(), h1.size());
   sgemm(h1.data(), w.w2, tmp.data(), R, d, ff);
   for (size_t i = 0; i < x1.size(); i++) x[i] = x1[i] + tmp[i];
 }
@@ -213,42 +224,26 @@ struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buf
 [[gnu::noinline]] inline void layer_backward(const Config& c, const LayerW& w, const LayerG& g, const LayerAct& a, float* dx, int T) {
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff;
   const float sc = 1.f / std::sqrt((float)hd);
-  std::vector<float> da((size_t)T * ff), dxn2((size_t)T * d), dO((size_t)T * d), dqkv, dxn1((size_t)T * d), dp(T);
-  mm_tn(a.a.data(), dx, g.w2, ff, d, T, true);
-  mm_nt(dx, w.w2, da.data(), T, ff, d);
-  for (size_t i = 0; i < da.size(); i++) da[i] *= gelu_grad(a.h1[i]);
-  mm_tn(a.xn2.data(), da.data(), g.w1, d, ff, T, true);
-  mm_nt(da.data(), w.w1, dxn2.data(), T, d, ff);
-  std::vector<float> dx1(dx, dx + (size_t)T * d);
-  rms_bwd(a.x1.data(), w.norm2, a.r2.data(), dxn2.data(), dx1.data(), g.norm2, T, d);
-  mm_tn(a.o.data(), dx1.data(), g.wo, d, d, T, true);
-  mm_nt(dx1.data(), w.wo, dO.data(), T, d, d);
-  dqkv.assign((size_t)T * 3 * d, 0.f);
-  for (int h = 0; h < H; h++)
-    for (int t = 0; t < T; t++) {
-      const float* pr = &a.pr[((size_t)h * T + t) * T];
-      const float* dot_ = &dO[(size_t)t * d + h * hd];
-      const float* q = &a.qkv[(size_t)t * 3 * d + h * hd];
-      float* dq = &dqkv[(size_t)t * 3 * d + h * hd];
-      float sdp = 0;
-      for (int u = 0; u <= t; u++) {
-        const float* v = &a.qkv[(size_t)u * 3 * d + 2 * d + h * hd];
-        float s = 0; for (int j = 0; j < hd; j++) s += dot_[j] * v[j];
-        dp[u] = s; sdp += pr[u] * s;
-        float* dv = &dqkv[(size_t)u * 3 * d + 2 * d + h * hd];
-        for (int j = 0; j < hd; j++) dv[j] += pr[u] * dot_[j];
-      }
-      for (int u = 0; u <= t; u++) {
-        float ds = pr[u] * (dp[u] - sdp) * sc;
-        const float* k = &a.qkv[(size_t)u * 3 * d + d + h * hd];
-        float* dk = &dqkv[(size_t)u * 3 * d + d + h * hd];
-        for (int j = 0; j < hd; j++) { dq[j] += ds * k[j]; dk[j] += ds * q[j]; }
-      }
-    }
-  mm_tn(a.xn1.data(), dqkv.data(), g.wqkv, d, 3 * d, T, true);
-  mm_nt(dqkv.data(), w.wqkv, dxn1.data(), T, d, 3 * d);
-  rms_bwd(a.xin.data(), w.norm1, a.r1.data(), dxn1.data(), dx1.data(), g.norm1, T, d);
-  memcpy(dx, dx1.data(), (size_t)T * d * sizeof(float));
+  // Scratch is kept per thread between calls: fresh multi-MB allocations page-fault on first touch, and those faults serialise the pool.
+  thread_local std::vector<float> da, dxn2, dO, dqkv, dxn1, dx1, dS;
+  prof::Lap lap;
+  da.resize((size_t)T * ff); dxn2.resize((size_t)T * d); dO.resize((size_t)T * d); dqkv.resize((size_t)T * 3 * d); dxn1.resize((size_t)T * d);
+  dS.resize((size_t)H * T * T); dx1.assign(dx, dx + (size_t)T * d);
+  lap("b.alloc");
+  mm_tn(a.a.data(), dx, g.w2, ff, d, T, true); lap("b.dW2");
+  mm_nt(dx, w.w2, da.data(), T, ff, d); lap("b.dA");
+  act::gelu_backward(a.h1.data(), da.data(), da.size()); lap("b.gelu");
+  mm_tn(a.xn2.data(), da.data(), g.w1, d, ff, T, true); lap("b.dW1");
+  mm_nt(da.data(), w.w1, dxn2.data(), T, d, ff); lap("b.dXn2");
+  rms_bwd(a.x1.data(), w.norm2, a.r2.data(), dxn2.data(), dx1.data(), g.norm2, T, d); lap("b.rms");
+  mm_tn(a.o.data(), dx1.data(), g.wo, d, d, T, true); lap("b.dWo");
+  mm_nt(dx1.data(), w.wo, dO.data(), T, d, d); lap("b.dO");
+  att::backward(att::Args{a.qkv.data(), a.pr.data(), dO.data(), dS.data(), dqkv.data(), T, H, d, hd, sc}); lap("b.attention");
+  mm_tn(a.xn1.data(), dqkv.data(), g.wqkv, d, 3 * d, T, true); lap("b.dWqkv");
+  mm_nt(dqkv.data(), w.wqkv, dxn1.data(), T, d, 3 * d); lap("b.dXn1");
+  rms_bwd(a.xin.data(), w.norm1, a.r1.data(), dxn1.data(), dx1.data(), g.norm1, T, d); lap("b.rms");
+  memcpy(dx, dx1.data(), (size_t)T * d * sizeof(float)); lap("b.copy");
+  if ((size_t)T * ff * sizeof(float) > (64u << 20)) for (auto* v : {&da, &dxn2, &dO, &dqkv, &dxn1, &dx1, &dS}) std::vector<float>().swap(*v);   // giant layers: do not hold on to it
 }
 
 // Cross-entropy of T positions against targets tg[0..T). Returns the SUM of per-position losses (double); if dlog != null also
@@ -270,14 +265,14 @@ struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buf
 [[gnu::noinline]] inline float head_loss_backward(const Config& c, const float* final_norm, const float* lm_head, float* g_final, float* g_head,
                                 const float* x, const int* tg, int T, float scale, float* dx_out) {
   const int d = c.d, V = c.vocab;
-  std::vector<float> xf((size_t)T * d), rf(T), logits((size_t)T * V), dlog((size_t)T * V), dxf((size_t)T * d);
+  prof::Lap lap; std::vector<float> xf((size_t)T * d), rf(T), logits((size_t)T * V), dlog((size_t)T * V), dxf((size_t)T * d);
   rms_fwd(x, final_norm, xf.data(), rf.data(), T, d);
-  sgemm(xf.data(), lm_head, logits.data(), T, V, d);
-  double loss = ce_loss_grad(logits.data(), tg, T, V, scale, dlog.data());
+  sgemm(xf.data(), lm_head, logits.data(), T, V, d); lap("h.logits");
+  double loss = ce_loss_grad(logits.data(), tg, T, V, scale, dlog.data()); lap("h.cross-entropy");
   mm_tn(xf.data(), dlog.data(), g_head, d, V, T, true);
-  mm_nt(dlog.data(), lm_head, dxf.data(), T, d, V);
+  mm_nt(dlog.data(), lm_head, dxf.data(), T, d, V); lap("h.gemms");
   std::fill(dx_out, dx_out + (size_t)T * d, 0.f);
-  rms_bwd(x, final_norm, rf.data(), dxf.data(), dx_out, g_final, T, d);
+  rms_bwd(x, final_norm, rf.data(), dxf.data(), dx_out, g_final, T, d); lap("h.rms");
   return (float)(loss / T);
 }
 [[gnu::noinline]] inline void embed_backward(const Config& c, float* g_tok, float* g_pos, const int* tok, const float* dx, int T) {
@@ -290,12 +285,14 @@ struct AdamHyper { float lr, wd, b1, b2, clip_scale; int t; };
 inline bool adamw_decays(const std::string& tensor) { return tensor.find("norm") == std::string::npos; }   // no weight decay on norm gains
 [[gnu::noinline]] inline void adamw_tensor(float* w, const float* g, float* m, float* v, size_t n, const AdamHyper& h, bool decay) {
   float bc1 = 1 - std::pow(h.b1, h.t), bc2 = 1 - std::pow(h.b2, h.t);
-  for (size_t i = 0; i < n; i++) {
-    float gi = g[i] * h.clip_scale;
-    m[i] = h.b1 * m[i] + (1 - h.b1) * gi; v[i] = h.b2 * v[i] + (1 - h.b2) * gi * gi;
-    float upd = (m[i] / bc1) / (std::sqrt(v[i] / bc2) + 1e-8f);
-    w[i] -= h.lr * (upd + (decay ? h.wd * w[i] : 0.f));
-  }
+  act::for_chunks(n, [&](size_t lo, size_t hi) {   // elementwise: chunks of 16384 (a multiple of the vector width), any thread count, same bits
+    for (size_t i = lo; i < hi; i++) {
+      float gi = g[i] * h.clip_scale;
+      m[i] = h.b1 * m[i] + (1 - h.b1) * gi; v[i] = h.b2 * v[i] + (1 - h.b2) * gi * gi;
+      float upd = (m[i] / bc1) / (std::sqrt(v[i] / bc2) + 1e-8f);
+      w[i] -= h.lr * (upd + (decay ? h.wd * w[i] : 0.f));
+    }
+  });
 }
 inline uint64_t fnv_bytes(const void* p, size_t n) { uint64_t h = 1469598103934665603ull; const unsigned char* b = (const unsigned char*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } return h; }
 // Sum of squares of one gradient tensor (double). The global norm is the sum of these over tensors IN NAME ORDER.
@@ -332,6 +329,7 @@ class Model {
   void zero_grads() { for (auto& [n, q] : p) q.g.assign(q.n, 0.f); }
 
   struct Acts { int T = 0; std::vector<LayerAct> L; std::vector<float> xl, xf, rf, logits; };
+  Acts ws_;   // reused by fwd_bwd: allocating ~10 MB of activations per layer and sequence page-faults every time
 
   void forward(const int* tok, int T, Acts& A) {
     const int d = c.d, V = c.vocab;
@@ -351,7 +349,7 @@ class Model {
   // (scaled by `scale`, on top of the 1/T mean). Returns mean cross-entropy.
   float fwd_bwd(const int* seq, int T, float scale) {
     const int d = c.d;
-    Acts A; forward(seq, T, A);
+    prof::Lap lap; Acts& A = ws_; forward(seq, T, A); lap("forward total");
     if (scale <= 0) return (float)(ce_loss_grad(A.logits.data(), seq + 1, T, c.vocab, 0.f, nullptr) / T);
     std::vector<float> dx((size_t)T * d);
     float loss = head_loss_backward(c, W("final_norm"), W("lm_head"), G("final_norm"), G("lm_head"), A.xl.data(), seq + 1, T, scale, dx.data());
@@ -360,13 +358,15 @@ class Model {
       LayerG g{G(lname(l, "norm1")), G(lname(l, "wqkv")), G(lname(l, "wo")), G(lname(l, "norm2")), G(lname(l, "w1")), G(lname(l, "w2"))};
       layer_backward(c, w, g, A.L[l], dx.data(), T);
     }
-    embed_backward(c, G("tok_emb"), G("pos_emb"), seq, dx.data(), T);
+    lap("backward total (incl. head)");
+    embed_backward(c, G("tok_emb"), G("pos_emb"), seq, dx.data(), T); lap("embed bwd");
     return loss;
   }
 
   // AdamW with global-norm gradient clipping. Returns the pre-clip grad norm.
   float adam_step(float lr, float wd = 0.1f, float clip = 1.f, float b1 = 0.9f, float b2 = 0.95f) {
-    double sq = 0; for (auto& [n, q] : p) sq += grad_sumsq(q.g.data(), q.n);   // per tensor, then summed in name order (the distributed trainer does the same)
+    prof::Lap lap; double sq = 0; for (auto& [n, q] : p) sq += grad_sumsq(q.g.data(), q.n);   // per tensor, then summed in name order (the distributed trainer does the same)
+    lap("adam.gradnorm");
     float norm; float cs = grad_clip_scale(sq, clip, norm);
     adam_t++;
     AdamHyper h{lr, wd, b1, b2, cs, adam_t};
@@ -374,6 +374,7 @@ class Model {
       if (q.m.empty()) { q.m.assign(q.n, 0.f); q.v.assign(q.n, 0.f); }
       adamw_tensor(q.w, q.g.data(), q.m.data(), q.v.data(), q.n, h, adamw_decays(name));
     }
+    lap("adam.update");
     return norm;
   }
 
