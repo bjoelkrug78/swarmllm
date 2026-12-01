@@ -115,6 +115,12 @@ There are two ways, and they give **the same result bit for bit** (the tests che
     ./build/swarmllm sample /tmp/swarm/local --prompt "The " --n 200            # try it locally
     ./build/swarmllm push  /tmp/swarm/local --master 127.0.0.1:7080            # deploy to the running swarm
 
+For a long run add `--ckpt DIR --ckpt-every 1000 --val-every 1000`: every 1000 steps the weights, the Adam state and the step are written to
+`DIR/ckpt.bin` (atomically, with a checksum), a bits-per-byte score on fixed held-out windows (the last 5% of the data) is printed, and a
+text sample is logged. If the run dies, **run the same command again**: it resumes from the checkpoint and ends with exactly the weights an
+uninterrupted run would have (`tests/resume_demo.sh`). A checkpoint that is damaged or belongs to a differently sized model is refused, never
+silently ignored. `--threads N` sets the number of compute threads; the result does not depend on it.
+
 **2. Across the swarm.** The workers do the forward and backward passes on the shards they hold:
 
     ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
@@ -193,7 +199,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
 | `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
-| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--stop-after N` `--threads N` |
+| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--stop-after N` (resumable, see Training) |
 | `sample DIR` | `--prompt "The "` `--n 200` `--temp 0.8` |
 | `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
 | `status DIR` | show a local model directory |
@@ -206,12 +212,16 @@ is clamped to the cap with a warning unless you add `--force-quota`. A worker ne
 only places shards where they fit. The model needs `size x replication` bytes of total quota, shared across the workers.
 
 ## Tests
-`build/test_basic` and `build/test_model` are unit tests (kernels, gradients, KV cache, batching, UTF-8). The scripts in `tests/` start
-real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, write under `/tmp`, and need `python3` and `curl`; do not
+`build/test_basic`, `build/test_model` and `build/test_kernels` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
+UTF-8; the kernel tests also check that results do not depend on the number of threads). `tests/determinism_demo.sh` and
+`tests/resume_demo.sh` need no ports (training gives the same weights for any thread count; an interrupted run resumes exactly). The other
+scripts in `tests/` start real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, write under `/tmp`, and need `python3` and `curl`; do not
 run them next to a real swarm on the same ports):
 
 | script | what it checks |
 |---|---|
+| `tests/determinism_demo.sh` | training at 1, 3 and 16 threads gives identical weights (and fails on a crash or an untouched model) |
+| `tests/resume_demo.sh` | a training run killed between checkpoints resumes and ends with identical weights; damaged / mismatching checkpoints are refused |
 | `tests/dtrain_demo.sh` | distributed training equals single-machine training bit for bit (loss curve and a fingerprint of all weights); every replica identical incl. optimizer state; also with a worker killed mid-training and with the trainer killed and restarted |
 | `tests/pipeline_demo.sh` | the swarm answers exactly like one process; a worker is killed in the middle of a 3,000-token generation and the answer is unchanged |
 | `tests/cluster_demo.sh` | 1 master + 10 workers: kill workers, watch self-healing, restart one, change the replication factor live |

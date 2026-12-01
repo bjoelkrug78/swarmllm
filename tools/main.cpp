@@ -1,10 +1,12 @@
 // swarmllm CLI:  init | status | train | sample | serve
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include "master.hpp"
 #include "server.hpp"
+#include "checkpoint.hpp"
 #include "dtrain.hpp"
 #include "train.hpp"
 #include "worker.hpp"
@@ -236,26 +238,51 @@ int main(int argc, char** argv) {
       if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
       size_t nval = data.size() / 20, ntr = data.size() - nval;
       const uint64_t seed = (uint64_t)optd("--seed", 42); const int log_every = (int)optd("--log-every", 25);
+      const std::string ckdir = opt("--ckpt", ""), prompt = opt("--prompt", "The ");   // resumable: weights + Adam state every --ckpt-every steps
+      const int ckpt_every = (int)optd("--ckpt-every", 200), val_every = (int)optd("--val-every", 0), val_windows = (int)optd("--val-windows", 64);
       std::mt19937_64 rng(42); m.zero_grads();   // rng: validation windows only; training batches are a function of (seed, step)
       auto window = [&](size_t lo, size_t hi, std::vector<int>& s) { size_t st = lo + rng() % (hi - lo - T - 1); for (int i = 0; i <= T; i++) s[i] = (unsigned char)data[st + i]; };
       auto val = [&] { std::vector<int> s(T + 1); double l = 0; for (int i = 0; i < 20; i++) { window(ntr, data.size(), s); l += m.fwd_bwd(s.data(), T, 0.f); } return l / 20; };
-      printf("training on %zu bytes (%zu val), %zu params, batch %d x ctx %d\n", data.size(), nval, count_params(cl.cfg), B, T);
+      // Held-out bits per byte: the SAME evenly spaced windows of the held-out tail every time, so evaluations are comparable.
+      auto heldout_bpb = [&](int nwin) {
+        std::vector<int> s(T + 1); double l = 0; const size_t span = nval - (size_t)T - 1;
+        for (int i = 0; i < nwin; i++) { size_t st = ntr + (nwin > 1 ? span * i / (nwin - 1) : 0); for (int k = 0; k <= T; k++) s[k] = (unsigned char)data[st + k]; l += m.fwd_bwd(s.data(), T, 0.f); }
+        return l / nwin / std::log(2.0); };
+      auto hms = [](double sec) { char b[32]; long x = (long)sec; snprintf(b, sizeof b, "%ldh%02ldm", x / 3600, x % 3600 / 60); return std::string(b); };
+      printf("training on %zu bytes (%zu held-out), %zu params, batch %d x ctx %d\n", data.size(), nval, count_params(cl.cfg), B, T);
+      int start = 1;
+      if (!ckdir.empty()) {
+        std::filesystem::create_directories(ckdir);
+        const int s0 = ckpt_load(ckdir + "/ckpt.bin", m);   // throws if a checkpoint exists but does not fit this model: never silently restarts
+        if (s0 >= 0) { start = s0 + 1; printf("resumed from the checkpoint at step %d\n", s0); }
+      }
       auto t0 = std::chrono::steady_clock::now(); std::vector<int> s(T + 1);
-      const int stop_after = (int)optd("--stop-after", 0);
-      for (int step = 1; step <= steps; step++) {
+      const int stop_after = (int)optd("--stop-after", 0);   // test hook: stop early WITHOUT a final checkpoint, like a crash
+      for (int step = start; step <= steps; step++) {
         if (stop_after > 0 && step > stop_after) break;
         float lr = lr_at(step, steps, lr0);
         m.zero_grads(); double loss = 0;
         auto batch = sample_batch(data, ntr, T, B, seed, step);
         for (int b = 0; b < B; b++) loss += m.fwd_bwd(batch[b].data(), T, 1.f / B);
         float gn = m.adam_step(lr);
-        if (step % log_every == 0 || step == 1 || step == steps) {
-          double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss / B, gn, lr, (double)step * B * T / secs); fflush(stdout);
+        const bool last = step == steps;
+        if (step % log_every == 0 || step == start || last) {
+          double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), rate = (double)(step - start + 1) * B * T / secs;
+          printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s  eta %s\n", step, loss / B, gn, lr, rate, hms((double)(steps - step) * B * T / rate).c_str()); fflush(stdout);
+        }
+        if (val_every > 0 && step % val_every == 0) { printf("eval  step %5d  held-out %.4f bits/byte\n", step, heldout_bpb(val_windows)); fflush(stdout); }
+        if (!ckdir.empty() && (step % ckpt_every == 0 || last)) {
+          for (auto& n : cl.nodes) n->ws.flush();
+          std::string err = ckpt_save(ckdir + "/ckpt.bin", m, step);
+          if (!err.empty()) { fprintf(stderr, "error: checkpoint failed: %s\n", err.c_str()); return 1; }
+          std::vector<int> t; for (unsigned char ch : prompt) t.push_back(ch);
+          std::mt19937_64 sr(7); std::string out; m.generate(t, 160, 0.8f, 40, sr, [&](int b) { out += (b >= 32 && b < 127) ? (char)b : (b == 10 ? '|' : '.'); return true; });
+          printf("checkpoint at step %d  sample: %s%s\n", step, prompt.c_str(), out.c_str()); fflush(stdout);
         }
       }
       prof::report();   // only prints when built with -DSWARM_PROF
       printf("val loss %.3f (uniform baseline %.3f)\n", val(), std::log(256.0));
+      printf("held-out %d windows: %.4f bits/byte\n", val_windows, heldout_bpb(val_windows));
       for (auto& n : cl.nodes) n->ws.flush();
       return 0;
     }
