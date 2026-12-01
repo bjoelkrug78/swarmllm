@@ -10,6 +10,7 @@
 #include "server.hpp"
 #include "checkpoint.hpp"
 #include "dtrain.hpp"
+#include "grow.hpp"
 #include "train.hpp"
 #include "worker.hpp"
 
@@ -156,6 +157,37 @@ static void print_status(Cluster& cl) {
   }
 }
 
+// grow SRC DST: write a NEW model directory that computes exactly what SRC computes but has more layers and/or a wider MLP. With --ckpt the
+// checkpoint of a training run is grown as well (weights, Adam moments, step), so `train` can continue on the grown model.
+static int cmd_grow(const std::string& src, const std::string& dst) {
+  GrowSpec g; g.add_layers = (int)optd("--add-layers", 0); g.at = (int)optd("--at", -1); g.new_ff = (int)optd("--ff", 0);
+  const uint64_t seed = (uint64_t)optd("--seed", 1); const std::string ck = opt("--ckpt", ""), out_ck = opt("--out-ckpt", "");
+  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff)) { fprintf(stderr, "usage: swarmllm grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
+  if (!ck.empty() && out_ck.empty()) { fprintf(stderr, "--ckpt needs --out-ckpt (where the grown checkpoint goes)\n"); return 1; }
+  if (std::filesystem::exists(dst + "/cluster.txt")) { fprintf(stderr, "%s already holds a model: grow writes a NEW directory\n", dst.c_str()); return 1; }
+  Cluster cl; cl.open(src, true);   // RAM-resident: the source is never modified
+  Model m(cl.cfg, cl.resolver()); int step = 0;
+  if (!ck.empty()) { step = ckpt_load(ck + "/ckpt.bin", m); if (step < 0) { fprintf(stderr, "no checkpoint in %s\n", ck.c_str()); return 1; } }
+  TensorMap w, mm, vv; for (auto& [n, q] : m.p) { w[n].assign(q.w, q.w + q.n); if (!ck.empty()) { mm[n] = q.m; vv[n] = q.v; } }
+  const Config nc = grown_config(cl.cfg, g);
+  TensorMap gw = grow_tensors(cl.cfg, g, w, true, seed);
+  Cluster::create(dst, nc, (int)cl.nodes.size());
+  Cluster out; out.open(dst, true); Model m2(nc, out.resolver());
+  for (auto& [n, q] : m2.p) memcpy(q.w, gw.at(n).data(), q.n * sizeof(float));
+  if (!ck.empty()) {
+    TensorMap gm = grow_tensors(cl.cfg, g, mm, false, seed), gv = grow_tensors(cl.cfg, g, vv, false, seed);
+    for (auto& [n, q] : m2.p) { q.m = std::move(gm.at(n)); q.v = std::move(gv.at(n)); }
+    m2.adam_t = m.adam_t; std::filesystem::create_directories(out_ck);
+    const std::string err = ckpt_save(out_ck + "/ckpt.bin", m2, step); if (!err.empty()) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  }
+  out.save();
+  printf("grown model in %s: layers %d -> %d%s, ff %d -> %d, parameters %zu -> %zu%s\n", dst.c_str(), cl.cfg.layers, nc.layers,
+         g.add_layers ? (" (new blocks at " + std::to_string(g.at < 0 ? cl.cfg.layers : g.at) + ".." + std::to_string((g.at < 0 ? cl.cfg.layers : g.at) + g.add_layers - 1) + ")").c_str() : "", cl.cfg.ff, nc.ff,
+         count_params(cl.cfg), count_params(nc), ck.empty() ? "" : (", checkpoint at step " + std::to_string(step) + " grown into " + out_ck).c_str());
+  printf("it computes exactly what %s computes; new output projections start at zero and learn from the first step\n", src.c_str());
+  return 0;
+}
+
 // Where is the swarm's leader? An explicit HOST:HTTPPORT that answers wins; otherwise ask the local network, where the leader announces itself.
 static std::string resolve_http(const std::string& given) {
   if (!given.empty()) { try { http_call(given, "GET", "/status"); return given; } catch (std::exception&) {} }
@@ -183,8 +215,8 @@ static bool other_leader_alive(const std::string& mdir, const std::string& swarm
 
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
-  if (A.size() < 2 && !(A.size() == 1 && A[0] == "leader")) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
-      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
     if (A[0] == "cluster-init") {
@@ -192,6 +224,7 @@ int main(int argc, char** argv) {
       Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), opt("--cluster-name", "swarm"));
       printf("master state created in %s: %zu params, %zu shards, R=%d\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2)); return 0;
     }
+    if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
     if (A[0] == "leader") {   // where is the leader of the swarm on this network?
       auto v = beacon::discover(3.5, false); if (v.empty()) { fprintf(stderr, "no swarm announced itself on this network\n"); return 1; }
       for (auto& i : v) printf("swarm '%s' (%s)  term %lu  API http://%s:%d  control %s:%d\n", i.name.c_str(), i.swarm_id.substr(0, 8).c_str(), i.term, i.http_host.c_str(), i.http_port, i.ctl_host.c_str(), i.ctl_port);

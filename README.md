@@ -181,6 +181,14 @@ So far it has only been tested with all processes on one machine and a model of 
   only when all shards are consistent. Weights survive restarts of the whole swarm. `swarmllm sum DIR` prints a fingerprint of a model's
   weights and `swarmllm diff DIR_A DIR_B` compares two models element by element.
 
+## Growing a model
+A model can get bigger without starting over: `swarmllm grow SRC NEW_DIR --add-layers 2 --at 1 --ff 384` writes a **new** model directory with two
+more blocks (starting at layer 1) and a wider MLP that computes **exactly** what `SRC` computes: the new blocks start with zero output projections and
+the new MLP neurons start with zero outgoing weights, so they add exactly nothing until training moves them (`tests/test_growth.cpp` checks logits, KV
+cache path, loss and every old gradient bit for bit). Add `--ckpt DIR --out-ckpt DIR2` to grow a training checkpoint as well (weights, Adam moments, step);
+then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. Growing a running swarm is not built yet; see
+[docs/DESIGN.md](docs/DESIGN.md#growing-the-model-as-resources-arrive-design-not-built).
+
 ## Using the API
 The master's HTTP port serves an Anthropic-compatible and an OpenAI-compatible API (the model is a base model: messages are
 formatted as `User: ...` / `Assistant:` text).
@@ -237,6 +245,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
 | `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
+| `grow SRC NEW` | `--add-layers N` `--at POS` `--ff NEW_FF` `--ckpt DIR` `--out-ckpt DIR` `--seed 1` - a bigger model that computes the same function (see Growing a model) |
 | `sample DIR` | `--prompt "The "` `--n 200` `--temp 0.8` |
 | `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
 | `status DIR` | show a local model directory |
@@ -249,7 +258,7 @@ is clamped to the cap with a warning unless you add `--force-quota`. A worker ne
 only places shards where they fit. The model needs `size x replication` bytes of total quota, shared across the workers.
 
 ## Tests
-`build/test_basic`, `build/test_model` and `build/test_kernels` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
+`build/test_basic`, `build/test_model`, `build/test_kernels` and `build/test_growth` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
 UTF-8; the kernel tests also check that results do not depend on the number of threads). `tests/determinism_demo.sh` and
 `tests/resume_demo.sh` need no ports (training gives the same weights for any thread count; an interrupted run resumes exactly). The other
 scripts in `tests/` start real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, write under `/tmp`, and need `python3` and `curl`; do not
@@ -259,6 +268,7 @@ run them next to a real swarm on the same ports):
 |---|---|
 | `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
 | `tests/join_demo.sh` | workers started with only `--master` and quotas: random IDs, free ports, identity survives a restart, a shared data directory is refused |
+| `tests/growth_demo.sh` | grow a model and its checkpoint: identical generation, the grown run resumes and its next loss is bit-for-bit the old model's, it keeps training; the source is untouched |
 | `tests/determinism_demo.sh` | training at 1, 3 and 16 threads gives identical weights (and fails on a crash or an untouched model) |
 | `tests/resume_demo.sh` | a training run killed between checkpoints resumes and ends with identical weights; damaged / mismatching checkpoints are refused |
 | `tests/dtrain_demo.sh` | distributed training equals single-machine training bit for bit (loss curve and a fingerprint of all weights); every replica identical incl. optimizer state; also with a worker killed mid-training and with the trainer killed and restarted |

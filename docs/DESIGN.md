@@ -303,10 +303,20 @@ experts).
 |---|---|---|---|---|
 | **deeper**: a residual block anywhere | a layer shard with `wo` and `w2` = 0, norm gains = 1, `wqkv` and `w1` random, Adam state 0 | the block returns `x + 0` | one new shard, no pause | **bit-exact** (`x + 0` is exact) |
 | **wider MLP** | extra rows of `w1`, extra columns of `w2` = 0 | the new neurons are multiplied by 0 | shard by shard | **bit-exact**: zero terms appended to the end of a fixed-order fma chain |
-| **more heads** | extra q/k/v columns, extra rows of `wo` = 0 | the new heads contribute 0 | shard by shard | **bit-exact** |
+| **more heads** | needs an attention width separate from `d` (extra q/k/v columns, extra rows of `wo` = 0): **not available**, because here heads x head size = `d`, so more heads means a wider residual stream | - | - | - |
 | **more experts** (mixture of experts, not built) | new expert shards (copies of an existing expert plus noise, or random) and router inputs; the router bias keeps them unused at first | no token is routed to them | new shards only | bit-exact while unrouted |
 | **wider residual stream** (`d_model`) | zero-padded embeddings, extra rows and columns in every matrix, RMSNorm gains scaled by sqrt(d_new/d_old) | the padded dimensions stay 0 | **every shard at once** (one epoch switch) | ~1e-7, not bit-equal (the norm statistic is divided by a different d) |
 | **longer context** | more position rows (absolute embeddings), or RoPE | old positions untouched | embeddings only | yes for old positions |
+
+**Built (`swarmllm grow`, `src/grow.hpp`, `tests/test_growth.cpp`, `tests/growth_demo.sh`)**: deeper (new blocks anywhere, `--add-layers N --at POS`) and
+wider MLP (`--ff NEW`), for a model directory and, with `--ckpt`, for a training checkpoint (weights, Adam moments, step), writing a NEW directory so the
+source is never touched. The tests check that for every case the logits (full forward and KV-cache path), the loss and the gradient of every old
+parameter are **bit-identical**, that the new blocks' output projections receive gradient at the first step while the weights behind them have exactly
+zero gradient until those move, that Adam's moments are carried over, and end to end that a grown run resumes from its grown checkpoint and its loss at
+the next step is bit-for-bit the old model's. Not built yet: growing a **running swarm** (append blocks as new shards created with zero output
+projections at the common version, which needs `INIT` to take a version and a zero-projection flag and a master/trainer that accept a changed
+configuration; MLP growth in a swarm rewrites every layer shard and needs the maintenance gate until published epochs exist), the growth
+policy, and experts.
 
 Properties that make this fit the swarm:
 - Depth, MLP and head growth are function-preserving **per layer**, so an old and a new version of a layer give identical outputs and growth can
