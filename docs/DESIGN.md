@@ -200,10 +200,80 @@ heartbeat rate).
   placement that accounts for uptime (volunteers disappear every day: R = 2 is too thin, erasure coding for cold shards), auto-update and
   running as a service, and verifying results from machines nobody controls (redundant compute).
 
+## Without a central master - options (design, not built)
+What the master does today: (1) membership, learned from heartbeats; (2) placement and repair (the reconciler); (3) routing of requests through
+the pipeline; (4) the public API and dashboard; (5) the model's few durable facts (config, replication factor, seed, which shards exist) and the
+version gate while weights are written. Two things make removing it cheaper than it looks: its durable state is one tiny file and everything
+else is *soft state re-learned from heartbeats within seconds*, so a replacement can take over quickly; and **only writes need agreement** -
+which model version is current and who may change it. Serving and repair can be eventually consistent.
+
+| option | removes | what stays | volunteer setup | scale | effort |
+|---|---|---|---|---|---|
+| **A. Any node can be the master**: nodes hold a copy of the tiny state; when the master stops answering they elect one (term number + majority, Raft-style, for this one small state) and the winner starts the master role in-process | the fixed machine, the single point of failure | a leader, but any node | unchanged (a join link) | hundreds to ~2k nodes (then delta/hierarchical heartbeats) | small-medium: the master is already a library class |
+| **B. Gateways anywhere**: any node, or a thin process on a user's laptop (`swarmllm gateway`, local API on :8080 for Claude Code), keeps a membership view, plans its own routes and pins its sessions | the API and routing bottleneck | placement and versions stay with the leader | none | - | small |
+| **C. Gossip + deterministic placement**: SWIM-style gossip for liveness; every node computes who holds shard S by weighted rendezvous hashing of (S, node ID); each node repairs its own duties | the repair leader, the registry | agreement on versions (D) | a join link or a LAN beacon | 10k+ | large (reconciler rewrite; views are only eventually equal, so transient over/under-replication) |
+| **D. Authority is a key, not a server**: shards named by content hash; a model version is a manifest of shard hashes plus the step, signed by the owner's key (or a trainer the owner certified); peers verify every shard by hash even from strangers; "current" = the highest valid signature | trust in a central authority; makes untrusted peers safe to copy from; replaces the maintenance gate by immutable epochs (the same objects as the train/serve epochs) | an offline key | the link carries the swarm ID (hash of config + owner key) | - | medium |
+| **E. Bootstrap without a server**: a LAN beacon (multicast) so a node on the same network finds the swarm with no argument; a join link with a few peer addresses; volunteer "seed" nodes with stable names that only introduce and relay for nodes behind a NAT | the need to know a master's address | seeds are replaceable and hold no authority (BitTorrent trackers, Bitcoin DNS seeds) | none on a LAN | - | small (LAN) to medium (relays) |
+| **F. Leaderless training**: today's trainer is already a client whose state (optimizer step, versions) lives in the shards, so a crashed trainer is replaced by running it anywhere. It needs mutual exclusion: a lease with a fencing token that shards check before accepting a commit (on top of the existing version guards). Asynchronous algorithms (local SGD / DiLoCo-style, gossip averaging) would remove even the synchronous trainer but give up bit-exact reproducibility | the coordinator | - | - | internet-scale training | lease: small; async: research |
+
+What cannot go away, whatever the design: *agreement on who may change the model* (an owner key or a lease), a *way to find the first peer*
+(a link, a LAN beacon, seeds) and, for nodes behind a router, *some reachable relay*. These shrink to a key, a link and volunteer relays -
+nothing you have to keep running yourself.
+
+Suggested path: **A + B + the LAN beacon first** ("no special machine": `swarmllm start` on any machine creates a swarm and prints a join link,
+every node runs the same executable, a leader is elected automatically, a gateway runs anywhere), then **D** together with security, then
+**C** when node counts or churn demand it. Tested on one machine with a swarm of 10 processes: kill or `SIGSTOP` the leader repeatedly while
+serving and training; answers and trained weights must stay identical (the existing fingerprints), the stopped leader must step down on
+seeing a higher term, and no two leaders may ever both accept a write (fencing by term).
+
+## One executable (design, partly built)
+The goal: download one file, run it, and it adds itself to the swarm as a node. There is already one binary (`swarmllm`: master, worker,
+trainer, CLI). What is missing:
+1. **Zero arguments means "join"**: find the swarm (LAN beacon; a join link embedded in the download, in a file next to the binary or in
+   `SWARMLLM_JOIN`), pick default quotas from the machine (a fraction of the free disk and of the RAM, half the cores), print them and ask
+   nothing. Flags only override. Roles (storage, gateway, trainer, leader) are assigned by the swarm, not chosen by the user.
+2. **A portable build with runtime CPU dispatch.** Today the build uses `-march=native`: this binary dies with an illegal instruction on a CPU
+   without AVX-512. A distributable binary needs each kernel in AVX-512, AVX2+FMA and baseline versions, chosen at start. The numerics contract
+   makes this delicate: results are bit-identical across instruction sets only if every kernel fixes its summation order independently of
+   the vector width. The GEMM does (one fma chain per element). The newer GELU, attention and reduction kernels have portable fallbacks that are
+   only *numerically close*, so a mixed swarm would give answers that differ in the last bits between nodes. Either rewrite those reductions
+   with a fixed tree, or accept last-bit differences for inference and require one instruction set within a training pool.
+3. Static linking so one file runs on any Linux distribution (macOS / Windows would need ports of the POSIX parts: mmap, flock, /proc).
+4. Running as a service, restart after a crash, signed auto-update.
+5. The identity (and later the key pair) is already created on first start; nothing to configure.
+
+## Write endurance: keep the working state of training in RAM (partly built)
+Overwriting weights over and over wears SSDs, so the working state of training belongs in RAM and the disk should only receive snapshots.
+- **Measured** on the enwik8 run (10.9M parameters, 44 MB of weights, weights memory-mapped): the OS wrote the weights back about every 14
+  seconds, **~3 MB/s = ~270 GB/day** for a model that fits in a few MB of changes per step. The write volume is "model size / flush interval"
+  regardless of how little changed, so it grows with the model. Single-process `train` now keeps the weights in RAM and writes them only at
+  checkpoints and at the end: 0.04 GB instead of 0.22 GB in a 70-second test, the same weights bit for bit (`--mmap-weights` keeps the old,
+  disk-backed behaviour for models larger than RAM). The log reports how much the process has written to disk.
+- **Distributed training has the real problem.** A committed step stages the bundle (weights + Adam m and v = 3W per shard) on disk on every
+  replica and then renames it: R x 3W written per step. For a 1B-parameter model (W = 4 GB), R = 2 that is 24 GB per step, about 200 TB/day at
+  one step per 10 s - an SSD would be dead within days. Nothing is lost for the small demo model; it has to change before real scale.
+- **Design: disk for resting state, RAM for working state.**
+  1. A *train* replica keeps weights, gradients, Adam state and activations in RAM; a step commit is an in-memory version change.
+  2. Durability comes from **RAM replication** (R_train >= 2 on different machines) plus **periodic consistent snapshots**: after a committed
+     step the trainer asks every worker to write its bundle for step S next to the live one, and only when every shard has acknowledged does it
+     tell them to activate it - the staged-commit protocol that exists today, run every N steps (or T minutes) instead of every step. One machine
+     failing loses nothing (its peer's RAM has the state); everything failing at once loses the steps since the last snapshot.
+  3. **A write budget as a fourth quota** next to threads, RAM and disk: each worker counts the bytes it writes per day and defers snapshots
+     beyond its budget. The default comes from the media type (`/sys/block/<dev>/queue/rotational`): conservative on an SSD (for example 50 GB/day,
+     under 3% a year of a 600 TBW consumer drive), generous on a hard disk. It is shown in the status. "Never wear out my SSD" is then a default,
+     not something a volunteer has to configure.
+  4. **Consequences for the roles** (see "Training and serving at the same time"): the trainable model size is bounded by the training pool's *RAM*
+     (about 4W per shard: weights, gradients, m, v, plus activations), not by its disk; RAM-poor, disk-rich volunteers are better serve/storage
+     replicas, which are written once per published epoch. The write budget also bounds how fast serving can follow training: refreshing a 500 GB
+     share every hour would be 12 TB/day, so on an SSD node the publish interval is at least (share size / budget) - hard-disk nodes suit the big,
+     rarely refreshed shards.
+- Never written to disk, today or later: activations, gradients, KV caches. Other levers: larger batches (fewer optimizer steps per token),
+  8-bit or bf16 optimizer moments, adapter-only fine-tuning (only megabytes change).
+
 ## What breaks at scale (thousands of nodes, TB disks) - not built
 1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
    loop, per-shard tables. Needs delta heartbeats, sharded + replicated coordination, deterministic placement (hash/CRUSH-style),
-   failure domains, rate-limited repair and rebalancing.
+   failure domains, rate-limited repair and rebalancing. Options for removing the single master: see "Without a central master".
 2. **Shard granularity**: a shard is a whole layer; at TB scale layers/experts must be split across nodes (tensor / expert
    parallelism) or paged below shard size.
 3. **Sparse models** (only part of the weights active): MoE layers (router, experts as shards, top-k routing, load-balancing loss),
@@ -211,13 +281,13 @@ heartbeat rate).
    replication by popularity, erasure coding for cold shards.
 4. **Wide area**: latency per hop (pipelined micro-batches or asynchronous training), NAT traversal, bandwidth heterogeneity.
 5. **Trust**: authentication/TLS, nodes you do not control (verify by redundant compute).
-6. **Training** at scale: built for the small model (see above). Missing: data parallelism across replicas, asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
+6. **Training** at scale: built for the small model (see above). It writes 3W per shard and replica on every step (see "Write endurance"). Missing: data parallelism across replicas, asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
 
 ## Roadmap
 1. Make distributed training scale: data parallelism across replicas, fewer round trips per step (micro-batch pipelining, worker-to-worker activations), asynchronous variants for slow links, checkpoints.
-2. Train and serve at the same time (published epochs, separate replica pools).
-3. Volunteer workers: one-line join, random persistent identity, outbound-only connections.
-4. Scale-out control plane, failure domains, rebalancing, checksums.
+2. Train and serve at the same time (published epochs, separate replica pools); RAM-resident training state with periodic snapshots and a write budget (before any large model is trained across workers).
+3. Volunteer workers: one-line join and random persistent identity are built; next: LAN beacon, zero-argument start, outbound-only connections, a portable binary with CPU dispatch.
+4. No fixed master (elected leader, gateways anywhere), then scale-out control plane, failure domains, rebalancing, checksums.
 5. Sub-layer sharding and sparse (MoE) models.
 6. Security and WAN transport; dedicated-hardware workers.
 

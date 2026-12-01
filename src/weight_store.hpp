@@ -133,7 +133,7 @@ class WeightStore {
     msync(base_ + e.offset, e.nbytes, MS_SYNC);
     madvise(base_ + e.offset, e.nbytes, MADV_DONTNEED);
   }
-  void flush() { msync(base_, size_, MS_ASYNC); }
+  void flush() { if (!owned_) msync(base_, size_, MS_ASYNC); }   // a heap-resident store is only written by an explicit save
 
  private:
   const Entry& at(const std::string& n) {

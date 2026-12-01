@@ -129,6 +129,10 @@ text sample is logged. If the run dies, **run the same command again**: it resum
 uninterrupted run would have (`tests/resume_demo.sh`). A checkpoint that is damaged or belongs to a differently sized model is refused, never
 silently ignored. `--threads N` sets the number of compute threads; the result does not depend on it.
 
+Training keeps the weights **in RAM** and writes them to the model directory only at checkpoints and at the end (atomically). Mapping the
+weight file instead (`--mmap-weights`, for a model larger than RAM) lets the operating system write the whole model back every few seconds,
+which wears an SSD for no benefit: it measured about 3 MB/s for a 44 MB model. The log shows how much the process has written to disk.
+
 **2. Across the swarm.** The workers do the forward and backward passes on the shards they hold:
 
     ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
@@ -207,7 +211,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
 | `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
-| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--stop-after N` (resumable, see Training) |
+| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
 | `sample DIR` | `--prompt "The "` `--n 200` `--temp 0.8` |
 | `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
 | `status DIR` | show a local model directory |

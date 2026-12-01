@@ -48,8 +48,12 @@ class Cluster {
     f << "config " << c.vocab << ' ' << c.d << ' ' << c.layers << ' ' << c.heads << ' ' << c.ctx << ' ' << c.ff << "\nnodes " << n_nodes << "\n";
   }
 
-  void open(const std::string& r) {
-    root = r; std::ifstream f(root + "/cluster.txt"); std::string k; int n = 0;
+  // ram = true: read each node's weights into private memory instead of mapping the file. A mapped file is written back by the OS
+  // again and again while training updates it (the whole model every few seconds): that wears SSDs for nothing. A RAM-resident
+  // cluster writes only when save() is called.
+  bool ram_resident = false;
+  void open(const std::string& r, bool ram = false) {
+    ram_resident = ram; root = r; std::ifstream f(root + "/cluster.txt"); std::string k; int n = 0;
     while (f >> k) {
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
       else if (k == "nodes") f >> n;
@@ -58,7 +62,7 @@ class Cluster {
     for (auto& s : model_specs(cfg)) owner_of_[s.name] = owner(cfg, n, s.name);
     for (int i = 0; i < n; i++) {
       auto nd = std::make_unique<Node>(); nd->id = i; nd->dir = root + "/node" + std::to_string(i);
-      nd->ws.open(nd->dir + "/weights.bin");
+      if (ram) nd->ws.load(nd->dir + "/weights.bin"); else nd->ws.open(nd->dir + "/weights.bin");
       std::ifstream nf(nd->dir + "/node.txt"); std::string key; size_t qv = 0;
       while (nf >> key >> qv) if (key == "quota_bytes") nd->quota = qv;
       nodes.push_back(std::move(nd));
@@ -70,6 +74,18 @@ class Cluster {
       if (s.name[0] == 'l' && isdigit((unsigned char)s.name[1])) {
         int l = atoi(s.name.c_str() + 1); if (nd.lo < 0 || l < nd.lo) nd.lo = l; nd.hi = std::max(nd.hi, l);
       }
+    }
+  }
+  // Make the files hold the current weights: atomic (temp file, fsync, rename) when RAM-resident, an msync request when mapped.
+  void save() {
+    for (auto& n : nodes) {
+      if (!ram_resident) { n->ws.flush(); continue; }
+      const std::string path = n->dir + "/weights.bin", tmp = path + ".tmp";
+      int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) throw std::runtime_error("cannot write " + tmp);
+      const char* p = (const char*)n->ws.image(); size_t left = n->ws.image_size();
+      while (left) { ssize_t w = ::write(fd, p, left); if (w <= 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("write failed for " + tmp + " (disk full?)"); } p += w; left -= (size_t)w; }
+      if (fsync(fd) != 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("fsync failed for " + tmp); }
+      ::close(fd); std::filesystem::rename(tmp, path);
     }
   }
   float* resolve(const std::string& name) { return nodes[owner_of_.at(name)]->ws.data(name); }

@@ -140,6 +140,8 @@ static void print_cluster(const Json& s) {
   }
 }
 
+// Bytes this process has caused to be written to storage (Linux /proc/self/io), so the wear a run causes is visible.
+static double disk_written_gb() { std::ifstream f("/proc/self/io"); std::string k; double v; while (f >> k >> v) if (k == "write_bytes:") return v / 1e9; return -1; }
 static void print_status(Cluster& cl) {
   auto s = cl.status(); auto& m = s.get("model");
   printf("nodes: %d | params: %.0f (%.2f MB fp32) | d=%d layers=%d heads=%d ctx=%d\n", (int)s.get("node_count").num(),
@@ -223,7 +225,8 @@ int main(int argc, char** argv) {
       Cluster cl; cl.open(dir); Model m(cl.cfg, cl.resolver()); m.init_random((uint64_t)optd("--seed", 1));
       print_status(cl); return 0;
     }
-    Cluster cl; cl.open(dir);
+    const bool mmap_weights = [] { for (auto& a : A) if (a == "--mmap-weights") return true; return false; }();
+    Cluster cl; cl.open(dir, cmd == "train" && !mmap_weights);   // training keeps its weights in RAM (see Cluster::open)
     if (cmd == "status") { print_status(cl); return 0; }
     Model m(cl.cfg, cl.resolver());
     if (cmd == "diff") {   // swarmllm diff DIR_A DIR_B : per tensor, how many weights differ (bitwise) and by how much
@@ -281,18 +284,19 @@ int main(int argc, char** argv) {
         }
         if (val_every > 0 && step % val_every == 0) { printf("eval  step %5d  held-out %.4f bits/byte\n", step, heldout_bpb(val_windows)); fflush(stdout); }
         if (!ckdir.empty() && (step % ckpt_every == 0 || last)) {
-          for (auto& n : cl.nodes) n->ws.flush();
+          cl.save();   // the model directory then holds the weights of this step; the checkpoint also holds the Adam state
           std::string err = ckpt_save(ckdir + "/ckpt.bin", m, step);
           if (!err.empty()) { fprintf(stderr, "error: checkpoint failed: %s\n", err.c_str()); return 1; }
           std::vector<int> t; for (unsigned char ch : prompt) t.push_back(ch);
           std::mt19937_64 sr(7); std::string out; m.generate(t, 160, 0.8f, 40, sr, [&](int b) { out += (b >= 32 && b < 127) ? (char)b : (b == 10 ? '|' : '.'); return true; });
-          printf("checkpoint at step %d  sample: %s%s\n", step, prompt.c_str(), out.c_str()); fflush(stdout);
+          printf("checkpoint at step %d (this process has written %.1f GB to disk so far)  sample: %s%s\n", step, disk_written_gb(), prompt.c_str(), out.c_str()); fflush(stdout);
         }
       }
       prof::report();   // only prints when built with -DSWARM_PROF
       printf("val loss %.3f (uniform baseline %.3f)\n", val(), std::log(256.0));
       printf("held-out %d windows: %.4f bits/byte\n", val_windows, heldout_bpb(val_windows));
-      for (auto& n : cl.nodes) n->ws.flush();
+      cl.save();
+      printf("this process wrote %.2f GB to disk in total\n", disk_written_gb());
       return 0;
     }
     std::mt19937_64 rng(std::random_device{}());
