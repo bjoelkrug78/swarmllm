@@ -23,6 +23,7 @@
 #include "backend.hpp"
 #include "dashboard.hpp"
 #include "json.hpp"
+#include "beacon.hpp"
 #include "net.hpp"
 #include "shards.hpp"
 
@@ -30,7 +31,7 @@ namespace swarm {
 
 class Master {
  public:
-  struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false; std::map<std::string, long> shards;
+  struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards;
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; };  // tiers: reported by heartbeat
   struct Sh { bool created = false; long version = 0; };
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
@@ -39,25 +40,36 @@ class Master {
   explicit Master(const std::string& dir) : dir_(dir) { load(); started_ = now(); }
   static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& name = "swarm") {
     std::filesystem::create_directories(dir);
-    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.name_ = name;
+    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.name_ = name; m.swarm_id_ = net::random_id();
     for (auto& s : shard_names(c)) m.sh[s];
     m.save();
   }
   Config cfg;
 
   void set_info(const std::string& host, int http_port) { host_ = host; http_port_ = http_port; }
+  // Leadership: a master is the leader of one TERM. Every command it sends carries the term; workers refuse commands of an older term, and a
+  // master that hears of a newer term steps down (the process ends). The elected master is started by a worker with --term (see Worker).
+  void set_term(unsigned long t) { term_ = t; }
+  unsigned long term() const { return term_; }
+  const std::string& swarm_id() const { return swarm_id_; }
+  void set_announce_file(const std::string& f) { announce_file_ = f; }   // where to write "<control port> <http port>" once listening (a worker that started us reads it)
   void run(const std::string& host, int port) {
     port_ = port; if (host_.empty()) host_ = host; started_ = now();
     std::thread([this] { long last = st_prefills.load() + st_decodes.load(); for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); long cur = st_prefills.load() + st_decodes.load();
       { std::lock_guard<std::mutex> lk(tpmu_); tput_.push_back((double)(cur - last)); while (tput_.size() > 120) tput_.pop_front(); } last = cur; } }).detach();
     int cf = net::listen_on(host, port);
     if (cf < 0) { perror("master listen"); exit(1); }
-    printf("[master] control %s:%d  R=%d  shards=%zu  params=%zu\n", host.c_str(), port, R, sh.size(), count_params(cfg));
+    port_ = net::bound_port(cf);   // port 0 = the OS picked one
+    printf("[master] control %s:%d  term %lu  R=%d  shards=%zu  params=%zu\n", host.c_str(), port_, term_, R, sh.size(), count_params(cfg));
     { // tell the operator exactly what to type on a new machine
       const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = any ? "<this machine's address>" : host;
-      printf("[master] dashboard: http://%s:%d/ui\n[master] to add a worker (any machine that can reach %s:%d):   swarmllm worker --master %s:%d --disk 8G --ram 1G --threads 2\n", adv.c_str(), http_port_, adv.c_str(), port, adv.c_str(), port);
+      printf("[master] dashboard: http://%s:%d/ui\n[master] to add a worker (any machine that can reach %s:%d):   swarmllm worker --master %s:%d --disk 8G --ram 1G --threads 2\n", adv.c_str(), http_port_, adv.c_str(), port_, adv.c_str(), port_);
       if (host == "127.0.0.1") printf("[master] this master listens on 127.0.0.1 only; start it with --host 0.0.0.0 to accept workers from other machines\n");
       fflush(stdout); }
+    { const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = "127.0.0.1"; ctl_adv_ = http_adv_ = adv; }
+    { std::lock_guard<std::mutex> lk(mu_); save(); }   // records this term; the state version (seq) moves on
+    if (!announce_file_.empty()) { std::ofstream(announce_file_ + ".tmp") << port_ << ' ' << http_port_ << "\n"; std::filesystem::rename(announce_file_ + ".tmp", announce_file_); }
+    std::thread([this] { beacon::announce([this] { return beacon::Info{swarm_id_, name_, ctl_adv_, http_adv_, port_, http_port_, term_}; }, [] { return true; }); }).detach();
     accept_loop(cf, [this](int fd) { handle_ctl(fd); });
     for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); try { pass(); } catch (std::exception& e) { fprintf(stderr, "[master] pass error: %s\n", e.what()); } }
   }
@@ -65,6 +77,7 @@ class Master {
  private:
   Master() = default;
   std::string dir_, name_ = "swarm", host_; int R = 2, port_ = 0, http_port_ = 0; uint64_t seed = 1; double started_ = 0;
+  std::string swarm_id_, ctl_adv_, http_adv_, announce_file_, state_blob_; unsigned long term_ = 0, seq_ = 0; bool quorum_ = true;
   std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
   // ---- continuous batching state (see infer_step_batched) ----
   struct BReq { Session* s; const std::vector<int>* win; int pos; std::vector<float>* logits; std::mutex m; std::condition_variable cv; bool done = false, ok = false;
@@ -87,17 +100,23 @@ class Master {
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static bool alive(const Node& n) { return now() - n.last < 4.0; }
+  net::Reply rpcm(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
+    return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);   // "@term" lets a worker refuse a deposed leader
+  }
   template <class F> static void accept_loop(int lfd, F f) {
     std::thread([lfd, f] { for (;;) { int c = accept(lfd, nullptr, nullptr); if (c >= 0) std::thread([f, c] { try { f(c); } catch (std::exception& e) { fprintf(stderr, "[master] %s\n", e.what()); } }).detach(); } }).detach();
   }
   __attribute__((format(printf, 1, 2))) static void log(const char* fmt, ...) { va_list ap; va_start(ap, fmt); printf("[master] "); vprintf(fmt, ap); printf("\n"); fflush(stdout); va_end(ap); }
 
   void save() {
-    std::string tmp = dir_ + "/master.txt.tmp";
+    std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
       f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\nname " << name_ << "\n";
+      f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n";
+      for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << "\n";   // who to ask after a restart
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n"; }
     std::filesystem::rename(tmp, dir_ + "/master.txt");
+    { std::ifstream f(dir_ + "/master.txt"); state_blob_.assign(std::istreambuf_iterator<char>(f), {}); }   // what followers replicate
   }
   void load() {
     std::ifstream f(dir_ + "/master.txt"); if (!f) throw std::runtime_error("no master.txt in " + dir_ + " (run cluster-init)");
@@ -105,16 +124,28 @@ class Master {
     while (f >> k) {
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
       else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") f >> name_;
+      else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
+      else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; }
       else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
     }
+    if (swarm_id_.empty()) swarm_id_ = net::random_id();
+    std::ifstream g(dir_ + "/master.txt"); state_blob_.assign(std::istreambuf_iterator<char>(g), {});
   }
 
   void handle_ctl(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 3000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
-    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid;
+    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig;
+    if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
+      if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
+      net::send_msg(c, "OK ignored"); return;
+    }
     if (cmd != "HELLO") { net::send_msg(c, "ERR unknown command"); return; }
+    if (wterm > term_) {   // a worker follows a leader of a newer term: this master has been replaced
+      log("a newer leader exists (term %lu, mine is %lu): stepping down", wterm, term_);
+      net::send_msg(c, "ERR stale-leader " + std::to_string(wterm)); fflush(stdout); _exit(3);
+    }
     { std::lock_guard<std::mutex> lk(mu_);
       auto ex = nodes.find(name);   // a name is an identity: refuse a second live node claiming it from a different address
       if (ex != nodes.end() && alive(ex->second) && (ex->second.host != host || ex->second.port != port)) {
@@ -122,7 +153,7 @@ class Master {
         static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", net::disp(name).c_str(), host.c_str(), port, who.c_str()); last = now(); }
         net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
       }
-      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.shards.clear();
+      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.shards.clear();
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -130,7 +161,14 @@ class Master {
         n.shards[s] = v; if (!it->second.created) { it->second.created = true; dirty_ = true; }
         if (v > it->second.version) { it->second.version = v; dirty_ = true; }
       } }
-    net::send_msg(c, "OK");
+    std::string pl, head;
+    { std::lock_guard<std::mutex> lk(mu_);   // the reply tells the worker who leads, who else is in the swarm (for elections) and, if it is behind, the durable state
+      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_;
+      std::ostringstream o; std::vector<const Node*> v; for (auto& [id, n] : nodes) if (now() - n.last < 600) v.push_back(&n);
+      o << "R " << v.size() << "\n"; for (auto* n : v) o << n->name << ' ' << n->host << ' ' << n->port << ' ' << (n->elig ? 1 : 0) << ' ' << (alive(*n) ? 1 : 0) << "\n";
+      if (wseq < seq_) o << "S\n" << state_blob_;
+      pl = o.str(); }
+    net::send_msg(c, head, pl);
   }
 
   struct Act { std::string kind, shard, target, source; };
@@ -166,13 +204,20 @@ class Master {
           acts.push_back({"DROP", shard, w->name, ""});
         } else if (!stale.empty()) acts.push_back({"DROP", shard, stale[0]->name, ""});
       } }
+    { std::lock_guard<std::mutex> lk(mu_); int tot = 0, up = 0; const double t = now();   // a leader that cannot see most of the electable nodes may be cut off from them: it must not repair
+      for (auto& [id, n] : nodes) if (n.elig && t - n.last < 600) { tot++; if (t - n.last < 4.0) up++; }
+      const bool q = tot < 2 || 2 * up > tot;
+      if (q && !quorum_) log("quorum regained (%d of %d electable nodes alive)", up, tot);
+      if (!q && quorum_) log("QUORUM LOST (%d of %d electable nodes alive): no repair actions until it is back", up, tot);
+      quorum_ = q; }
+    if (!quorum_) acts.clear();
     for (auto& a : acts) {
       Node tn, sn; { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source]; }
       net::Reply r;
       if (a.kind == "INIT")
-        r = net::rpc(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(sd) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff), nullptr, 1000, 60000);
-      else if (a.kind == "FETCH") r = net::rpc(tn.host, tn.port, "FETCH " + a.shard + " " + sn.host + " " + std::to_string(sn.port), nullptr, 1000, 180000);
-      else r = net::rpc(tn.host, tn.port, "DROP " + a.shard);
+        r = rpcm(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(sd) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff), nullptr, 1000, 60000);
+      else if (a.kind == "FETCH") r = rpcm(tn.host, tn.port, "FETCH " + a.shard + " " + sn.host + " " + std::to_string(sn.port), nullptr, 1000, 180000);
+      else r = rpcm(tn.host, tn.port, "DROP " + a.shard);
       std::lock_guard<std::mutex> lk(mu_);
       if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), r.line.c_str()); continue; }
       if (a.kind == "DROP") { nodes[a.target].shards.erase(a.shard); log("DROP %s from %s (surplus)", a.shard.c_str(), a.target.c_str()); }
@@ -274,7 +319,7 @@ class Master {
   void end_session(Session& s) {   // free its KV caches on the workers (they also expire on their own after 120 s)
     active_--;
     std::vector<Seg> r; { std::lock_guard<std::mutex> lk(mu_); r = s.touched; s.touched.clear(); release_route_locked(s); }
-    for (auto& sg : r) net::rpc(sg.host, sg.port, "END " + std::to_string(s.id), nullptr, 300, 500);
+    for (auto& sg : r) rpcm(sg.host, sg.port, "END " + std::to_string(s.id), nullptr, 300, 500);
   }
 
   // One model step. `win` = the whole current window, `pos` = how many of its leading tokens are
@@ -332,7 +377,7 @@ class Master {
       std::string payload = table + body;
       { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
       auto t0 = std::chrono::steady_clock::now();
-      auto r = net::rpc(sg.host, sg.port, "RUNB " + cfgs + " " + list + " " + std::to_string(B), &payload, 1000, 15000);
+      auto r = rpcm(sg.host, sg.port, "RUNB " + cfgs + " " + list + " " + std::to_string(B), &payload, 1000, 15000);
       { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
       if (!r.ok) {
         if (r.line.rfind("ERR busy", 0) != 0 && r.line.rfind("ERR nocache", 0) != 0) { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; log("pipeline: batch [%s] failed on %s (%s)", list.c_str(), net::disp(sg.node).c_str(), r.line.c_str()); }
@@ -368,7 +413,7 @@ class Master {
         const Seg& sg = s.route[h]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
         auto t0 = std::chrono::steady_clock::now();
-        auto r = net::rpc(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list, &x, 1000, 15000);
+        auto r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list, &x, 1000, 15000);
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
         if (r.ok) { st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); long us = atol(r.line.c_str() + 2); st_worker_us += us;
                     long o = single_hop_us_.load(); single_hop_us_.store(o == 0 ? us : o + (us - o) / 8); x = std::move(r.payload); continue; }
@@ -437,7 +482,7 @@ class Master {
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
     Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
-      mj.set("name", name_).set("role", "master").set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
+      mj.set("name", name_).set("role", "master").set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
         .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();

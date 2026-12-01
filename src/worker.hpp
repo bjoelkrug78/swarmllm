@@ -12,8 +12,10 @@
 //   of the last position, else n*d floats.
 #pragma once
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include "beacon.hpp"
 #include "net.hpp"
 #include "ramtier.hpp"
 #include "shards.hpp"
@@ -44,6 +47,7 @@ struct WorkerOpts {
   // port 0: the OS picks a free one. nice: scheduling priority (higher = politer to whatever else runs on the machine).
   std::string name, dir, host, advertise, master_host = "127.0.0.1";
   int port = 0, master_port = 7000, threads = 1, nice = 0;
+  bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
   size_t disk_quota = 0, ram_quota = 0;   // bytes; 0 = unlimited
   double kv_frac = 0.5;   // KV caches may use at most this share of the RAM quota
   ShardCache::Policy policy = ShardCache::Policy::Scan; bool prefetch = false;   // look-ahead prefetch: opt-in (see README: no gain when IO-bound)
@@ -69,10 +73,11 @@ class Worker {
     int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
     o_.port = net::bound_port(ls);
+    init_election();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); maybe_elect(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
@@ -81,6 +86,99 @@ class Worker {
   WorkerOpts o_; size_t reserve_, kv_max_; ShardCache cache_;
   std::mutex mu_;   // disk operations
   std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
+
+  // ---- leader election (docs/DESIGN.md, "Without a central master") --------------------------------------------------------------------
+  // The master is a role, not a machine. Every heartbeat reply tells a follower who leads, who else is in the swarm and the master's small durable
+  // state, which is replicated into <dir>/master-state. If the leader stays silent, an eligible node stands for election: one vote per node per
+  // term, a majority wins, a candidate whose copy of the state is behind cannot win. The winner starts the master role as a child process
+  // (`swarmllm master --term N`) that dies with this one. A master that hears of a newer term steps down; workers refuse commands of an older term.
+  std::mutex lmu_;
+  std::string leader_host_, leader_http_, swarm_id_, voted_for_; int leader_port_ = 0;
+  unsigned long cur_term_ = 0, leader_term_ = 0, seq_ = 0;   // highest term I took part in / term of the leader I follow / version of my copy of the state
+  double last_ok_ = 0, elect_wait_ = 0, last_look_ = 0;
+  struct Peer { std::string id, host; int port = 0; bool elig = true, alive = true; };
+  std::vector<Peer> roster_; pid_t child_ = -1; unsigned long child_term_ = 0;
+
+  std::string state_dir() const { return o_.dir + "/master-state"; }
+  void persist_election() { const std::string t = o_.dir + "/election.txt"; { std::ofstream f(t + ".tmp"); f << cur_term_ << ' ' << (voted_for_.empty() ? "-" : voted_for_) << "\n"; } fs::rename(t + ".tmp", t); }
+  void init_election() {
+    { std::ifstream f(o_.dir + "/election.txt"); std::string v; if (f >> cur_term_ >> v) voted_for_ = v == "-" ? "" : v; }
+    { std::ifstream f(o_.dir + "/swarm.id"); f >> swarm_id_; }
+    { std::ifstream f(state_dir() + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; if (ls >> k && k == "seq") ls >> seq_; } }
+    leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
+  }
+  void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
+    std::istringstream is(r.line); std::string ok, ctl, http, sw; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw;
+    std::lock_guard<std::mutex> lk(lmu_);
+    if (term < leader_term_) return;   // an old leader that still answers
+    leader_term_ = term; if (term > cur_term_) { cur_term_ = term; voted_for_.clear(); persist_election(); }
+    last_ok_ = now_s();
+    const size_t cp = ctl.rfind(':'); if (cp != std::string::npos) { leader_host_ = ctl.substr(0, cp); leader_port_ = atoi(ctl.c_str() + cp + 1); }
+    leader_http_ = http;
+    if (!sw.empty() && swarm_id_ != sw) { swarm_id_ = sw; std::ofstream(o_.dir + "/swarm.id") << sw << "\n"; }   // this directory now belongs to that swarm
+    std::istringstream ps(r.payload); std::string tag; size_t n = 0; if (!(ps >> tag >> n) || tag != "R") return;
+    roster_.clear(); for (size_t i = 0; i < n; i++) { Peer pe; int e = 1, a = 1; if (ps >> pe.id >> pe.host >> pe.port >> e >> a) { pe.elig = e != 0; pe.alive = a != 0; roster_.push_back(pe); } }
+    const size_t at = r.payload.find("\nS\n");
+    if (at != std::string::npos && seq > seq_) {   // I am behind: keep the master's durable state, atomically
+      fs::create_directories(state_dir()); const std::string f = state_dir() + "/master.txt";
+      { std::ofstream o(f + ".tmp"); o << r.payload.substr(at + 3); } fs::rename(f + ".tmp", f); seq_ = seq;
+    }
+  }
+  void rediscover() {   // the leader is silent: maybe a new one announced itself on the network
+    for (auto& i : beacon::discover(0.6, false)) {
+      std::lock_guard<std::mutex> lk(lmu_);
+      if (!swarm_id_.empty() && i.swarm_id != swarm_id_) continue;
+      if (i.term >= leader_term_ && (i.ctl_host != leader_host_ || i.ctl_port != leader_port_)) { leader_host_ = i.ctl_host; leader_port_ = i.ctl_port; leader_http_ = i.http_host + ":" + std::to_string(i.http_port); }
+    }
+  }
+  void maybe_elect() {
+    if (!o_.eligible) return;
+    double wait;
+    { std::lock_guard<std::mutex> lk(lmu_);
+      if (child_ > 0 || last_ok_ <= 0) return;
+      const double silent = now_s() - last_ok_; if (silent < 3.0) return;
+      if (silent >= 3.0 && now_s() - last_look_ > 3.0) { last_look_ = now_s(); lmu_.unlock(); rediscover(); lmu_.lock(); if (now_s() - last_ok_ < 3.0) return; }
+      if (seq_ == 0) return;   // nothing to lead with: I never received the master's state
+      static thread_local std::mt19937 rng{std::random_device{}()};
+      if (elect_wait_ == 0) elect_wait_ = 5.0 + std::uniform_real_distribution<double>(0.0, 4.0)(rng);   // randomised, so nodes do not all stand at once
+      wait = elect_wait_;
+      if (silent < wait) return; }
+    run_election();
+  }
+  void run_election() {
+    unsigned long term, myseq; std::vector<Peer> peers;
+    { std::lock_guard<std::mutex> lk(lmu_); term = ++cur_term_; voted_for_ = o_.name; persist_election(); peers = roster_; myseq = seq_; elect_wait_ = 0; }
+    int voters = 1, votes = 1;
+    for (auto& p : peers) {
+      if (p.id == o_.name || !p.elig || !p.alive) continue;
+      voters++;
+      auto r = net::rpc(p.host, p.port, "VOTE " + std::to_string(term) + " " + o_.name + " " + std::to_string(myseq), nullptr, 500, 1500);
+      if (r.ok && r.line.rfind("OK granted", 0) == 0) votes++;
+    }
+    fprintf(stderr, "[worker %s] the master is silent: election for term %lu got %d of %d votes\n", net::disp(o_.name).c_str(), term, votes, voters);
+    if (votes * 2 > voters) become_leader(term, peers);
+    else { std::lock_guard<std::mutex> lk(lmu_); last_ok_ = now_s(); }   // try again after another timeout
+  }
+  void become_leader(unsigned long term, const std::vector<Peer>& peers) {
+    std::error_code ec; const std::string exe = fs::read_symlink("/proc/self/exe", ec).string();
+    if (ec) { fprintf(stderr, "[worker] cannot find my own executable to start the master role\n"); return; }
+    std::string old_host; int old_port; { std::lock_guard<std::mutex> lk(lmu_); old_host = leader_host_; old_port = leader_port_; }
+    const std::string af = o_.dir + "/leader.announce", sd = state_dir(), t = std::to_string(term), lh = o_.host.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0";
+    fs::remove(af, ec);
+    std::string http_hint = "0"; { std::ifstream f(sd + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; int v; if (ls >> k >> v && k == "http_port") http_hint = std::to_string(v); } }
+    const pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return; }
+    if (pid == 0) { execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--announce", af.c_str(), (char*)nullptr); _exit(127); }
+    int ctl = 0, http = 0;
+    for (int i = 0; i < 100; i++) { std::ifstream f(af); if (f >> ctl >> http) break; ctl = 0; if (waitpid(pid, nullptr, WNOHANG) == pid) { fprintf(stderr, "[worker] the master role could not start\n"); return; } usleep(100000); }
+    if (!ctl) { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); fprintf(stderr, "[worker] the master role did not come up in time\n"); return; }
+    { std::lock_guard<std::mutex> lk(lmu_); child_ = pid; child_term_ = term; leader_term_ = term; leader_host_ = o_.host; leader_port_ = ctl; leader_http_ = o_.host + ":" + std::to_string(http); last_ok_ = now_s(); }
+    std::thread([this, pid] { int st; waitpid(pid, &st, 0); std::lock_guard<std::mutex> lk(lmu_); if (child_ == pid) { child_ = -1; fprintf(stderr, "[worker %s] my master role has ended\n", net::disp(o_.name).c_str()); } }).detach();
+    if (!old_host.empty() && old_port > 0) net::rpc(old_host, old_port, "DEPOSE " + t, nullptr, 300, 500);   // the previous leader (even a frozen one: it reads this when it wakes up)
+    const std::string msg = "LEADER " + t + " " + o_.name + " " + o_.host + " " + std::to_string(ctl) + " " + o_.host + " " + std::to_string(http) + " " + swarm_id_;
+    for (auto& p : peers) if (p.id != o_.name) net::rpc(p.host, p.port, msg, nullptr, 300, 1000);
+    fprintf(stderr, "[worker %s] ELECTED master for term %lu: control %s:%d, API http://%s:%d\n", net::disp(o_.name).c_str(), term, o_.host.c_str(), ctl, o_.host.c_str(), http);
+  }
 
   int lock_fd_ = -1;
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
@@ -92,9 +190,7 @@ class Worker {
     if (!o_.name.empty()) return;
     const std::string p = o_.dir + "/worker.id"; std::string id; { std::ifstream f(p); f >> id; }
     if (!net::is_node_id(id)) {   // missing or malformed: make a new one
-      unsigned char b[16]; FILE* u = fopen("/dev/urandom", "rb"); size_t got = u ? fread(b, 1, 16, u) : 0; if (u) fclose(u);
-      if (got != 16) { std::random_device rd; for (auto& x : b) x = (unsigned char)rd(); }
-      char h[33]; for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", b[i]); id = h;
+      id = net::random_id();
       { std::ofstream f(p + ".tmp"); f << id << "\n"; } fs::rename(p + ".tmp", p);
       printf("[worker] new identity %s - kept in %s; it is how the swarm recognises this machine and the shards on it\n", id.c_str(), p.c_str());
     }
@@ -291,7 +387,10 @@ class Worker {
       << st.hits << ' ' << st.misses << ' ' << st.prefetch_loads << ' ' << st.evictions << ' ' << st.read_bytes << ' ' << (long)(st.stall_s * 1000) << ' ' << o_.threads << ' ' << rss_bytes() << ' ' << weight_cap_for(kvb);
     struct statvfs vf{}; statvfs(o_.dir.c_str(), &vf); struct stat sd{}; stat(o_.dir.c_str(), &sd); double la[1] = {0}; getloadavg(la, 1);   // the machine this node runs on
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
-    auto r = net::rpc(o_.master_host, o_.master_port, l.str(), &pl, 500, 2000);
+    std::string lh; int lp;
+    { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
+    auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
+    if (r.ok) on_leader_reply(r);
     static double last_warn = 0; double t = now_s();
     if (!r.ok && r.line.rfind("ERR name", 0) == 0 && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
   }
@@ -447,10 +546,35 @@ class Worker {
   void handle(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 30000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
+    if (!line.empty() && line[0] == '@') {   // a command from a master: "@<term> <command ...>". A deposed leader's commands are refused.
+      const size_t sp = line.find(' '); const unsigned long t = strtoul(line.c_str() + 1, nullptr, 10);
+      line = sp == std::string::npos ? "" : line.substr(sp + 1);
+      std::lock_guard<std::mutex> lk(lmu_);
+      if (t < leader_term_) { net::send_msg(c, "ERR stale-term " + std::to_string(leader_term_)); return; }
+      if (t > leader_term_) { leader_term_ = t; if (t > cur_term_) { cur_term_ = t; voted_for_.clear(); persist_election(); } }
+    }
     std::istringstream is(line); std::string cmd, shard; is >> cmd >> shard;
     auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
     if (cmd == "PING") return reply("OK " + o_.name);
+    if (cmd == "VOTE") {   // VOTE <term> <candidate> <candidate's state version>
+      const unsigned long t = strtoul(shard.c_str(), nullptr, 10); std::string cand; unsigned long cseq = 0; is >> cand >> cseq;
+      std::lock_guard<std::mutex> lk(lmu_);
+      const bool leader_alive = last_ok_ > 0 && now_s() - last_ok_ < 3.0;   // I heard the leader a moment ago: do not help depose it
+      const bool grant = o_.eligible && !leader_alive && t > cur_term_ && cseq >= seq_;   // one vote per term; a candidate with older state cannot win
+      if (grant) { cur_term_ = t; voted_for_ = cand; persist_election(); }
+      return reply(std::string("OK ") + (grant ? "granted " : "denied ") + std::to_string(cur_term_));
+    }
+    if (cmd == "LEADER") {   // LEADER <term> <id> <control host> <control port> <http host> <http port> <swarm>
+      const unsigned long t = strtoul(shard.c_str(), nullptr, 10); std::string id, ch, hh, sw; int cp = 0, hp = 0; is >> id >> ch >> cp >> hh >> hp >> sw;
+      std::lock_guard<std::mutex> lk(lmu_);
+      if (t < leader_term_ || id == o_.name) return reply("OK ignored");
+      leader_term_ = t; if (t > cur_term_) { cur_term_ = t; voted_for_.clear(); persist_election(); }
+      leader_host_ = ch; leader_port_ = cp; leader_http_ = hh + ":" + std::to_string(hp); last_ok_ = now_s(); elect_wait_ = 0;
+      if (child_ > 0 && child_term_ < t) kill(child_, SIGKILL);   // somebody else leads now: end my own master role
+      return reply("OK");
+    }
+    if (cmd == "WHO") { std::lock_guard<std::mutex> lk(lmu_); return reply("OK " + std::to_string(leader_term_) + " " + leader_host_ + ":" + std::to_string(leader_port_) + " " + leader_http_ + " " + swarm_id_); }
     if (cmd == "INIT") { uint64_t seed; Config cf; is >> seed >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff; return status(init(shard, seed, cf), "0"); }
     if (cmd == "GET") {
       std::lock_guard<std::mutex> lk(mu_); if (!have(shard)) return reply("ERR no such shard");

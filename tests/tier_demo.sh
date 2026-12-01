@@ -2,6 +2,7 @@
 # RAM tier vs disk tier. 16-layer d=768 model (~450 MB) on 4 workers (R=2 => ~230 MB of shards per
 # worker). Each worker has a 1280 MB disk quota; RAM quota is varied (disk:RAM = 8:1 in the
 # constrained runs). Same cluster, same prompt, only the worker RAM settings change.
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 T=${T:-$(dirname "$0")/../build/swarmllm}; D=${D:-/tmp/swarm_tier}; M=127.0.0.1:7080; N=${N:-40}
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; trap 'kill $PIDS $(jobs -p) 2>/dev/null' EXIT
 ask() { curl -s -m 600 localhost:7080/v1/messages -d "{\"max_tokens\":$1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Tier test\"}]}" |

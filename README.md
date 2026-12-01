@@ -79,6 +79,13 @@ The master prints the exact line to run on a worker when it starts. **Each worke
 
     ./build/swarmllm worker --master 10.0.0.1:7000 --disk 500G --ram 16G --threads 16 --force-quota
 
+**On one local network you can leave `--master` out**: the leader announces itself every 2 seconds (UDP multicast and broadcast, port 47099), and
+a worker without `--master` waits for that announcement and joins the swarm it announces. If two swarms announce themselves, say which with
+`--swarm NAME`; a directory that already belongs to a swarm only follows that swarm. `swarmllm leader` prints what is announced; `ctl`, `push`,
+`pull` and `dtrain` find the leader the same way when `--master` is missing or does not answer. Set `SWARMLLM_BEACON=off` to switch announcing
+and listening off, or `SWARMLLM_BEACON_PORT=N` to use another UDP port (two independent swarms on one network, tests). The announcement stays
+inside one network segment; across networks give `--master`.
+
 That is the whole interface: where the master is and what this machine offers. Everything else is automatic:
 
 - **Identity**: the first time it starts, a worker makes a random 128-bit ID and keeps it in its data directory (`~/.swarmllm/worker/worker.id`).
@@ -86,6 +93,7 @@ That is the whole interface: where the master is and what this machine offers. E
   Two workers cannot share a data directory (the second refuses to start); a second worker on the same machine needs its own `--dir`.
 - **Address and port**: the worker picks a free port and tells the master the address its operating system uses to reach the master.
 - **Politeness**: the worker runs at low CPU priority (`--nice 10`; `--nice 0` turns that off).
+- `--no-master` keeps this worker out of elections (see [No fixed master](#no-fixed-master)), for example on a laptop that sleeps.
 - Optional overrides, mostly for simulations: `--dir D` (data directory), `--port P`, `--host H` (listen and advertise this address),
   `--advertise A` (tell the master another address, for containers), `--name LABEL` (a readable label instead of the random ID; it must be
   unique among live workers), `--ram-policy`, `--prefetch`, `--kv-max`.
@@ -111,6 +119,22 @@ Check from anywhere that can reach the master: `./build/swarmllm ctl 10.0.0.1:70
 - **Change redundancy live**: `./build/swarmllm ctl HOST:7080 replication 3` (copies are added or dropped in the background).
 
 `scripts/local-cluster.sh add [NAME]` does the "add" step on a local test cluster.
+
+## No fixed master
+The master is a **role, not a machine**. Whoever starts `swarmllm master` first leads at term 1, and every worker keeps a copy of the master's
+small durable state (model shape, replication, which shards exist) that it receives with its heartbeat replies. If the leader falls silent for
+5-9 seconds, an eligible worker stands for election: one vote per node per term, a majority of the electable nodes wins, a node that heard the
+leader a moment ago refuses, and a candidate whose copy of the state is behind cannot win. The winner starts the master role as a child process
+(`swarmllm master --term N --child`, which ends with its worker); within about a second it has re-learned the swarm from the heartbeats, and it
+announces itself on the network. Every command a master sends carries its term and workers refuse an older one; a master that hears of a newer
+term (from a worker's heartbeat, or a `DEPOSE` message when it wakes up from being frozen) exits. A leader that sees fewer than half of its
+electable nodes stops repairing, in case it is the one that is cut off.
+
+What you notice: `ctl status` shows `term N` on the MASTER line; after a failover `swarmllm leader` shows where the API is now (the same port
+if the new leader's machine has it free, otherwise another one); starting the original `swarmllm master` again while a leader exists exits
+with a message instead of deposing it. Not covered yet: the trainer's commands are not fenced by term, clients are not redirected (the API
+address changes when the leader moves to another machine), and the swarm needs a majority of its electable workers alive for an election -
+with two workers both must be up. See [docs/DESIGN.md](docs/DESIGN.md#without-a-central-master---options-design-not-built).
 
 ## Training
 There are two ways, and they give **the same result bit for bit** (the tests check this).
@@ -205,7 +229,8 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 |---|---|
 | `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm`. Writes the master's state. The model dimensions are fixed here. `--heads` must divide `--d`. |
 | `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
-| `worker` | `--master HOST[:7000]` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `leader` | print the swarm(s) announcing themselves on this network: name, term, API and control address |
+| `worker` | `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
 | `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
@@ -232,6 +257,7 @@ run them next to a real swarm on the same ports):
 
 | script | what it checks |
 |---|---|
+| `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
 | `tests/join_demo.sh` | workers started with only `--master` and quotas: random IDs, free ports, identity survives a restart, a shared data directory is refused |
 | `tests/determinism_demo.sh` | training at 1, 3 and 16 threads gives identical weights (and fails on a crash or an untouched model) |
 | `tests/resume_demo.sh` | a training run killed between checkpoints resumes and ends with identical weights; damaged / mismatching checkpoints are refused |
@@ -262,7 +288,8 @@ run them next to a real swarm on the same ports):
 ## Security
 **There is no authentication and no encryption** on the master's API, the control port or the worker ports; anyone who can reach a
 port can read the model, replace its weights or stop the service. By default everything listens on `127.0.0.1` only. Use a trusted private
-network, a VPN or SSH tunnels, firewall the ports, and never expose them to the internet in this state.
+network, a VPN or SSH tunnels, firewall the ports, and never expose them to the internet in this state. The LAN announcement lets anyone on
+the network find a master and join it as a worker; switch it off with `SWARMLLM_BEACON=off` where that is not what you want.
 
 ## Project layout
     src/            header-only implementation

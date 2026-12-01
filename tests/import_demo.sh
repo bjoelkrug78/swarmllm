@@ -3,6 +3,7 @@
 # cluster then answers exactly like the local trained model - also after killing a worker and after a
 # full cluster restart. Also checks the maintenance gate (503 while out of service; refuses to come back
 # if shards are at different versions).
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_import}; M=127.0.0.1:7080
 DIMS="--d 64 --heads 4 --layers 4 --ctx 64"
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; trap 'kill $PIDS $(jobs -p) 2>/dev/null' EXIT

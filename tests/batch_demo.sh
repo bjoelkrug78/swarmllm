@@ -4,6 +4,7 @@
 #   Part 1: correctness - batching on == batching off == single-process reference (bit for bit), batches form.
 #   Part 2: aggregate throughput, 8 concurrent clients, model fully in RAM.
 #   Part 3: same on the 455 MB model with 160 MB worker RAM (disk-bound): the regime batching is for.
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_batch}; M=127.0.0.1:7080; NC=${NC:-8}
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; MPID=""; trap 'kill $PIDS $(jobs -p) 2>/dev/null' EXIT
 ask() { curl -s -m 900 localhost:$1/v1/messages -d "{\"max_tokens\":$3,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"$2\"}]}" |

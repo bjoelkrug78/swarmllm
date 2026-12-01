@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -48,6 +50,12 @@ inline int listen_on(const std::string& host, int port) {
   return s;
 }
 
+// 128 random bits as 32 hex characters (/dev/urandom, falling back to std::random_device): node identities, swarm identities.
+inline std::string random_id() {
+  unsigned char b[16]; FILE* u = fopen("/dev/urandom", "rb"); size_t got = u ? fread(b, 1, 16, u) : 0; if (u) fclose(u);
+  if (got != 16) { std::random_device rd; for (auto& x : b) x = (unsigned char)rd(); }
+  char h[33]; for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", b[i]); return h;
+}
 // The port a bound socket really listens on (after listen_on(host, 0) the OS has chosen one).
 inline int bound_port(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; return getsockname(fd, (sockaddr*)&a, &l) == 0 ? ntohs(a.sin_port) : -1; }
 // The local IPv4 address this machine would use to reach host:port ("" if there is no route). A UDP connect sends no packet.

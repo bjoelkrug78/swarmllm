@@ -60,19 +60,23 @@ class LocalBackend : public Backend {  // whole model in this process (weights f
 class Server {
  public:
   Server(Backend& be, std::string name) : be_(be), name_(std::move(name)) {}
+  int port() const { return port_.load(); }   // the port really bound (0 until the server is listening)
 
   void run(const std::string& host, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port); inet_pton(AF_INET, host.c_str(), &a.sin_addr);
-    if (bind(s, (sockaddr*)&a, sizeof a) < 0 || listen(s, 16) < 0) { perror("bind/listen"); exit(1); }
+    if (bind(s, (sockaddr*)&a, sizeof a) < 0 && port != 0) { fprintf(stderr, "API port %d is taken, using a free one\n", port); a.sin_port = 0; }
+    if (a.sin_port == 0 ? bind(s, (sockaddr*)&a, sizeof a) < 0 : false) { perror("bind"); exit(1); }
+    if (listen(s, 16) < 0) { perror("listen"); exit(1); }
+    { socklen_t l = sizeof a; getsockname(s, (sockaddr*)&a, &l); port = ntohs(a.sin_port); port_ = port; }
     printf("swarmllm API on http://%s:%d  model '%s'  %s\n", host.c_str(), port, name_.c_str(), be_.describe().c_str());
     fflush(stdout);
     for (;;) { int c = accept(s, nullptr, nullptr); if (c >= 0) net::nodelay(c); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "req error: %s\n", e.what()); } close(c); }).detach(); }
   }
 
  private:
-  Backend& be_; std::string name_; std::atomic<unsigned> counter_{0};
+  Backend& be_; std::string name_; std::atomic<unsigned> counter_{0}; std::atomic<int> port_{0};
 
   static void send_all(int fd, const std::string& s) {
     for (size_t o = 0; o < s.size();) { ssize_t n = send(fd, s.data() + o, s.size() - o, MSG_NOSIGNAL); if (n <= 0) throw std::runtime_error("client gone"); o += n; }

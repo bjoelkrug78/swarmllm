@@ -1,6 +1,7 @@
 #!/bin/bash
 # Distributed training must equal single-process training bit for bit - also when a worker dies in the middle of it, and when the
 # trainer itself is killed and restarted. Same model, same data, same seed: compare the loss curves and a fingerprint of all weights.
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_dtrain}; M=127.0.0.1:7080
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; STEPS=${STEPS:-200}; BATCH=4; CPIDS=""; PIDS=""
 rm -rf "$D"; mkdir -p "$D"; trap 'kill $CPIDS $PIDS $(jobs -p) 2>/dev/null' EXIT

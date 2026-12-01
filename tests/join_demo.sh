@@ -2,6 +2,7 @@
 # The volunteer experience: workers are started with ONLY the master address and what the machine offers (disk, RAM, threads) - no name, no
 # directory, no port. Checks: the master prints the join command; every worker gets its own random 128-bit ID and a free port; the ID survives a
 # restart (same node, no duplicate); two workers cannot share a data directory; the cluster serves.
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_join}; M=127.0.0.1:7080
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; fail=0; trap 'kill $PIDS 2>/dev/null' EXIT
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }

@@ -2,6 +2,7 @@
 # Pipeline-parallel inference over 10 worker "disks" (8 GB quota each, w01 only 1 MB).
 # Checks: (1) output == single-process model (same seed => same weights), (2) speed,
 # (3) kill a worker MID-GENERATION: the request must still finish with the identical answer.
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 T=${T:-$(dirname "$0")/../build/swarmllm}; D=${D:-/tmp/swarm_pipe}; M=127.0.0.1:7080
 DIMS="--d 128 --heads 4 --layers 8 --ctx 128"
 rm -rf "$D"; mkdir -p "$D"; trap 'kill $(jobs -p) 2>/dev/null' EXIT

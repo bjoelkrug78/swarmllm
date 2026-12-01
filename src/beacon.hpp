@@ -1,0 +1,83 @@
+// LAN discovery. The leader announces itself on the local network every 2 seconds (UDP multicast, plus broadcast as a fallback), so a node or
+// a command-line tool finds the swarm without being told an address. The announcement only INTRODUCES; it carries no authority.
+//   SWARMLLM1 <swarm id> <name> <term> <control host> <control port> <http host> <http port>
+// SWARMLLM_BEACON_PORT changes the UDP port (tests, or two independent swarms on one network), SWARMLLM_BEACON=off disables it.
+#pragma once
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include "net.hpp"
+
+namespace swarm::beacon {
+
+struct Info { std::string swarm_id, name, ctl_host, http_host; int ctl_port = 0, http_port = 0; unsigned long term = 0; };
+
+inline int port() { const char* e = getenv("SWARMLLM_BEACON_PORT"); return e && atoi(e) > 0 ? atoi(e) : 47099; }
+inline bool disabled() { const char* e = getenv("SWARMLLM_BEACON"); return e && std::string(e) == "off"; }
+constexpr const char* kGroup = "239.255.42.99";
+
+inline std::string encode(Info i) {
+  for (char& c : i.name) if (isspace((unsigned char)c)) c = '_';
+  std::ostringstream o; o << "SWARMLLM1 " << i.swarm_id << ' ' << (i.name.empty() ? "-" : i.name) << ' ' << i.term << ' ' << i.ctl_host << ' ' << i.ctl_port << ' ' << i.http_host << ' ' << i.http_port;
+  return o.str();
+}
+inline bool decode(const std::string& s, Info& i) {
+  std::istringstream is(s); std::string magic;
+  if (!(is >> magic >> i.swarm_id >> i.name >> i.term >> i.ctl_host >> i.ctl_port >> i.http_host >> i.http_port) || magic != "SWARMLLM1") return false;
+  if (i.name == "-") i.name.clear();
+  return true;
+}
+
+// Sends `current()` every 2 s for as long as `keep_going()` is true. Meant to run in its own thread.
+inline void announce(const std::function<Info()>& current, const std::function<bool()>& keep_going) {
+  if (disabled()) return;
+  int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return;
+  int one = 1, ttl = 1, loop = 1;
+  setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one); setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl); setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+  const std::string ifa = net::local_address_towards("8.8.8.8", 53);   // the interface that has a route out, if any
+  in_addr ia{}; if (!ifa.empty() && inet_pton(AF_INET, ifa.c_str(), &ia) == 1) setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
+  sockaddr_in g{}, b{}; g.sin_family = b.sin_family = AF_INET; g.sin_port = b.sin_port = htons(port());
+  inet_pton(AF_INET, kGroup, &g.sin_addr); b.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+  while (keep_going()) {
+    const std::string m = encode(current());
+    sendto(s, m.data(), m.size(), 0, (sockaddr*)&g, sizeof g); sendto(s, m.data(), m.size(), 0, (sockaddr*)&b, sizeof b);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+  }
+  close(s);
+}
+
+// Listens for up to `seconds`; returns one entry per swarm (its newest term). With `early`, returns shortly after the first announcement.
+inline std::vector<Info> discover(double seconds, bool early = true) {
+  std::map<std::string, Info> found; if (disabled()) return {};
+  int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return {};
+  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+  sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port()); a.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(s, (sockaddr*)&a, sizeof a) < 0) { close(s); return {}; }
+  ip_mreq mr{}; inet_pton(AF_INET, kGroup, &mr.imr_multiaddr); mr.imr_interface.s_addr = htonl(INADDR_ANY);
+  setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
+  const std::string ifa = net::local_address_towards("8.8.8.8", 53);
+  if (!ifa.empty() && inet_pton(AF_INET, ifa.c_str(), &mr.imr_interface) == 1) setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);   // also on the interface with the route
+  timeval tv{0, 200000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  auto t0 = std::chrono::steady_clock::now(), end = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds)), first = end;
+  while (std::chrono::steady_clock::now() < std::min(end, first)) {
+    char buf[512]; ssize_t n = recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
+    Info i; if (!decode(buf, i)) continue;
+    if (found.empty() && early) first = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);   // a moment to hear about other swarms too
+    auto it = found.find(i.swarm_id); if (it == found.end() || i.term >= it->second.term) found[i.swarm_id] = i;
+  }
+  close(s);
+  std::vector<Info> v; for (auto& [id, i] : found) v.push_back(i); return v;
+}
+
+}  // namespace swarm::beacon

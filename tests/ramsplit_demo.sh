@@ -4,6 +4,7 @@
 # again when sessions end. Checks: (1) weights + KV never exceed the quota, (2) the weight capacity tracks
 # quota - reserve - KV, (3) answers stay identical to a single-process reference even when KV pressure
 # forces evictions (24 concurrent sessions).
+export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_ramsplit}; M=127.0.0.1:7080
 DIMS="--d 512 --heads 8 --layers 12 --ctx 128"
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; trap 'kill $PIDS $(jobs -p) 2>/dev/null' EXIT
