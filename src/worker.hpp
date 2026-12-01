@@ -12,6 +12,8 @@
 //   of the last position, else n*d floats.
 #pragma once
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -25,6 +27,7 @@
 #include <map>
 #include <numeric>
 #include <memory>
+#include <random>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -36,8 +39,11 @@ namespace swarm {
 namespace fs = std::filesystem;
 
 struct WorkerOpts {
-  std::string name = "w", dir, host = "127.0.0.1", master_host = "127.0.0.1";
-  int port = 7101, master_port = 7000, threads = 1;
+  // name empty: the worker's identity is a random 128-bit ID, generated on the first start and kept in <dir>/worker.id.
+  // host empty: detected (the address this machine uses to reach the master); advertise: what to tell the master instead (NAT, containers).
+  // port 0: the OS picks a free one. nice: scheduling priority (higher = politer to whatever else runs on the machine).
+  std::string name, dir, host, advertise, master_host = "127.0.0.1";
+  int port = 0, master_port = 7000, threads = 1, nice = 0;
   size_t disk_quota = 0, ram_quota = 0;   // bytes; 0 = unlimited
   double kv_frac = 0.5;   // KV caches may use at most this share of the RAM quota
   ShardCache::Policy policy = ShardCache::Policy::Scan; bool prefetch = false;   // look-ahead prefetch: opt-in (see README: no gain when IO-bound)
@@ -51,10 +57,19 @@ class Worker {
 
   void run() {
     fs::create_directories(o_.dir + "/shards");
+    lock_dir(); identity();
+    if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
-    int ls = net::listen_on(o_.host, o_.port);
+    std::string listen_host = o_.host;
+    if (o_.host.empty()) {   // automatic: listen on what can reach the master, advertise the address the OS uses towards it
+      std::string mine = net::local_address_towards(o_.master_host, o_.master_port); if (mine.empty()) mine = "127.0.0.1";
+      listen_host = mine.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0"; o_.host = mine;
+    }
+    if (!o_.advertise.empty()) o_.host = o_.advertise;
+    int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
-    printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", o_.name.c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
+    o_.port = net::bound_port(ls);
+    printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     fflush(stdout);
     std::thread([this] { for (;;) { hello(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
@@ -67,6 +82,24 @@ class Worker {
   std::mutex mu_;   // disk operations
   std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
 
+  int lock_fd_ = -1;
+  void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
+    lock_fd_ = ::open((o_.dir + "/worker.lock").c_str(), O_CREAT | O_RDWR, 0644);
+    if (lock_fd_ >= 0 && flock(lock_fd_, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+      fprintf(stderr, "error: another worker is already using %s - a second worker on this machine needs its own --dir\n", o_.dir.c_str()); exit(1); }
+  }
+  void identity() {   // a random 128-bit ID, generated once and kept: a restart is the same node and finds its shards again
+    if (!o_.name.empty()) return;
+    const std::string p = o_.dir + "/worker.id"; std::string id; { std::ifstream f(p); f >> id; }
+    if (!net::is_node_id(id)) {   // missing or malformed: make a new one
+      unsigned char b[16]; FILE* u = fopen("/dev/urandom", "rb"); size_t got = u ? fread(b, 1, 16, u) : 0; if (u) fclose(u);
+      if (got != 16) { std::random_device rd; for (auto& x : b) x = (unsigned char)rd(); }
+      char h[33]; for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", b[i]); id = h;
+      { std::ofstream f(p + ".tmp"); f << id << "\n"; } fs::rename(p + ".tmp", p);
+      printf("[worker] new identity %s - kept in %s; it is how the swarm recognises this machine and the shards on it\n", id.c_str(), p.c_str());
+    }
+    o_.name = id;
+  }
   static std::string fmt(size_t b) { if (!b) return "unlimited"; char t[32]; snprintf(t, 32, b >= (1u << 30) ? "%.1f GiB" : "%.0f MiB", b >= (1u << 30) ? b / 1073741824.0 : b / 1048576.0); return t; }
   // The weight cache gets whatever the quota leaves after the KV caches and a scratch reserve: it shrinks
   // as sessions allocate KV and grows back when they end.
@@ -260,7 +293,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
     auto r = net::rpc(o_.master_host, o_.master_port, l.str(), &pl, 500, 2000);
     static double last_warn = 0; double t = now_s();
-    if (!r.ok && r.line.rfind("ERR name", 0) == 0 && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", o_.name.c_str(), r.line.c_str()); last_warn = t; }
+    if (!r.ok && r.line.rfind("ERR name", 0) == 0 && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
   }
 
   // Install a received shard: a plain weights image (push) or a bundle with optimizer state (replication, repair, training).

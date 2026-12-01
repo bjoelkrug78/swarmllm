@@ -14,6 +14,7 @@
 using namespace swarm;
 static std::vector<std::string> A;
 static std::string opt(const char* k, const char* def) { for (size_t i = 0; i + 1 < A.size(); i++) if (A[i] == k) return A[i + 1]; return def; }
+static std::string opt(const char* k, const std::string& def) { return opt(k, def.c_str()); }
 static double optd(const char* k, double def) { return atof(opt(k, std::to_string(def).c_str()).c_str()); }
 
 static size_t parse_size(const std::string& t) {
@@ -88,6 +89,8 @@ static int cmd_pull(const std::string& local_dir, const std::string& master_http
   printf("pulled version %ld (%zu parameters) into %s\n", v0, count_params(c), local_dir.c_str()); return 0;
 }
 
+// What to show for a node/route/copy entry: its short label (random worker IDs are long), else the name.
+static std::string lab(const Json& j, const char* base) { std::string l = j.get("label").s; return l.empty() ? j.get(base).s : l; }
 static void print_cluster(const Json& s) {
   std::string h = s.get("health").s; for (auto& ch : h) ch = toupper(ch);
   auto& m = s.get("model"); auto& cp = s.get("capacity");
@@ -96,7 +99,7 @@ static void print_cluster(const Json& s) {
          hs(cp.get("usable_model_bytes").num()).c_str(), cp.get("has_unlimited_nodes").b ? " (+unlimited nodes)" : "");
   auto& pl = s.get("pipeline");
   if (!pl.is_null()) {
-    if (pl.get("available").b) { std::string r; for (auto& h : pl.get("route").a) { std::string ss; for (auto& x : h.get("shards").a) ss += (ss.empty() ? "" : ",") + x.s; r += (r.empty() ? "" : " -> ") + h.get("node").s + "[" + ss + "]"; }
+    if (pl.get("available").b) { std::string r; for (auto& h : pl.get("route").a) { std::string ss; for (auto& x : h.get("shards").a) ss += (ss.empty() ? "" : ",") + x.s; r += (r.empty() ? "" : " -> ") + lab(h, "node") + "[" + ss + "]"; }
       printf("pipeline: %d hops: %s\n", (int)pl.get("hops").num(), r.c_str()); }
     else printf("pipeline: UNAVAILABLE (%s)\n", pl.get("error").s.c_str());
   }
@@ -114,13 +117,13 @@ static void print_cluster(const Json& s) {
       printf("        model %s x%d replicas = %s stored = %.2f%% of the disk quota; usable model capacity %s\n", hs(nt.get("model_bytes").num()).c_str(), (int)s.get("replication").num(), hs(nt.get("model_stored_bytes").num()).c_str(),
              100 * nt.get("model_fill").num(), hs(nt.get("usable_model_bytes").num()).c_str());
     } }
-  printf("%-5s %-5s %-15s %-17s %-8s %-17s %6s %4s %-11s %s\n", "NODE", "STATE", "ADDRESS", "DISK used/quota", "FS free", "RAM used/quota", "RAMhit", "SESS", "THR load/hw", "SHARDS");
+  printf("%-8s %-5s %-15s %-17s %-8s %-17s %6s %4s %-11s %s\n", "NODE", "STATE", "ADDRESS", "DISK used/quota", "FS free", "RAM used/quota", "RAMhit", "SESS", "THR load/hw", "SHARDS");
   for (auto& n : s.get("nodes").a) {
     std::string sh; for (auto& x : n.get("shards").a) sh += (sh.empty() ? "" : ",") + x.s;
     auto pair = [](double used, double quota) { return hs(used) + "/" + (quota ? hs(quota) : std::string("inf")); };
     double hits = n.get("cache_hits").num(), miss = n.get("cache_misses").num(); char hr[16]; if (hits + miss > 0) snprintf(hr, 16, "%.0f%%", 100 * hits / (hits + miss)); else snprintf(hr, 16, "-");
     char cpu[32]; snprintf(cpu, 32, "%d %.1f/%d", (int)n.get("threads").num(), n.get("load1").num(), (int)n.get("hw_threads").num());
-    printf("%-5s %-5s %-15s %-17s %-8s %-17s %6s %4d %-11s %s\n", n.get("name").s.c_str(), n.get("state").s.substr(0, 5).c_str(), n.get("address").s.c_str(), pair(n.get("used_bytes").num(), n.get("quota_bytes").num()).c_str(),
+    printf("%-8s %-5s %-15s %-17s %-8s %-17s %6s %4d %-11s %s\n", lab(n, "name").c_str(), n.get("state").s.substr(0, 5).c_str(), n.get("address").s.c_str(), pair(n.get("used_bytes").num(), n.get("quota_bytes").num()).c_str(),
            hs(n.get("fs_free_bytes").num()).c_str(), pair(n.get("ram_weights_bytes").num() + n.get("ram_kv_bytes").num(), n.get("ram_quota_bytes").num()).c_str(), hr, (int)n.get("sessions").num(), cpu, sh.c_str());
   }
   { auto& tr = s.get("training"); if (!tr.is_null() && tr.get("step").num() > 0)
@@ -132,7 +135,7 @@ static void print_cluster(const Json& s) {
       printf("\n"); } }
   printf("%-6s %4s  %-6s %s\n", "SHARD", "VER", "HEALTH", "COPIES (* = fresh, alive)");
   for (auto& x : s.get("shards").a) {
-    std::string cs; for (auto& c : x.get("copies").a) cs += (cs.empty() ? "" : " ") + c.get("node").s + (c.get("fresh").b ? "*" : c.get("alive").b ? "(stale)" : "(dead)");
+    std::string cs; for (auto& c : x.get("copies").a) cs += (cs.empty() ? "" : " ") + lab(c, "node") + (c.get("fresh").b ? "*" : c.get("alive").b ? "(stale)" : "(dead)");
     printf("%-6s %4d  %-6s %s\n", x.get("name").s.c_str(), (int)x.get("version").num(), x.get("health").s.c_str(), cs.c_str());
   }
 }
@@ -152,7 +155,7 @@ static void print_status(Cluster& cl) {
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (A.size() < 2) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
-      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker --name w1 --dir D --port 7101 --master 127.0.0.1:7000 --quota 8G --ram 1G [--threads N --ram-policy scan|lru --prefetch --kv-max 0.5] | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker --master HOST[:PORT] --disk 8G --ram 1G --threads 2   (identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
     if (A[0] == "cluster-init") {
@@ -167,14 +170,20 @@ int main(int argc, char** argv) {
       m.run(host, (int)optd("--port", 7000)); return 0;
     }
     if (A[0] == "worker") {
-      std::string mh = opt("--master", "127.0.0.1:7000"); auto cpos = mh.find(':');
-      const size_t kDisk = 8000000000ull, kRam = 1000000000ull;   // agreed per-worker budgets (8 GB disk, 1 GB RAM) unless --force-quota
+      // The whole interface of a volunteer worker: where the master is and what this machine offers. Everything else is automatic:
+      // identity (a random ID kept in the data directory), data directory, port, address, priority.
+      std::string mh = opt("--master", "127.0.0.1:7000"); auto cpos = mh.rfind(':');
+      const size_t kDisk = 8000000000ull, kRam = 1000000000ull;   // test-phase budgets (8 GB disk, 1 GB RAM per worker) unless --force-quota
       bool force = false, prefetch = false; for (auto& a : A) { if (a == "--force-quota") force = true; if (a == "--prefetch") prefetch = true; }
-      size_t disk = parse_size(opt("--quota", "8G")), ram = parse_size(opt("--ram", "1G"));
-      if ((disk == 0 || disk > kDisk) && !force) { fprintf(stderr, "worker disk quota clamped to 8G (asked for %s; pass --force-quota to override)\n", opt("--quota", "unlimited").c_str()); disk = kDisk; }
+      const std::string disk_arg = opt("--disk", opt("--quota", "8G"));   // --quota is the old name of --disk
+      size_t disk = parse_size(disk_arg), ram = parse_size(opt("--ram", "1G"));
+      if ((disk == 0 || disk > kDisk) && !force) { fprintf(stderr, "worker disk quota clamped to 8G (asked for %s; pass --force-quota to override)\n", disk_arg.c_str()); disk = kDisk; }
       if ((ram == 0 || ram > kRam) && !force) { fprintf(stderr, "worker RAM quota clamped to 1G (asked for %s; pass --force-quota to override)\n", opt("--ram", "unlimited").c_str()); ram = kRam; }
-      WorkerOpts wo; wo.name = opt("--name", "w"); wo.dir = opt("--dir", ""); wo.host = opt("--host", "127.0.0.1"); wo.port = (int)optd("--port", 7101);
-      wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); wo.disk_quota = disk; wo.ram_quota = ram; wo.prefetch = prefetch;
+      const char* home = getenv("HOME");
+      WorkerOpts wo; wo.name = opt("--name", ""); wo.host = opt("--host", ""); wo.advertise = opt("--advertise", ""); wo.port = (int)optd("--port", 0);
+      wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
+      if (cpos == std::string::npos) { wo.master_host = mh; wo.master_port = 7000; } else { wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); }
+      wo.disk_quota = disk; wo.ram_quota = ram; wo.prefetch = prefetch;
       wo.policy = opt("--ram-policy", "scan") == "lru" ? ShardCache::Policy::Lru : ShardCache::Policy::Scan; wo.threads = (int)optd("--threads", 2); wo.kv_frac = optd("--kv-max", 0.5);
       set_threads(wo.threads); Worker(wo).run(); return 0;
     }

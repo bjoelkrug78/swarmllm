@@ -52,14 +52,15 @@ The answer is gibberish because a fresh swarm holds randomly initialised weights
     ./build/swarmllm cluster-init --dir /tmp/swarm/master --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --cluster-name demo
     # 2. start the master (leave it running)
     ./build/swarmllm master --dir /tmp/swarm/master --port 7000 --http 7080
-    # 3. start workers, each with its own directory, unique name and port (leave them running)
-    ./build/swarmllm worker --name w01 --dir /tmp/swarm/w01 --port 7101 --master 127.0.0.1:7000 --quota 2G --ram 512M
-    ./build/swarmllm worker --name w02 --dir /tmp/swarm/w02 --port 7102 --master 127.0.0.1:7000 --quota 2G --ram 512M
-    ./build/swarmllm worker --name w03 --dir /tmp/swarm/w03 --port 7103 --master 127.0.0.1:7000 --quota 2G --ram 512M
+    # 3. start workers (leave them running): the master's address and what this machine offers, nothing else.
+    #    A worker makes up its own identity (a random ID), port and address. Several workers on ONE machine each need their own --dir.
+    ./build/swarmllm worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w01
+    ./build/swarmllm worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w02
+    ./build/swarmllm worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w03
     # 4. look at it
     ./build/swarmllm ctl 127.0.0.1:7080 status
 
-What happens: each worker registers with the master by name and starts sending a heartbeat every second. As soon as a worker is up the
+What happens: each worker registers with the master under its ID and starts sending a heartbeat every second. As soon as a worker is up the
 master asks it to create the model's shards and then copies every shard to a second worker (replication 2). When the health line
 says `GREEN`, every shard exists on 2 different workers and requests are served.
 
@@ -74,31 +75,38 @@ Every machine needs the `swarmllm` binary (build it there). **Master machine** (
     ./build/swarmllm cluster-init --dir /data/swarm/master --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --cluster-name prod
     ./build/swarmllm master --dir /data/swarm/master --host 0.0.0.0 --port 7000 --http 7080
 
-**Each worker machine** (say `10.0.0.11`, `10.0.0.12`, ...), with a directory on the disk you want to contribute:
+The master prints the exact line to run on a worker when it starts. **Each worker machine** (say `10.0.0.11`, `10.0.0.12`, ...):
 
-    ./build/swarmllm worker --name nodeA --dir /data/swarm/disk --host 10.0.0.11 --port 7101 --master 10.0.0.1:7000 \
-                            --quota 500G --ram 16G --threads 16 --force-quota
+    ./build/swarmllm worker --master 10.0.0.1:7000 --disk 500G --ram 16G --threads 16 --force-quota
 
-- `--host` on a worker is the address **other machines use to reach this worker** (the master and the other workers connect to it).
-  It is also the address the worker listens on. Do not use `0.0.0.0` or leave the default (`127.0.0.1`) on a real network.
-- `--master` is the master's address and *control* port.
-- `--name` must be unique among live workers (a second live worker with the same name is refused).
-- `--force-quota` is needed for `--quota` above 8G or `--ram` above 1G (see [Quotas](#quotas)).
-- Network: open the master's two ports (7000, 7080) and every worker's port between the machines (workers need to reach each other
-  and the master needs to reach every worker). The machine on which you run `swarmllm push` must reach the workers' ports as well.
+That is the whole interface: where the master is and what this machine offers. Everything else is automatic:
+
+- **Identity**: the first time it starts, a worker makes a random 128-bit ID and keeps it in its data directory (`~/.swarmllm/worker/worker.id`).
+  A restart with the same directory is the same node and rejoins with the shards it still holds. Tables show the first 8 characters of the ID.
+  Two workers cannot share a data directory (the second refuses to start); a second worker on the same machine needs its own `--dir`.
+- **Address and port**: the worker picks a free port and tells the master the address its operating system uses to reach the master.
+- **Politeness**: the worker runs at low CPU priority (`--nice 10`; `--nice 0` turns that off).
+- Optional overrides, mostly for simulations: `--dir D` (data directory), `--port P`, `--host H` (listen and advertise this address),
+  `--advertise A` (tell the master another address, for containers), `--name LABEL` (a readable label instead of the random ID; it must be
+  unique among live workers), `--ram-policy`, `--prefetch`, `--kv-max`.
+- `--force-quota` is needed for `--disk` above 8G or `--ram` above 1G while the swarm is in its test phase (see [Quotas](#quotas)).
+- Network: the master must be able to connect to every worker, and workers to each other (shard copies, pipeline hops); the ports are
+  chosen automatically, so allow the machines to reach each other, or pin them with `--port`. The machine on which you run `swarmllm push`
+  must reach the workers too. **A worker behind a home router (NAT) is not supported yet** - see "The volunteer worker" in
+  [docs/DESIGN.md](docs/DESIGN.md).
 - The master's `--host` controls where it listens: the default `127.0.0.1` accepts local connections only; `0.0.0.0` listens on all
   interfaces, or give one interface address. **There is no authentication or encryption - read [Security](#security).**
 
 Check from anywhere that can reach the master: `./build/swarmllm ctl 10.0.0.1:7080 status`, or open `http://10.0.0.1:7080/ui`.
 
 ## Adding and removing workers
-- **Add**: start another `swarmllm worker ...` with a new `--name`, its own `--dir` and port. It registers within a second and the
+- **Add**: start another `swarmllm worker ...` (on the same machine: with its own `--dir`). It registers within a second and the
   master starts putting shards on it (preferring nodes with the most free quota). With fewer workers than the replication factor the
   cluster stays yellow (shards readable but not fully replicated); you need at least as many workers as copies.
 - **Remove / crash**: stop the process. After ~4 seconds without heartbeats the master calls it `dead` and rebuilds the missing
   copies on the remaining workers (peer to peer). There is no graceful "drain" command yet: to retire a node safely, add its
   replacement first, wait for `GREEN`, then stop the old one.
-- **Restart**: start a worker again with the **same name and directory** and it rejoins with the shards it still has (stale copies
+- **Restart**: start a worker again with the **same directory** (that is where its identity is kept) and it rejoins with the shards it still has (stale copies
   are refreshed or dropped). The master restarts the same way: same `--dir`, it picks up its state and re-learns the nodes from heartbeats.
 - **Change redundancy live**: `./build/swarmllm ctl HOST:7080 replication 3` (copies are added or dropped in the background).
 
@@ -193,7 +201,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 |---|---|
 | `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm`. Writes the master's state. The model dimensions are fixed here. `--heads` must divide `--d`. |
 | `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
-| `worker` | `--name w` `--dir D` `--host 127.0.0.1` `--port 7101` `--master 127.0.0.1:7000` `--quota 8G` `--ram 1G` `--threads 2` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `worker` | `--master HOST[:7000]` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
 | `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
@@ -206,7 +214,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `sum DIR` / `diff A B` | fingerprint of a model's weights / element-by-element comparison of two models |
 
 ## Quotas
-Every worker has two budgets: **disk** (`--quota`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
+Every worker has two budgets: **disk** (`--disk`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
 split dynamically - KV may use at most `--kv-max` of it). The defaults (8 GB disk, 1 GB RAM) are deliberately small *caps*: a bigger value
 is clamped to the cap with a warning unless you add `--force-quota`. A worker never stores or caches more than its quotas; the master
 only places shards where they fit. The model needs `size x replication` bytes of total quota, shared across the workers.
@@ -220,6 +228,7 @@ run them next to a real swarm on the same ports):
 
 | script | what it checks |
 |---|---|
+| `tests/join_demo.sh` | workers started with only `--master` and quotas: random IDs, free ports, identity survives a restart, a shared data directory is refused |
 | `tests/determinism_demo.sh` | training at 1, 3 and 16 threads gives identical weights (and fails on a crash or an untouched model) |
 | `tests/resume_demo.sh` | a training run killed between checkpoints resumes and ends with identical weights; damaged / mismatching checkpoints are refused |
 | `tests/dtrain_demo.sh` | distributed training equals single-machine training bit for bit (loss curve and a fingerprint of all weights); every replica identical incl. optimizer state; also with a worker killed mid-training and with the trainer killed and restarted |
@@ -234,14 +243,15 @@ run them next to a real swarm on the same ports):
 - **`pipeline unavailable: no live node holds a fresh copy of shard ...`** - not enough live workers, or the shards are not created/replicated yet.
   Check `ctl ... status`: wait for `GREEN`, or start more workers (you need at least as many as the replication factor).
 - **A worker shows address `127.0.0.1` and requests fail** - you forgot `--host <its real address>` on a multi-machine setup.
-- **`master refused: name '...' is already in use`** - another live worker already registered that `--name`.
+- **`master refused: name '...' is already in use`** - another live worker already uses that identity (a data directory copied to a second machine, or the same `--name`). Give the second worker a fresh `--dir`.
+- **`another worker is already using DIR`** - a worker is running on that directory; a second one on this machine needs its own `--dir`.
 - **HTTP 503 `model update in progress`** - a `push` or a training run is in progress (or was interrupted). It clears when the run ends. After a
   crash, run the same `dtrain` command again (it resumes and finishes cleanly), or run `push` again.
 - **`training stopped: ...`** - the trainer gave up after its retries (for example too few live workers). The model is consistent at the last
   committed step; fix the cause and run the same `dtrain` command again.
 - **`cannot start: shards are at different optimizer steps`** - a previous run was killed in the very middle of its commit and the staged
   update is gone. Restore a saved model with `push` (see `pull`) and train again.
-- **`quota exceeded`** - raise `--quota` (add `--force-quota` above 8G) or add workers; the model needs `size x replication` in total.
+- **`quota exceeded`** - raise `--disk` (add `--force-quota` above 8G) or add workers; the model needs `size x replication` in total.
 - **`bind/listen` or `Address already in use`** - another process uses that port; choose different `--port` / `--http` values.
 - **`model config mismatch` on push** - the local model's dimensions differ from the cluster's; recreate one of them with the same `--d --layers --heads --ctx --ff`.
 

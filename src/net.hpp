@@ -10,6 +10,8 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
@@ -45,6 +47,22 @@ inline int listen_on(const std::string& host, int port) {
   if (bind(s, (sockaddr*)&a, sizeof a) < 0 || listen(s, 64) < 0) { close(s); return -1; }
   return s;
 }
+
+// The port a bound socket really listens on (after listen_on(host, 0) the OS has chosen one).
+inline int bound_port(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; return getsockname(fd, (sockaddr*)&a, &l) == 0 ? ntohs(a.sin_port) : -1; }
+// The local IPv4 address this machine would use to reach host:port ("" if there is no route). A UDP connect sends no packet.
+inline std::string local_address_towards(const std::string& host, int port) {
+  addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+  if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return "";
+  std::string out; int s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s >= 0 && connect(s, res->ai_addr, res->ai_addrlen) == 0) { sockaddr_in a{}; socklen_t l = sizeof a; char b[INET_ADDRSTRLEN]; if (getsockname(s, (sockaddr*)&a, &l) == 0 && inet_ntop(AF_INET, &a.sin_addr, b, sizeof b)) out = b; }
+  if (s >= 0) close(s);
+  freeaddrinfo(res); return out;
+}
+// How a node identity is shown to people. Workers get a random 128-bit ID (32 hex characters) that nobody wants to read in a table:
+// show its first 8 characters. Nodes started with an explicit --name are shown as they are. The full ID stays the key everywhere else.
+inline bool is_node_id(const std::string& id) { return id.size() == 32 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isxdigit(c); }); }
+inline std::string disp(const std::string& id) { return is_node_id(id) ? id.substr(0, 8) : id; }
 
 struct Conn {  // owns the fd
   int fd; std::string buf;

@@ -52,7 +52,12 @@ class Master {
       { std::lock_guard<std::mutex> lk(tpmu_); tput_.push_back((double)(cur - last)); while (tput_.size() > 120) tput_.pop_front(); } last = cur; } }).detach();
     int cf = net::listen_on(host, port);
     if (cf < 0) { perror("master listen"); exit(1); }
-    printf("[master] control %s:%d  R=%d  shards=%zu  params=%zu\n", host.c_str(), port, R, sh.size(), count_params(cfg)); fflush(stdout);
+    printf("[master] control %s:%d  R=%d  shards=%zu  params=%zu\n", host.c_str(), port, R, sh.size(), count_params(cfg));
+    { // tell the operator exactly what to type on a new machine
+      const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = any ? "<this machine's address>" : host;
+      printf("[master] dashboard: http://%s:%d/ui\n[master] to add a worker (any machine that can reach %s:%d):   swarmllm worker --master %s:%d --disk 8G --ram 1G --threads 2\n", adv.c_str(), http_port_, adv.c_str(), port, adv.c_str(), port);
+      if (host == "127.0.0.1") printf("[master] this master listens on 127.0.0.1 only; start it with --host 0.0.0.0 to accept workers from other machines\n");
+      fflush(stdout); }
     accept_loop(cf, [this](int fd) { handle_ctl(fd); });
     for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); try { pass(); } catch (std::exception& e) { fprintf(stderr, "[master] pass error: %s\n", e.what()); } }
   }
@@ -114,7 +119,7 @@ class Master {
       auto ex = nodes.find(name);   // a name is an identity: refuse a second live node claiming it from a different address
       if (ex != nodes.end() && alive(ex->second) && (ex->second.host != host || ex->second.port != port)) {
         std::string who = ex->second.host + ":" + std::to_string(ex->second.port);
-        static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", name.c_str(), host.c_str(), port, who.c_str()); last = now(); }
+        static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", net::disp(name).c_str(), host.c_str(), port, who.c_str()); last = now(); }
         net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
       }
       Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.shards.clear();
@@ -133,7 +138,7 @@ class Master {
   void pass() {
     std::vector<Act> acts; Config c; uint64_t sd;
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
-      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", nm.c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; }
+      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; }
       std::map<std::string, int> planned;
       auto free_frac = [&](const Node& n) { return n.quota ? ((double)n.quota - n.used - n.pending) / n.quota : 1.0; };
       for (auto& shard : shard_names(c)) {
@@ -330,7 +335,7 @@ class Master {
       auto r = net::rpc(sg.host, sg.port, "RUNB " + cfgs + " " + list + " " + std::to_string(B), &payload, 1000, 15000);
       { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
       if (!r.ok) {
-        if (r.line.rfind("ERR busy", 0) != 0 && r.line.rfind("ERR nocache", 0) != 0) { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; log("pipeline: batch [%s] failed on %s (%s)", list.c_str(), sg.node.c_str(), r.line.c_str()); }
+        if (r.line.rfind("ERR busy", 0) != 0 && r.line.rfind("ERR nocache", 0) != 0) { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; log("pipeline: batch [%s] failed on %s (%s)", list.c_str(), net::disp(sg.node).c_str(), r.line.c_str()); }
         return false;
       }
       st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); st_worker_us += atol(r.line.c_str() + 2);
@@ -371,7 +376,7 @@ class Master {
         if (r.line.rfind("ERR busy", 0) == 0) busy = true;           // capacity, not failure: wait and retry, do not blame the node
         else if (r.line.rfind("ERR nocache", 0) != 0) {   // a real failure (not just a cold cache): avoid that node
           bad.insert(sg.node); { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; s.route_ok = false; }
-          log("pipeline: [%s] failed on %s (%s) - re-routing", list.c_str(), sg.node.c_str(), r.line.c_str());
+          log("pipeline: [%s] failed on %s (%s) - re-routing", list.c_str(), net::disp(sg.node).c_str(), r.line.c_str());
         }
       }
       if (ok) {
@@ -398,7 +403,7 @@ class Master {
         if (machines.insert(n.host).second) net_hw += n.cores;                                              // hardware threads: count each machine once
         if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
-      nj.push(Json::object().set("name", nm).set("state", a ? "alive" : "dead").set("address", n.host + ":" + std::to_string(n.port))
+      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
           .set("last_seen_s_ago", now() - n.last).set("shards", shs)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
@@ -410,7 +415,7 @@ class Master {
       Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);
       Json copies = Json::array(); int fresh = 0;
       for (auto& [nm, n] : nodes) { auto it = n.shards.find(shard); if (it == n.shards.end()) continue; bool f = alive(n) && it->second >= s.version; fresh += f;
-        copies.push(Json::object().set("node", nm).set("version", it->second).set("alive", alive(n)).set("fresh", f)); }
+        copies.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("version", it->second).set("alive", alive(n)).set("fresh", f)); }
       const char* h = !s.created ? "pending" : fresh >= R ? "ok" : fresh >= 1 ? "degraded" : "lost";
       any_lost |= (s.created && fresh == 0); any_deg |= (!s.created || fresh < R);
       sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies", copies));
@@ -419,7 +424,7 @@ class Master {
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
     Json pipe = Json::object(), route = Json::array(); { auto order = shard_names(cfg); size_t pos = 0; std::set<std::string> none; bool ok = true;
       while (pos < order.size()) { Seg seg; std::string err; if (!plan_one_locked(order, pos, none, seg, err)) { ok = false; pipe.set("error", err); break; }
-        Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("shards", ss)); pos += seg.shards.size(); }
+        Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); pos += seg.shards.size(); }
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
     perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);

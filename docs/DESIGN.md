@@ -184,8 +184,13 @@ heartbeat rate).
   OS used to reach the master), reconnect with backoff, resuming with the shards already on disk, low CPU priority so a volunteer's machine stays
   responsive, a free-space floor so the quota can never fill the disk, and a clear refusal when a quota is too small to be useful. The master
   prints the exact join command (with its own address) when it starts.
-- **Built today**: quotas for disk (`--quota`) and RAM (`--ram`), `--threads`, automatic heartbeats and re-registration. **Not yet**: the worker
-  still needs `--dir`, `--port` and `--name`; the ID is not random-and-persisted; the master does not print the join command.
+- **Built** (`tests/join_demo.sh`): `swarmllm worker --master HOST --disk .. --ram .. --threads ..` is the whole interface. The worker makes a random
+  128-bit ID on first start and keeps it in its data directory (`~/.swarmllm/worker` by default; a restart is the same node), picks a free port,
+  advertises the address its OS uses towards the master, runs at low priority (`--nice 10`), and refuses to share a data directory with another
+  worker. Tables show the first 8 characters of the ID. The master prints the exact join command and the dashboard URL when it starts.
+  `--name` still exists as an optional readable label for simulations. **Not yet**: the master pushing settings to the worker when it
+  connects (the cache policy and the 8 GB / 1 GB test-phase caps are still worker flags), a free-space floor so a quota can never fill the
+  disk, the ID as a public-key hash, outbound-only connections.
 - **The real obstacle is reachability.** Today the master dials the workers (and workers dial each other for replication and pipeline hops), so a
   worker must be reachable. That works on a LAN and fails behind a home router. The fix is *outbound-only workers*: the worker keeps one
   outgoing connection to the master and all requests to it ride that connection; worker-to-worker copies go direct when both ends are
