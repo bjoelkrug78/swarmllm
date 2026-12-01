@@ -1,6 +1,6 @@
 # swarmllm
 
-A language model that is stored, served and trained by a **swarm of machines** instead of one big computer. The model is cut
+A language model that is stored, served and trained across a **swarm of machines** instead of one big computer. The model is cut
 into pieces ("shards"), every piece is kept on several machines, and a request flows through the machines like an assembly line.
 Machines can join and leave while it runs; the swarm repairs itself. Everything is written from scratch in C++20 - no ML frameworks,
 no pretrained weights, no dependencies beyond the standard library and POSIX.
@@ -16,7 +16,7 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 | load a trained model into the running swarm (`push`) | works |
 | monitoring: terminal view, browser dashboard, JSON | works |
 | API compatible with Anthropic Messages / OpenAI chat (e.g. for Claude Code) | works |
-| distributed training (pipeline forward/backward over the workers, optimizer state replicated, atomic updates) | works on the small model: bit-identical to single-machine training, survives a killed worker and a killed trainer |
+| distributed training: the model is split across the workers, which run forward and backward on the layers they hold and keep the gradients and replicated optimizer state | works on the small model, tested with all processes on one machine. Bit-identical to single-machine training; survives a killed worker and a killed trainer. It spreads the *model*, it is **not faster** (see [what "distributed" means here](#training)) |
 | sparse/giant models (mixture of experts), thousands of nodes, data-parallel training, authentication/encryption | not yet |
 
 ## Contents
@@ -119,6 +119,12 @@ There are two ways, and they give **the same result bit for bit** (the tests che
 
     ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
     ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory
+
+**What "distributed" means here.** The model is split across the workers: each one runs the forward and backward pass for the layers it holds
+and keeps their gradients and optimizer state, replicated on other workers. That is *model (pipeline) parallelism*: it is what lets a model
+larger than one machine be trained. It is **not a speed-up**. One trainer process drives each step, the batch and all activations pass through
+it, and the workers take turns (no micro-batch pipelining, no data parallelism across replicas), so a step is slower than on one machine.
+So far it has only been tested with all processes on one machine and a model of 183k parameters.
 
 `corpus.txt` is any text file (the model is byte-level: no tokenizer, 256 symbols) of at least 4 x (ctx+1) bytes. Notes:
 - The master keeps the model **out of service while it trains** (the dashboard badge says MAINTENANCE, API requests get HTTP 503) and brings it

@@ -51,7 +51,16 @@ nodes coming and going, and be able to train itself.
 
 ## Distributed training
 `swarmllm dtrain` trains the model across the workers and produces **exactly the weights single-machine training produces** with the same
-data and seed. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
+data and seed.
+
+Scope of the claim. What is distributed is the *model and its state*: layers, gradients and optimizer state live on different nodes, are
+computed where they live, and are replicated. That is model (pipeline) parallelism and is what allows training a model larger than one
+machine. What is not: the *work is not parallel* (a step visits the hops one after another, so only one worker computes at a time, and
+steps are about 10x slower than on one machine); there is *no data parallelism* (replicas exist for redundancy, not throughput); the trainer
+is a *central coordinator* that holds the data, samples the batch and relays every activation between the workers; and it has only been run
+with all processes on one machine, on a 183k-parameter model. Making the claim stronger means: running it on real machines, micro-batch
+pipelining so the workers overlap, data parallelism across replicas, worker-to-worker activation transfer, and a model that does not fit one
+machine. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
 
 One optimizer step:
 1. The trainer samples the batch as a pure function of (seed, step), so any step can be repeated or resumed.
