@@ -32,7 +32,7 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
-              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; };  // tiers: reported by heartbeat
+              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; };  // tiers: reported by heartbeat (api_port: where this node serves the dashboard)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
@@ -141,8 +141,8 @@ class Master {
   void handle_ctl(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 3000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
-    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud;
+    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport;
     if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
       if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
       net::send_msg(c, "OK ignored"); return;
@@ -159,7 +159,7 @@ class Master {
         static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", net::disp(name).c_str(), host.c_str(), port, who.c_str()); last = now(); }
         net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
       }
-      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.shards.clear(); n.sets.clear();
+      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.shards.clear(); n.sets.clear();
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -582,7 +582,7 @@ class Master {
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
           .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
           .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
-          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget));
+          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget).set("dashboard", n.api_port > 0 ? n.host + ":" + std::to_string(n.api_port) : std::string()));
     }
     for (auto& shard : shard_names(cfg)) {
       Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);

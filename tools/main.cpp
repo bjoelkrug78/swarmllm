@@ -8,7 +8,9 @@
 #include "beacon.hpp"
 #include "master.hpp"
 #include "server.hpp"
+#include <iostream>
 #include "checkpoint.hpp"
+#include "client.hpp"
 #include "dtrain.hpp"
 #include "gateway.hpp"
 #include "grow.hpp"
@@ -217,12 +219,75 @@ static bool other_leader_alive(const std::string& mdir, const std::string& swarm
   return false;
 }
 
+// ---- using the model from the command line ---------------------------------------------------------------------------------------------------------------------
+// Where is the model? An explicit --node / --master, else the node on this machine (it remembers the port of its dashboard / API gateway in its data directory), else
+// the swarm's leader announced on this network. Every node serves the API: there is nothing special about the one you ask.
+static std::string resolve_api() {
+  const std::string given = opt("--node", opt("--master", ""));
+  if (!given.empty()) { try { http_call(given, "GET", "/health"); return given; } catch (std::exception&) { throw std::runtime_error("no answer from " + given); } }
+  const char* home = getenv("HOME"); const std::string dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker");
+  { std::ifstream f(dir + "/api.port"); int p = 0; if (f >> p && p > 0) { const std::string a = "127.0.0.1:" + std::to_string(p); try { http_call(a, "GET", "/health"); return a; } catch (std::exception&) {} } }
+  try { return resolve_http(""); } catch (std::exception&) { throw std::runtime_error("no swarm found: start a node on this machine (swarmllm worker ...), or pass --node HOST:PORT (a node prints its API address when it starts)"); }
+}
+static int api_error(int code, const std::string& body) {
+  std::string msg = body; try { Json j = Json::parse(body); const std::string m = j.get("error").get("message").s; if (!m.empty()) msg = m; } catch (...) {}
+  if (code < 0) fprintf(stderr, "cannot reach the swarm's API\n");
+  else fprintf(stderr, "%s (HTTP %d)%s\n", msg.c_str(), code, code == 503 ? ": the model is being updated, try again in a moment" : "");
+  return 1;
+}
+// One streamed request; the text is handed to `piece` as it arrives. chat: /v1/messages (the text is framed as "User: ... Assistant:"), else /v1/completions (continued as is).
+static int stream_text(const std::string& addr, bool chat, const Json& messages_or_prompt, int max_tokens, double temp, const std::function<void(const std::string&)>& piece) {
+  Json body = Json::object(); if (chat) body.set("messages", messages_or_prompt); else body.set("prompt", messages_or_prompt);
+  body.set("max_tokens", max_tokens).set("temperature", temp); body.set("stream", Json::parse("true"));
+  std::string err; const int code = client::post_stream(addr, chat ? "/v1/messages" : "/v1/completions", body.dump(), [&](const std::string& d) {
+    if (d == "[DONE]") return false;
+    Json j; try { j = Json::parse(d); } catch (...) { return true; }
+    if (chat) { if (j.get("type").s == "content_block_delta") piece(j.get("delta").get("text").s); }
+    else if (!j.get("choices").a.empty()) piece(j.get("choices").a[0].get("text").s);
+    return true; }, &err);
+  return code == 200 ? 0 : api_error(code, err);
+}
+// swarmllm ask "TEXT" [--chat] [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]    (no TEXT: it is read from standard input)
+// The model is a BASE model: by default the text is continued as it is (like `sample`); --chat frames it as a conversation turn ("User: ... Assistant:").
+static int cmd_ask() {
+  std::string text; if (A.size() > 1 && A[1].rfind("--", 0) != 0) text = A[1]; else { std::string l; while (std::getline(std::cin, l)) text += l + "\n"; if (!text.empty() && text.back() == '\n') text.pop_back(); }
+  bool chat = false; for (auto& a : A) if (a == "--chat") chat = true;
+  const std::string addr = resolve_api(); Json in;
+  if (chat) { in = Json::array(); in.push(Json::object().set("role", "user").set("content", text)); } else { in = Json(); in.t = Json::Str; in.s = text; fputs(text.c_str(), stdout); }
+  const int rc = stream_text(addr, chat, in, (int)optd("--max-tokens", 200), optd("--temperature", 0.8), [](const std::string& s) { fputs(s.c_str(), stdout); fflush(stdout); });
+  puts(""); return rc;
+}
+// swarmllm chat [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]: a conversation in the terminal (/quit, /reset, /temp T, /max N).
+static int cmd_chat() {
+  const std::string addr = resolve_api(); Json messages = Json::array(); double temp = optd("--temperature", 0.8); int maxt = (int)optd("--max-tokens", 200); const bool tty = isatty(0);
+  if (tty) printf("chatting with the swarm through %s\n(a small BASE model: it continues text, it does not follow instructions. /quit to leave, /reset to forget, /temp T, /max N)\n", addr.c_str());
+  std::string line;
+  for (;;) {
+    if (tty) { fputs("you> ", stdout); fflush(stdout); }
+    if (!std::getline(std::cin, line)) break;
+    if (line.empty()) continue;
+    if (line == "/quit" || line == "/exit") break;
+    if (line == "/reset") { messages = Json::array(); puts("(conversation forgotten)"); continue; }
+    if (line.rfind("/temp ", 0) == 0) { temp = atof(line.c_str() + 6); continue; }
+    if (line.rfind("/max ", 0) == 0) { maxt = std::max(1, atoi(line.c_str() + 5)); continue; }
+    Json next = messages; next.push(Json::object().set("role", "user").set("content", line));
+    std::string reply; if (tty) fputs("swarm> ", stdout);
+    const int rc = stream_text(addr, true, next, maxt, temp, [&](const std::string& s) { reply += s; fputs(s.c_str(), stdout); fflush(stdout); });
+    puts(""); if (rc != 0) continue;   // (the error was printed; the turn is not remembered)
+    messages = next; messages.push(Json::object().set("role", "assistant").set("content", reply));
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
-  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
-      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (distributed training; --steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+  if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
+  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway" || A[0] == "chat" || A[0] == "ask"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
+    if (A[0] == "ask" || A[0] == "complete") return cmd_ask();
+    if (A[0] == "chat") return cmd_chat();
     if (A[0] == "cluster-init") {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
       Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), opt("--cluster-name", "swarm"));
@@ -279,18 +344,35 @@ int main(int argc, char** argv) {
       const char* home = getenv("HOME");
       WorkerOpts wo; wo.name = opt("--name", ""); wo.host = opt("--host", ""); wo.advertise = opt("--advertise", ""); wo.port = (int)optd("--port", 0);
       { const std::string wb = opt("--write-budget", "auto"); wo.write_budget = wb == "auto" ? -1 : (long long)parse_size(wb); }   // bytes per 24 h for deferrable writes; 0 = unlimited
-      wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--api-port") ? (int)optd("--api-port", 0) : -1; wo.api_host = opt("--api-host", "127.0.0.1");
+      wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
       wo.eligible = !nomaster;
+      // THERE IS ONE KIND OF NODE. It stores shards, computes, may take the master role, serves the dashboard and the API. The first node CREATES the swarm (--new NAME,
+      // with the model flags of cluster-init); every other node only says what it offers and finds the swarm by itself. A node that holds the state of a swarm (it
+      // created it, or led it) and finds nobody leading resumes it on its own.
+      const std::string newname = opt("--new", "");
+      if (!newname.empty() && nomaster) { fprintf(stderr, "--new: the node that creates a swarm must be able to lead it (drop --no-master)\n"); return 2; }
+      const bool holds_state = std::filesystem::exists(wo.dir + "/master-state/master.txt");
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
         std::string want_id; { std::ifstream f(wo.dir + "/swarm.id"); f >> want_id; }   // a directory that belongs to a swarm only follows that swarm
-        const std::string want = opt("--swarm", "");
+        const std::string want = !opt("--swarm", "").empty() ? opt("--swarm", "") : newname;
         for (;;) {
           std::vector<beacon::Info> m; for (auto& i : beacon::discover(4.0)) if ((want_id.empty() || i.swarm_id == want_id) && (want.empty() || i.name == want || i.swarm_id.rfind(want, 0) == 0)) m.push_back(i);
           if (m.size() == 1) { wo.master_host = m[0].ctl_host; wo.master_port = m[0].ctl_port; fprintf(stderr, "found swarm '%s' (%s), leader at %s:%d\n", m[0].name.c_str(), m[0].swarm_id.substr(0, 8).c_str(), wo.master_host.c_str(), wo.master_port); break; }
           if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + (i.name.empty() ? std::string("-") : i.name) + "(" + i.swarm_id.substr(0, 8) + ")"; fprintf(stderr, "several swarms announce themselves here:%s - start with --swarm NAME\n", l.c_str()); return 2; }
-          fprintf(stderr, "no swarm has announced itself on this network yet - waiting (or start with --master HOST:PORT)\n");
+          if (holds_state && !nomaster) {   // nobody leads: this node has the swarm's state, so it takes over after the usual silence (an election of one)
+            wo.master_host = "127.0.0.1"; wo.master_port = 7000; fprintf(stderr, "no swarm announces itself, but this node holds the state of one: it will lead it again\n"); break; }
+          if (!newname.empty()) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create one.)
+            static std::mt19937 rng{std::random_device{}()}; std::this_thread::sleep_for(std::chrono::milliseconds(std::uniform_int_distribution<int>(0, 2000)(rng)));
+            if (!beacon::discover(2.5).empty()) continue;
+            Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+            const int R = (int)optd("--replication", 2);
+            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), newname);
+            wo.lead_now = true; wo.http_hint = opt("--http-port", "7080"); wo.master_host = "127.0.0.1"; wo.master_port = 7000;
+            fprintf(stderr, "no swarm found: creating '%s' (%zu parameters, %zu shards, replication %d); this node leads it and is a worker like any other\n", newname.c_str(), count_params(c), shard_names(c).size(), R);
+            break; }
+          fprintf(stderr, "no swarm has announced itself on this network yet - waiting (or start with --master HOST:PORT, or create one with --new NAME)\n");
         }
       } else if (cpos == std::string::npos) { wo.master_host = mh; wo.master_port = 7000; } else { wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); }
       wo.disk_quota = disk; wo.ram_quota = ram; wo.prefetch = prefetch;

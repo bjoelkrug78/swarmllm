@@ -302,9 +302,23 @@ seeing a higher term, and no two leaders may ever both accept a write (fencing b
   on every save, including version bumps while training, which is more replication traffic than needed (versions are soft state and could be
   left out of it).
 
-## One executable (design, partly built)
-The goal: download one file, run it, and it adds itself to the swarm as a node. There is already one binary (`swarmllm`: master, worker,
-trainer, CLI). What is missing:
+## One executable, one kind of node (built, except the portable build)
+The principle (the user's): there is no difference between "worker nodes" and "the master". One executable, and every node is the same: it stores shards and computes, it can take
+the master role, it shows the dashboard and it answers the API, so every node can be used to use the model. Built:
+- **The master is a role.** Any eligible node can be elected leader and runs the master as a child of itself (`/proc/self/exe master --child`); there is no master machine.
+- **The first node creates the swarm.** `swarmllm node --new NAME --d .. --layers ..` (the model flags of `cluster-init`) finds no swarm on the network, writes the swarm's state into its
+  own directory and starts the master role at term 1, then takes part as a worker like any other. Every other node is `swarmllm node --disk .. --ram .. --threads ..` and finds the swarm
+  by itself. No `cluster-init`, no `master` command (both remain for a dedicated coordinator). A random pause and a second look before creating keep two nodes started together from
+  both creating a swarm; start the first one alone to be sure.
+- **A node that holds a swarm's state resumes it.** Every node keeps the replicated state; one that finds nobody leading takes over after the usual silence (an election of one). After
+  everything was stopped, any one node brings the swarm back and the others rejoin (`tests/node_demo.sh`).
+- **Every node shows the dashboard and answers the API**: a gateway to the current leader on every node (on a free port the node remembers in its data directory, listening where the node
+  listens: on this machine only when the swarm is local, on the network otherwise); the dashboard lists each node's own address. It is the same page everywhere and survives a failover.
+  The one open question is policy, not mechanism: an API open on every node needs rate limits and, for training and administration, credentials (see "Fair use" and the roadmap).
+- **Every node can use the model from the command line**: `swarmllm ask TEXT` (a raw continuation, streamed; `--chat` for a conversation turn) and `swarmllm chat`; they find a node on
+  the machine or the swarm on the network. `/v1/completions` is the raw OpenAI-style endpoint a base model wants.
+
+Still the goal: download one file, run it, and it adds itself to the swarm as a node. There is one binary (`swarmllm`: node, master role, trainer, CLI). What is missing:
 1. **Zero arguments means "join"**: find the swarm (LAN beacon; a join link embedded in the download, in a file next to the binary or in
    `SWARMLLM_JOIN`), pick default quotas from the machine (a fraction of the free disk and of the RAM, half the cores), print them and ask
    nothing. Flags only override. Roles (storage, gateway, trainer, leader) are assigned by the swarm, not chosen by the user.
@@ -494,8 +508,10 @@ time that is its share of what the whole swarm can serve. (Called a *budget* her
 ## Roadmap
 Built so far (each with a test): vectorized training kernels, resumable training, distributed training with RAM-resident state, snapshots and a write budget,
 serving the model at published versions while it trains, micro-batch pipelining, data parallelism and worker-to-worker activations, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
-running swarm. Next, roughly in the order they pay off:
-1. Distributed training that scales further: a trainer that survives a failover without being restarted, the data (not only the activations) fetched by the first hop instead of sent by the trainer, asynchronous variants for slow links.
+running swarm, **one kind of node** (any node creates, joins or leads a swarm, shows the dashboard and answers the API; `ask` / `chat`), and the pieces of a swarm that trains itself: a trainer that survives
+a change of leader, every published snapshot also made the live copy (hard links), standing runs (`--steps 0`: constant learning rate, a corpus directory, patience, clean stop). Next, roughly in the order they pay off:
+0. **Autopilot** is complete as a mechanism: a standing run (`dtrain --steps 0 --grow`) trains for ever, survives a change of leader and the reboot of most workers, publishes every snapshot as the live version, picks up new corpus files and grows the model by a block whenever the disks have room (`tests/autogrow_demo.sh`). What it does not do yet: choose *what* to grow (depth only; a wider MLP or more heads are other policies), grow in the middle of the stack, or weigh the compute cost of a deeper model against the capacity it adds.
+1. Distributed training that scales further: the data (not only the activations) fetched by the first hop instead of sent by the trainer, asynchronous variants for slow links.
 2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); the fair-use budget per node with its training reserve.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
 4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.

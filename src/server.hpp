@@ -231,6 +231,27 @@ class Server {
       data(chunk(Json::object(), stopped ? "stop" : "length").dump()); data("[DONE]");
       return;
     }
+    if (path == "/v1/completions") {   // OpenAI-style raw completion: the prompt is continued exactly as given (this is what a BASE model is for; /v1/messages wraps the text as "User: ... Assistant:")
+      const std::string prompt = req.get("prompt").str(); Gen g = gen_params(req); g.stops.erase(g.stops.begin());   // no chat framing: only the stops the client asked for
+      long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+      auto chunk = [&](const std::string& text, const Json& fin) {
+        Json ch = Json::array(); ch.push(Json::object().set("text", text).set("index", 0).set("finish_reason", fin));
+        return Json::object().set("id", id).set("object", "text_completion").set("created", now).set("model", name_).set("choices", ch);
+      };
+      if (!stream) {
+        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; });
+        Json r = chunk(text, stopped ? "stop" : "length");
+        r.set("usage", Json::object().set("prompt_tokens", prompt.size()).set("completion_tokens", n).set("total_tokens", prompt.size() + n));
+        if (g_served.version >= 0) r.set("swarm", Json::object().set("version", g_served.version).set("moved", g_served.moved));
+        return respond(fd, 200, r.dump());
+      }
+      streaming = true;
+      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+      auto data = [&](const std::string& s) { send_all(fd, "data: " + s + "\n\n"); };
+      auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { data(chunk(s, Json()).dump()); });
+      data(chunk("", stopped ? "stop" : "length").dump()); data("[DONE]");
+      return;
+    }
     error(fd, 404, "not found: " + path);
   }
 };

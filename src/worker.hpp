@@ -55,8 +55,9 @@ struct WorkerOpts {
   // port 0: the OS picks a free one. nice: scheduling priority (higher = politer to whatever else runs on the machine).
   std::string name, dir, host, advertise, master_host = "127.0.0.1";
   int port = 0, master_port = 7000, threads = 1, nice = 0;
-  int api_port = -1; std::string api_host = "127.0.0.1"; bool api_admin = false;   // api_port >= 0: also serve a gateway to the swarm's API on this node (0 = any free port)
+  int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
+  bool lead_now = false; std::string http_hint;   // this node has just CREATED the swarm (worker --new): it starts the master role at once, as the first leader (http_hint: the API port to try)
   std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/swarmllm-<hash of the data directory> (must be RAM)
   long long write_budget = -1;   // bytes per rolling 24 h this worker may write to its disk for DEFERRABLE writes (periodic snapshots); -1 = by media type (SSD 50 GB, HDD 500 GB), 0 = unlimited
   int ram_idle_s = 600;   // no training for this long: write the RAM state to disk and go back to ordinary files (0 = never)
@@ -89,11 +90,19 @@ class Worker {
     init_election(); init_write_budget();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
-    if (o_.api_port >= 0) {   // a stable address for the model on this node: it follows the leader
+    if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
       gw_ = std::make_unique<Gateway>([this](bool) { std::lock_guard<std::mutex> lk(lmu_); return leader_http_; }, o_.api_admin);
-      std::thread([this] { if (!gw_->run(o_.api_host, o_.api_port)) fprintf(stderr, "[worker] cannot open the API gateway on %s:%d\n", o_.api_host.c_str(), o_.api_port); }).detach();
+      const std::string api_host = o_.api_host.empty() ? listen_host : o_.api_host;   // reachable where the worker is: on the network when it listens there, on this machine otherwise
+      int want = o_.api_port; if (want == 0) { std::ifstream pf(o_.dir + "/api.port"); int p = 0; if (pf >> p && p > 0 && p < 65536) want = p; }   // the port of last time, if it is free: bookmarks keep working
+      std::thread([this, api_host, want] { if (gw_->run(api_host, want)) return; if (want == 0 || !gw_->run(api_host, 0)) fprintf(stderr, "[worker] cannot open the API gateway on %s\n", api_host.c_str()); }).detach();
       for (int i = 0; i < 40 && gw_->port() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      printf("[worker %s] API gateway on http://%s:%d (follows the swarm's leader%s)\n", net::disp(o_.name).c_str(), o_.api_host.c_str(), gw_->port(), o_.api_admin ? "; admin endpoints allowed" : "");
+      api_bound_ = gw_->port(); if (o_.api_port == 0 && api_bound_ > 0) { std::ofstream pf(o_.dir + "/api.port"); pf << api_bound_.load() << "\n"; }
+      const std::string shown = api_host == "0.0.0.0" ? o_.host : api_host;
+      printf("[worker %s] API gateway on http://%s:%d (dashboard at /ui; follows the swarm's leader%s)\n", net::disp(o_.name).c_str(), shown.c_str(), api_bound_.load(), o_.api_admin ? "; admin endpoints allowed" : "");
+    }
+    if (o_.lead_now) {   // this node CREATED the swarm: it leads it from the start (term 1), like an elected node would, and takes part as a worker like every other node
+      unsigned long term; { std::lock_guard<std::mutex> lk(lmu_); term = ++cur_term_; voted_for_ = o_.name; persist_election(); }
+      become_leader(term, std::vector<Peer>());
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
@@ -186,6 +195,7 @@ class Worker {
     const std::string af = o_.dir + "/leader.announce", sd = state_dir(), t = std::to_string(term), lh = o_.host.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0";
     fs::remove(af, ec);
     std::string http_hint = "0"; { std::ifstream f(sd + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; int v; if (ls >> k >> v && k == "http_port") http_hint = std::to_string(v); } }
+    if (http_hint == "0" && !o_.http_hint.empty()) http_hint = o_.http_hint;   // a swarm created here has no API port yet: the conventional one
     const pid_t pid = fork();
     if (pid < 0) { perror("fork"); return; }
     if (pid == 0) { execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--announce", af.c_str(), (char*)nullptr); _exit(127); }
@@ -200,7 +210,7 @@ class Worker {
     fprintf(stderr, "[worker %s] ELECTED master for term %lu: control %s:%d, API http://%s:%d\n", net::disp(o_.name).c_str(), term, o_.host.c_str(), ctl, o_.host.c_str(), http);
   }
 
-  int lock_fd_ = -1; std::unique_ptr<Gateway> gw_;
+  int lock_fd_ = -1; std::atomic<int> api_bound_{0}; std::unique_ptr<Gateway> gw_;
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
     lock_fd_ = ::open((o_.dir + "/worker.lock").c_str(), O_CREAT | O_RDWR, 0644);
     if (lock_fd_ >= 0 && flock(lock_fd_, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
@@ -655,7 +665,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_;
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_;   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) on_leader_reply(r);
     static double last_warn = 0; double t = now_s();
