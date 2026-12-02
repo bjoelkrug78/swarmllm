@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <random>
 #include <stdexcept>
+#include <atomic>
 #include <string>
 
 namespace swarm::net {
@@ -101,11 +102,14 @@ inline bool recv_msg(Conn& c, std::string& line, std::string& payload) {
   return true;
 }
 struct Reply { bool ok = false; std::string line, payload; };
+inline std::atomic<unsigned long long> rpc_tx{0}, rpc_rx{0};   // bytes this process has sent / received through rpc() (the trainer reports them: how much it relays)
 inline Reply rpc(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
   int fd = dial(host, port, connect_ms); if (fd < 0) return {false, "connect failed", ""};
   Conn c(fd); set_timeout(fd, io_ms);
   if (!send_msg(c, line, payload ? *payload : std::string())) return {false, "send failed", ""};
+  rpc_tx += line.size() + (payload ? payload->size() : 0);
   Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed"; return r; }
+  rpc_rx += r.line.size() + r.payload.size();
   r.ok = r.line.rfind("OK", 0) == 0; return r;
 }
 

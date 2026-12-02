@@ -51,13 +51,13 @@ ok=0; for p in "The " "static void " "#include <"; do [ "$(ask 7080 "$p")" = "$(
 echo; echo "== B) a worker is killed (kill -9) in the middle of training"
 start_cluster b || exit 1
 DT > $D/b.out 2>&1 & DTP=$!
-sleep 3
+until [ "$(grep -c '^step .* loss' $D/b.out 2>/dev/null)" -ge $((STEPS * 35 / 100)) ] 2>/dev/null || ! kill -0 $DTP 2>/dev/null; do sleep 0.05; done   # in the middle of the run, however fast it goes
 victim=$(python3 - <<PY
 import json,urllib.request
 s=json.load(urllib.request.urlopen("http://$M/status")); r=s["pipeline"]["route"]; print(r[len(r)//2]["node"])
 PY
 )
-eval "kill -9 \$PID_$victim"; echo "  killed $victim at +3s ($(grep -c '^step .* loss' $D/b.out) steps done so far)"
+eval "kill -9 \$PID_$victim"; echo "  killed $victim ($(grep -c '^step .* loss' $D/b.out) steps done so far)"
 wait $DTP; grep -E "^step +[0-9]+ +loss" $D/b.out > $D/b.log
 echo "  trainer log: $(grep -c 'attempt' $D/b.out) failed attempt(s) retried; last step logged: $(tail -1 $D/b.log | awk '{print $2}') of $STEPS"; grep -E "attempt" $D/b.out | head -2 | cut -c1-160
 verdict "after the worker failure" $D/b_pulled
@@ -65,7 +65,7 @@ verdict "after the worker failure" $D/b_pulled
 echo; echo "== C) the trainer itself is killed and restarted (resume from the shards' own state)"
 start_cluster c || exit 1
 ( exec $T dtrain --master $M --data $D/corpus.txt --steps $STEPS --batch $BATCH --lr 3e-3 --log-every 1 ) > $D/c1.out 2>&1 & DTP=$!   # exec: $DTP is the trainer itself
-sleep 4; kill -9 $DTP 2>/dev/null; wait $DTP 2>/dev/null
+until [ "$(grep -c '^step .* loss' $D/c1.out 2>/dev/null)" -ge $((STEPS * 40 / 100)) ] 2>/dev/null || ! kill -0 $DTP 2>/dev/null; do sleep 0.05; done; kill -9 $DTP 2>/dev/null; wait $DTP 2>/dev/null
 echo "  trainer killed (kill -9) after $(grep -c '^step .* loss' $D/c1.out) steps"; sleep 3
 DT > $D/c2.out 2>&1; grep -E "^distributed|interrupted|completing" $D/c2.out | cut -c1-170
 verdict "after resume" $D/c_pulled

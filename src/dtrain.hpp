@@ -32,6 +32,7 @@ struct DTrainOpts {
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
   int dp = 1;   // data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
   int microbatches = 1;   // the batch is cut into this many groups of sequences that flow through the hops one behind the other (0 = one per hop); the result does not depend on it
+  bool chain = true;   // the workers hand activations to each other (TCHAIN); false: every activation goes through this process (the relay)
   bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
 };
 
@@ -81,6 +82,7 @@ class DistTrainer {
       return 1;
     }
     try { finish_ram(cur); } catch (std::exception& e2) { fprintf(stderr, "(could not finish cleanly: %s; the state stays in the workers' RAM, run the same command again)\n", e2.what()); return 1; }
+    printf("trainer network traffic: %llu bytes sent, %llu bytes received (%s)\n", (unsigned long long)net::rpc_tx.load(), (unsigned long long)net::rpc_rx.load(), o_.chain ? "workers pass the activations on themselves" : "every activation goes through the trainer");
     return 0;
   }
 
@@ -187,9 +189,14 @@ class DistTrainer {
   net::Reply call(const Addr& a, const std::string& line, const std::string* payload = nullptr, int io_ms = 600000) {
     auto r = rpc_t(a.host, a.port, line, payload, 2000, io_ms);
     if (!r.ok && r.line.find("stale-term") != std::string::npos) throw FatalStep("the swarm has a newer leader (" + r.line.substr(0, 60) + "): run the same command again, training resumes from the shards' state");
-    if (!r.ok) throw StepFailure(a.node, r.line.substr(0, 300));
+    if (!r.ok) {
+      std::string node = a.node;   // a chained step names the worker that failed ("ERR @node: reason"), however deep in the chain it was
+      if (r.line.rfind("ERR @", 0) == 0) { const size_t c = r.line.find(':', 5); if (c != std::string::npos) node = r.line.substr(5, c - 5); }
+      throw StepFailure(node, r.line.substr(0, 300));
+    }
     return r;
   }
+  long rid_ = 0;   // the attempt number of the step in progress: chains of an aborted attempt are refused by the workers
   // Where did training stop? Every shard's AdamW state records its step. If a previous run died while committing, some shards are one
   // step ahead of the others: finish that commit if the staged updates still exist, otherwise refuse (never train on a torn model).
   bool find_start(long& done, std::string& err) {
@@ -280,6 +287,11 @@ class DistTrainer {
     fprintf(stderr, "restoring the snapshot at step %ld (the live shards are at steps %ld..%ld)\n", snap, lo, hi);
     set_maintenance(true);   // the live copies are replaced under the served model: out of service for the moment, so no answer mixes the two versions
     ask_all(nodes, "TRESTORE " + std::to_string(snap));
+    set_maintenance(false);
+  }
+  void abort_nodes(const std::vector<Addr>& nodes) {   // TABORT to every node at once (a node that does not answer is skipped)
+    std::vector<std::thread> th; for (auto& a : nodes) th.emplace_back([&, a] { rpc_t(a.host, a.port, "TABORT", nullptr, 1000, 15000); });
+    for (auto& t : th) t.join();
   }
   void abort_all(const Json* st) {
     try { Json s = st ? *st : status(); for (auto& n : s.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); rpc_t(ad.substr(0, c), atoi(ad.c_str() + c + 1), "TABORT", nullptr, 1000, 10000); } } catch (...) {}
@@ -304,7 +316,8 @@ class DistTrainer {
     Plan P; std::string err; if (!plan(st, P, err)) throw std::runtime_error("cannot plan a route: " + err);
     const bool timing = getenv("SWARM_TIMING") != nullptr; double t_mark = now(); std::string tline;
     auto lap = [&](const char* what) { const double t = now(); if (timing) { char b[64]; snprintf(b, sizeof b, " %s %.0f ms", what, (t - t_mark) * 1e3); tline += b; } t_mark = t; };
-    { std::vector<std::function<void()>> jobs; for (auto& a : P.nodes) jobs.push_back([&, a] { call(a, "TZERO", nullptr, 30000); }); par(jobs); }   // clean slate: no gradients, no staged updates anywhere
+    const long rid = ++rid_;
+    { std::vector<std::function<void()>> jobs; for (auto& a : P.nodes) jobs.push_back([&, a] { call(a, "TZERO " + std::to_string(rid), nullptr, 30000); }); par(jobs); }   // clean slate: no gradients, no staged updates anywhere
     lap("zero");
     const int T = cfg_.ctx, B = o_.batch; const size_t rows = (size_t)B * T;
     auto batch = sample_batch(data, ntr, T, B, o_.seed, step);
@@ -347,7 +360,25 @@ class DistTrainer {
           for (size_t h = Hg - 1; h-- > 0;) { turn(g, h, m); std::string pb = hin[h] + dy; dy = call((*routes[g])[h].a, "TBWD " + cfgs() + " " + specs((*routes[g])[h]) + shape, &pb).payload; left(g, h); }
         } catch (...) { { std::lock_guard<std::mutex> lk(tmu); if (!failed) { failed = true; first = std::current_exception(); } } tcv.notify_all(); }
       };
-      for (int m = 0; m < M; m++) th.emplace_back(run_micro, m, lo);
+      // CHAINED: the whole micro-batch (forward through every hop and back) is ONE call to the first hop, which passes the activations on itself (Worker::chain_hop).
+      // The trainer sends the tokens and targets and gets the losses back; the turnstiles that order the micro-batches live on the workers.
+      auto run_chain = [&, g, Hg](int m, std::vector<int> lo_) {
+        try {
+          const int Bm = lo_[m + 1] - lo_[m]; const auto& hs = *routes[g];
+          std::string rest; for (size_t h = 1; h < Hg; h++) rest += (rest.empty() ? "" : ";") + hs[h].a.node + "|" + hs[h].a.host + "|" + std::to_string(hs[h].a.port) + "|" + specs(hs[h]);
+          if (rest.empty()) rest = "-";
+          std::string pl = tokens.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4) + targets.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
+          auto r = call(hs[0].a, "TCHAIN " + cfgs() + " " + std::to_string(rid) + " " + std::to_string(g) + " 0 " + std::to_string(m) + " " + std::to_string(Bm) + " " + std::to_string(T) + " " + std::to_string(bits(scale)) + " " + specs(hs[0]) + " " + rest, &pl);
+          if (r.payload.size() != (size_t)Bm * 4) throw std::runtime_error("bad reply from the first hop");
+          for (int i = 0; i < Bm; i++) memcpy(&seq_loss[lo_[m] + i], &r.payload[(size_t)i * 4], 4);
+        } catch (...) {
+          bool mine = false; { std::lock_guard<std::mutex> lk(tmu); if (!failed) { failed = true; first = std::current_exception(); mine = true; } } tcv.notify_all();
+          // The ordering of the micro-batches lives on the workers: a chain that waits there for the one that just failed would wait forever, and this thread's call
+          // would never return. Declare the attempt dead everywhere; the waiting chains give up and every thread can finish.
+          if (mine) abort_nodes(P.nodes);
+        }
+      };
+      for (int m = 0; m < M; m++) { if (o_.chain) th.emplace_back(run_chain, m, lo); else th.emplace_back(run_micro, m, lo); }
     }
     for (auto& t : th) t.join();
     if (first) std::rethrow_exception(first);

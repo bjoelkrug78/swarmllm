@@ -64,18 +64,34 @@ partial gradients are added in group order (`TGRADGET` / `TGRADADD`). That order
 `swarmllm train --dp-groups G` computes it on one machine, so the distributed result stays bit-identical to a single-process reference (a different sum
 order than plain training, hence different last bits from `--dp 1`). The norm, stage and commit phases run on all workers at once (stage calls must not hold
 a worker's training lock while they send to replicas: two primaries that replicate each other's shards would deadlock). What remains: the trainer is a
-*central coordinator* that holds the data, samples the batch and relays every activation (worker-to-worker transfer would remove that hop), every step ships
+*central coordinator* that holds the data and samples the batch (activations no longer pass through it: **chained steps**, below), every step ships
 each shard's *gradient* (1x the weights) to every replica, which runs the same deterministic AdamW update itself - it used to ship the complete new state
 (weights plus both moments, 3x), and both the primary and the replicas now call one function, so they cannot differ (`TSTAGEGRAD`) - and everything has been run with all processes on one machine on models up to 4.9M parameters. Making
 the claim stronger still means running it on real machines and a model that does not fit one machine. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
 
-One optimizer step:
+One optimizer step (steps 2-4 as the trainer-driven relay does them, `--no-chain`; the default chained form follows below):
 1. The trainer samples the batch as a pure function of (seed, step), so any step can be repeated or resumed.
 2. **Forward** through the route's hops (`TFWD`); the trainer keeps each hop's input.
 3. **Last hop** (`TSTEP`): head forward, cross-entropy, head backward, then backward through its own layers. It returns the losses and
    the gradient at its input.
 4. **Earlier hops** (`TBWD`) recompute their forward pass from the stored input (activation checkpointing: workers keep nothing per
    batch), run backward, and accumulate gradients in a local buffer.
+   **Chained steps (the default).** The trainer sends a micro-batch's tokens and targets to the *first* hop only (`TCHAIN`) and gets the per-sequence losses
+   back. Each hop runs its forward pass, hands the activation to the next hop itself (a nested call; no lock is held while it waits), keeps its own input (it
+   lives in the call's frame, so nothing is re-sent for the backward pass) and, when the answer comes back - the losses and the gradient at the next hop's
+   input - recomputes and runs its backward pass; its own reply is again "losses + gradient at my input". So one call per micro-batch carries the whole
+   forward and backward through all hops, and the trainer relays nothing. The order of the micro-batches is kept by turnstiles that now live on the workers
+   (per data-parallel group and hop: forward entries in micro-batch order, backward entries in micro-batch order), which is what keeps every gradient sum in the
+   single-process order, so the weights stay bit-identical for any number of hops, micro-batches and groups. Failures: an error comes back as `@node: reason`
+   (the node that actually failed, however deep in the chain), so the trainer blames the right worker; the first chain to fail declares the attempt dead on
+   every worker (`TABORT`), because a chain parked at a turnstile behind the failed one would otherwise wait forever; and every chain carries an attempt
+   number (`TZERO <attempt>`), so a chain that outlives its attempt cannot add to the gradients of the next one.
+   Measured (`tests/chain_demo.sh`, 4 workers = 4 hops on one machine, d=64, 40 steps of batch 8 x ctx 32): the trainer's network traffic over the run drops
+   from 37.0 MB to 0.24 MB (**153x less**; what is left is the tokens and targets, the losses and the small control calls: zero, norm, stage, commit); the
+   weights are bit-identical to single-process training for 1, 2 and 4 micro-batches and with `--dp 2`; the speed on one machine is the same or slightly
+   better (10.4k / 11.6k / 12.5k tok/s for 1 / 2 / 4 micro-batches against 11.1k with relaying, 2 micro-batches), since loopback bandwidth is no
+   bottleneck - the point is that the trainer's link no longer is one when the workers are on other machines. A worker killed in the first or in the last hop
+   (the failure has to travel up the whole chain) costs one retried step, the right worker is blamed, and the final weights are identical.
 5. **Gradient norm**: every worker reports the sum of squares of each of its gradient tensors (`TNORM`); the trainer adds them in
    tensor-name order and derives the clipping scale.
 6. **Update**: each shard's primary computes the AdamW update and *stages* it (`TSTAGE`) as `*.next` files on itself and, as one bundle
@@ -100,8 +116,9 @@ point was learned the hard way: the learning-rate function was inlined at two ca
 one bit, and single-machine and distributed training drifted apart after step 47. Bisecting by fingerprint (identical gradients through step
 47, different weights after the update) found it.
 
-Limits: forward passes are computed twice (recompute); the trainer holds every hop's input for the batch; there is no data parallelism (the
-replicas are for redundancy, one primary does each shard's work in a step); the model is out of service while training only for a run that cannot keep its state in RAM (see "Training and serving at the same time"); a replica costs about
+Limits: forward passes are computed twice (recompute); every hop holds its input for the micro-batch in flight (with `--no-chain` the trainer holds all of
+them); data parallelism needs as many replicas as groups (otherwise the replicas are just for redundancy); the model is out of service while training only
+for a run that cannot keep its state in RAM (see "Training and serving at the same time"); a replica costs about
 3x the weights on disk (weights + AdamW state) plus a staged copy in flight; the toy model trains at ~1,600 tokens/s across the swarm versus
 ~15,000 on one machine because each step crosses the network several times; all workers are assumed to run the same build.
 
@@ -476,9 +493,9 @@ time that is its share of what the whole swarm can serve. (Called a *budget* her
 
 ## Roadmap
 Built so far (each with a test): vectorized training kernels, resumable training, distributed training with RAM-resident state, snapshots and a write budget,
-serving the model at published versions while it trains, micro-batch pipelining and data parallelism, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
+serving the model at published versions while it trains, micro-batch pipelining, data parallelism and worker-to-worker activations, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
 running swarm. Next, roughly in the order they pay off:
-1. Distributed training that scales further: worker-to-worker activation transfer so the trainer is not a relay, a trainer that survives a failover without being restarted, asynchronous variants for slow links.
+1. Distributed training that scales further: a trainer that survives a failover without being restarted, the data (not only the activations) fetched by the first hop instead of sent by the trainer, asynchronous variants for slow links.
 2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); the fair-use budget per node with its training reserve.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
 4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.

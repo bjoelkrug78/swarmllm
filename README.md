@@ -179,7 +179,9 @@ larger than one machine be trained. Two options make the workers compute at the 
   the weights differ from `--dp 1` in the last bits; `swarmllm train --dp-groups G` computes the same order on one machine, and the distributed result is
   bit-identical to it (`tests/dp_demo.sh`).
 
-One trainer process still drives each step and relays every activation, and so far everything has been tested with all processes on one machine and models up
+One trainer process still drives each step (it samples the batch and sends the tokens to the first hop). **Activations travel from worker to worker**: each hop
+hands its output to the next one itself and keeps its own input for the backward pass, so the trainer's network traffic is only tokens, targets and losses
+(`--no-chain` makes the trainer relay every activation instead; `tests/chain_demo.sh`). So far everything has been tested with all processes on one machine and models up
 to 4.9M parameters.
 
 `corpus.txt` is any text file (the model is byte-level: no tokenizer, 256 symbols) of at least 4 x (ctx+1) bytes. Notes:
@@ -264,7 +266,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
-| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` `--microbatches 1` `--dp 1` - train across the swarm; run again to resume |
+| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` `--no-chain` `--microbatches 1` `--dp 1` - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
 | `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--dp-groups 1` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
 | `grow SRC NEW` | `--add-layers N` `--at POS` `--ff NEW_FF` `--ckpt DIR` `--out-ckpt DIR` `--seed 1` - a bigger model that computes the same function (see Growing a model) |
@@ -304,6 +306,7 @@ run them next to a real swarm on the same ports):
 
 | script | what it checks |
 |---|---|
+| `tests/chain_demo.sh` | chained steps (workers pass activations on themselves): weights bit-identical to single-process training for 1, 2 and 4 micro-batches and with `--dp 2`; the trainer's network traffic is several times smaller than with relaying; a worker killed mid-run still ends identical |
 | `tests/servetrain_demo.sh` | serving while training: request streams run for a whole distributed run without one failing; every answer is bit-identical to the single-process model of the version that served it; long requests stay on the version they started on; a killed trainer leaves the swarm serving and a restart completes the run identically |
 | `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a gateway keeps its address across the failover; a worker refuses a stale-term command; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
 | `tests/microbatch_demo.sh` | micro-batch pipelining: weights bit-identical for 1, 2, 4 micro-batches and to single-process training; faster |

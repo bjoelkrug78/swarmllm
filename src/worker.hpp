@@ -21,8 +21,10 @@
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -724,11 +726,59 @@ class Worker {
     std::lock_guard<std::mutex> lk(rmu_); std::error_code ec; if (!ramdir_.empty()) for (auto& e : fs::directory_iterator(ramdir_, ec)) if (e.path().extension() == ".next") fs::remove(e.path(), ec);
   }
 
+  // ---- chained training steps (TCHAIN) -------------------------------------------------------------------------------------------------------------------
+  // The trainer sends a micro-batch to the FIRST hop only. Each hop computes its part of the forward pass, hands the activation to the next hop itself (a nested
+  // call: the trainer is not a relay) and, when the answer comes back (the losses and the gradient at the next hop's input), runs its part of the backward pass
+  // from the input it kept (it simply lives in this call's frame). The reply to the caller is again "losses + gradient at my input". No lock is held while a
+  // hop waits for the next one. Micro-batches are ordered at every hop by turnstiles - forward entries and backward entries each in micro-batch order - which is
+  // what keeps every gradient sum in the order single-process training uses, so the weights are bit-identical for any number of micro-batches and hops.
+  struct Turnstile {
+    std::mutex m; std::condition_variable cv; long rid = 0; bool dead = false; std::map<std::array<int, 3>, int> n;   // n[group, hop, direction]: micro-batches that have left
+    void reset(long r) { { std::lock_guard<std::mutex> lk(m); rid = r; dead = false; n.clear(); } cv.notify_all(); }
+    void kill() { { std::lock_guard<std::mutex> lk(m); dead = true; } cv.notify_all(); }
+    bool valid(long r) { std::lock_guard<std::mutex> lk(m); return r == rid && !dead; }
+    bool wait(long r, int g, int h, int dir, int mb) { std::unique_lock<std::mutex> lk(m); cv.wait(lk, [&] { return dead || r != rid || n[{g, h, dir}] == mb; }); return !dead && r == rid; }
+    void pass(long r, int g, int h, int dir) { { std::lock_guard<std::mutex> lk(m); if (r == rid) n[{g, h, dir}]++; } cv.notify_all(); }
+  } turns_;
+  // `rest`: the hops after this one, "name|host|port|specs;name|host|port|specs;..." ("-": this is the last hop). Errors are returned as "@node: reason" so the
+  // trainer knows which worker to blame, however deep in the chain it happened.
+  std::string chain_hop(const Config& cf, long rid, int g, int h, int m, int S, int T, unsigned scale_bits, unsigned long term, const std::string& specs, const std::string& rest, const std::string& in, std::string& out) {
+    auto sp = parse_specs(specs); if (sp.empty()) return "no shards";
+    if (S < 1 || T < 1 || T > cf.ctx) return "bad batch shape";
+    const size_t rows = (size_t)S * T, d = cf.d; const bool has_emb = sp.front().first == "emb", last = rest == "-";
+    const size_t isz = has_emb ? rows * 4 : rows * d * 4;
+    if (in.size() != isz + rows * 4) return "bad chain payload";   // [this hop's input][the targets, which travel along to the last hop]
+    float scale; memcpy(&scale, &scale_bits, 4);
+    if (last) {
+      if (!turns_.wait(rid, g, h, 1, m)) return "stale attempt";
+      std::string err = train_chain(2, cf, specs, S, T, scale, in, out, rid); turns_.pass(rid, g, h, 1); return err;   // head, loss and the first part of backward: TSTEP
+    }
+    const std::string hop_in = in.substr(0, isz), tgt = in.substr(isz);
+    if (!turns_.wait(rid, g, h, 0, m)) return "stale attempt";
+    std::string act, err = train_chain(0, cf, specs, S, T, 1.f, hop_in, act, rid); turns_.pass(rid, g, h, 0);
+    if (!err.empty()) return err;
+    const size_t semi = rest.find(';'); const std::string next = rest.substr(0, semi), after = semi == std::string::npos ? "-" : rest.substr(semi + 1);
+    std::string f[4]; { size_t a = 0; for (int i = 0; i < 4; i++) { const size_t b = i < 3 ? next.find('|', a) : std::string::npos; f[i] = next.substr(a, b == std::string::npos ? std::string::npos : b - a); a = b == std::string::npos ? next.size() : b + 1; } }
+    if (f[0].empty() || f[3].empty()) return "bad chain description";
+    const std::string line = (term ? "@" + std::to_string(term) + " " : "") + "TCHAIN " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " +
+                             std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " + std::to_string(rid) + " " + std::to_string(g) + " " + std::to_string(h + 1) + " " + std::to_string(m) + " " + std::to_string(S) + " " +
+                             std::to_string(T) + " " + std::to_string(scale_bits) + " " + f[3] + " " + after;
+    const std::string pl = act + tgt;
+    auto r = net::rpc(f[1], atoi(f[2].c_str()), line, &pl, 2000, 600000);   // the next hop does ITS forward, everything after it, and its backward; no lock of ours is held
+    if (!r.ok) return r.line.rfind("ERR @", 0) == 0 ? r.line.substr(4) : "@" + f[0] + ": " + r.line.substr(0, 200);
+    if (r.payload.size() != (size_t)S * 4 + rows * d * 4) return "@" + f[0] + ": bad reply size";
+    if (!turns_.wait(rid, g, h, 1, m)) return "stale attempt";
+    std::string dx; err = train_chain(1, cf, specs, S, T, 1.f, hop_in + r.payload.substr((size_t)S * 4), dx, rid); turns_.pass(rid, g, h, 1);
+    if (!err.empty()) return err;
+    out = r.payload.substr(0, (size_t)S * 4) + dx;   // the losses (from the last hop), then the gradient at this hop's input
+    return "";
+  }
+
   // mode 0 = forward only (TFWD: rows in -> rows out)   mode 1 = backward (TBWD: rows + dy in -> dx out)
   // mode 2 = chain ends with `head` (TSTEP: rows + targets in -> losses + dx out; loss and head backward happen here)
   // A chain starting with `emb` takes int32 tokens instead of rows and returns no dx. Sequences are processed one after the other, so
   // per tensor the gradient accumulates in the same order as in single-process training.
-  std::string train_chain(int mode, const Config& cf, const std::string& list, int S, int T, float scale, const std::string& in, std::string& out) {
+  std::string train_chain(int mode, const Config& cf, const std::string& list, int S, int T, float scale, const std::string& in, std::string& out, long rid = 0) {
     if (S < 1 || T < 1 || T > cf.ctx) return "bad batch shape";
     auto specs = parse_specs(list); if (specs.empty()) return "no shards";
     std::string err = check_versions(specs); if (!err.empty()) return err;
@@ -745,6 +795,7 @@ class Worker {
     else if (mode == 2) { if (in.size() != off + rows * 4) return "bad target payload"; tg.resize(rows); memcpy(tg.data(), in.data() + off, rows * 4); for (int t : tg) if (t < 0 || t >= cf.vocab) return "target out of range"; }
     else if (in.size() != off) return "bad payload size";
     std::lock_guard<std::mutex> tl(tmu_);
+    if (rid && !turns_.valid(rid)) return "stale attempt";   // a chain of an attempt that was aborted must not touch the gradients of the next one (TZERO/TABORT hold tmu_ while they change the attempt)
     std::vector<float> outx((mode == 0 || !has_emb) ? rows * d : 0), losses(mode == 2 ? S : 0);
     for (int s = 0; s < S; s++) {
       std::vector<float> x((size_t)T * d);
@@ -860,8 +911,9 @@ class Worker {
   void handle(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 30000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
+    unsigned long req_term = 0;   // the leader term the command carried (a chained training step passes it on to the next worker)
     if (!line.empty() && line[0] == '@') {   // a command from a master: "@<term> <command ...>". A deposed leader's commands are refused.
-      const size_t sp = line.find(' '); const unsigned long t = strtoul(line.c_str() + 1, nullptr, 10);
+      const size_t sp = line.find(' '); const unsigned long t = strtoul(line.c_str() + 1, nullptr, 10); req_term = t;
       line = sp == std::string::npos ? "" : line.substr(sp + 1);
       std::lock_guard<std::mutex> lk(lmu_);
       if (t < leader_term_) { net::send_msg(c, "ERR stale-term " + std::to_string(leader_term_)); return; }
@@ -941,6 +993,13 @@ class Worker {
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
       return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);
     }
+    if (cmd == "TCHAIN") {   // TCHAIN <vocab d layers heads ctx ff> <attempt> <group> <hop> <micro-batch> <S> <T> <scale bits> <this hop's shards@versions> <the hops after it | ->
+      Config cf; cf.vocab = atoi(shard.c_str()); long rid = 0; int g = 0, h = 0, m = 0, S = 0, T = 0; unsigned sb = 0; std::string specs, rest;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
+      std::string out, err; try { err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, specs, rest, payload, out); } catch (std::exception& e) { err = e.what(); }
+      if (!err.empty() && err[0] != '@') err = "@" + o_.name + ": " + err;
+      return err.empty() ? reply("OK", out) : reply("ERR " + err);
+    }
     if (cmd == "TGRADGET") {   // TGRADGET <shard>: this node's partial gradient of the shard (records: u32 name length, name, u64 count, floats); it is dropped here: the total is built on the first data-parallel group's node
       std::lock_guard<std::mutex> tl(tmu_); std::string out;
       for (auto it = tgrad_.begin(); it != tgrad_.end();) {
@@ -982,7 +1041,12 @@ class Worker {
       std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_restore(atol(shard.c_str()), done);
       return err.empty() ? reply("OK", done) : reply("ERR " + err);
     }
-    if (cmd == "TZERO" || cmd == "TABORT") { std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); tgrad_.clear(); clear_staged(); return reply("OK"); }
+    if (cmd == "TZERO" || cmd == "TABORT") {   // TZERO <attempt>: a clean slate for a new attempt of a step; TABORT: the attempt is dead (chains still running for it stop at their next turnstile)
+      if (cmd == "TABORT") turns_.kill();
+      std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); tgrad_.clear(); clear_staged();
+      if (cmd == "TZERO") turns_.reset(atol(shard.c_str()));
+      return reply("OK");
+    }
     if (cmd == "TVER") {   // payload: "<shard> <version>" per line - the TRUE state (the master's view is a heartbeat old)
       std::lock_guard<std::mutex> lk(mu_); std::string o;
       for (auto& sh_ : present_shards()) { long v = version(sh_); if (v >= 0) o += sh_ + " " + std::to_string(v) + "\n"; }
