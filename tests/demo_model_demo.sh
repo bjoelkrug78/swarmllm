@@ -21,7 +21,7 @@ WANT=$(tr -d ' \n' < $MODEL/fingerprint.txt); GOT=$($T sum $MODEL | cut -d' ' -f
 CFG=$(awk '/^config/ {print "--d " $3 " --layers " $4 " --heads " $5 " --ctx " $6 " --ff " $7}' $MODEL/cluster.txt); ok "its shape: $CFG"
 
 echo; echo "== 2) a swarm of that shape starts untrained"
-node 1 --new demo $CFG --replication 2; node 2; node 3
+node 1 --new $CFG --replication 2; node 2; node 3
 for i in $(seq 1 90); do [ "$($T ctl health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl health)" = green ] && ok "green with 3 nodes" || { bad "not green"; exit 1; }
 export SWARMLLM_OWNER_KEY=$D/n1/owner.key

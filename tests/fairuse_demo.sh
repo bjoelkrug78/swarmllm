@@ -8,7 +8,7 @@
 #      served while the swarm has idle capacity (borrowing), and refused when it is busy
 export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47316}   # a private beacon port
 export SWARMLLM_BENCH_GFLOPS=1                               # every node measures the same speed: shares follow the thread counts exactly
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_fairuse}; NAME=fair-test
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_fairuse}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
@@ -27,7 +27,7 @@ post() {  # post URL MAXTOKENS [header]: HTTP status (the response is in $D/resp
   curl -s -m 60 -D $D/hdr -o $D/resp -w '%{http_code}' ${3:+-H "$3"} http://$1/v1/messages -d "$(body $2)"; }
 
 echo "== four nodes (4, 2, 2 and 1 threads), created by one command"
-node 1 4 --new $NAME $DIMS --replication 2; P1=$(port 1); node 2 2; node 3 2; node 4 1
+node 1 4 --new $DIMS --replication 2; P1=$(port 1); node 2 2; node 3 2; node 4 1
 for i in 2 3 4; do port $i > /dev/null; done
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$P1 health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$P1 health)" = green ] && ok "green with 4 nodes" || { bad "not green"; exit 1; }

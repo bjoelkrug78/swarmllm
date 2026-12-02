@@ -21,22 +21,21 @@
 
 namespace swarm::beacon {
 
-struct Info { std::string swarm_id, name, ctl_host, http_host; int ctl_port = 0, http_port = 0; unsigned long term = 0; };
+// There is ONE swarm (docs/DESIGN.md, "One swarm, one model"): what is announced is where its leader is. swarm_id is not a name to choose by but the swarm's identity, so that a node
+// directory never joins a different swarm by mistake and a restarted master recognises its own leader.
+struct Info { std::string swarm_id, ctl_host, http_host; int ctl_port = 0, http_port = 0; unsigned long term = 0; };
 
 inline int port() { const char* e = getenv("SWARMLLM_BEACON_PORT"); return e && atoi(e) > 0 ? atoi(e) : 47099; }
 inline bool disabled() { const char* e = getenv("SWARMLLM_BEACON"); return e && std::string(e) == "off"; }
 constexpr const char* kGroup = "239.255.42.99";
 
-inline std::string encode(Info i) {
-  for (char& c : i.name) if (isspace((unsigned char)c)) c = '_';
-  std::ostringstream o; o << "SWARMLLM1 " << i.swarm_id << ' ' << (i.name.empty() ? "-" : i.name) << ' ' << i.term << ' ' << i.ctl_host << ' ' << i.ctl_port << ' ' << i.http_host << ' ' << i.http_port;
+inline std::string encode(const Info& i) {
+  std::ostringstream o; o << "SWARMLLM2 " << i.swarm_id << ' ' << i.term << ' ' << i.ctl_host << ' ' << i.ctl_port << ' ' << i.http_host << ' ' << i.http_port;
   return o.str();
 }
 inline bool decode(const std::string& s, Info& i) {
   std::istringstream is(s); std::string magic;
-  if (!(is >> magic >> i.swarm_id >> i.name >> i.term >> i.ctl_host >> i.ctl_port >> i.http_host >> i.http_port) || magic != "SWARMLLM1") return false;
-  if (i.name == "-") i.name.clear();
-  return true;
+  return (is >> magic >> i.swarm_id >> i.term >> i.ctl_host >> i.ctl_port >> i.http_host >> i.http_port) && magic == "SWARMLLM2";
 }
 
 // Sends `current()` every 2 s for as long as `keep_going()` is true. Meant to run in its own thread.

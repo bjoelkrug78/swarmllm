@@ -12,6 +12,7 @@
 //   of the last position, else n*d floats.
 #pragma once
 #include <fcntl.h>
+#include <malloc.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/resource.h>
@@ -42,6 +43,7 @@
 #include "beacon.hpp"
 #include "auth.hpp"
 #include "crypto.hpp"
+#include "data.hpp"
 #include "gemm.hpp"
 #include "gateway.hpp"
 #include "grow.hpp"
@@ -76,10 +78,16 @@ class Worker {
         cache_([this](const std::string& s) { return cache_path(s); }, [this] { return weight_cap(); }, o_.policy, o_.prefetch) {}
 
   void run() {
-    fs::create_directories(o_.dir + "/shards");
+    // MEMORY THAT COMES BACK. By default glibc gives every thread its own arena and raises its thresholds as the process frees big blocks, so after a training step
+    // everything the step used stays in the arenas for good - and malloc_trim cannot return the top of an arena that is not the main one. Measured on a node whose shards
+    // are 28 MB: ~200 MB resident for ever, of which 0.7 MB was in use. With ONE arena (the main one: its top is trimmed by malloc_trim) an idle node is back to its
+    // 6 MB, the peak during training is a third of what it was, and neither training nor serving is slower (docs/DESIGN.md, "Space"). SWARMLLM_MALLOC=default: glibc's own.
+    if (!getenv("SWARMLLM_MALLOC")) mallopt(M_ARENA_MAX, 1);
+    fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
     lock_dir(); identity(); node_identity();
     if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
+    for (auto& e : fs::directory_iterator(o_.dir + "/data")) if (e.path().extension() == ".tmp") fs::remove(e.path());
     ram_rebuild(); last_train_ = now_s();
     std::string listen_host = o_.host;
     if (o_.host.empty()) {   // automatic: listen on what can reach the master, advertise the address the OS uses towards it
@@ -109,7 +117,7 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); maybe_elect(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); maybe_elect(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
@@ -148,7 +156,9 @@ class Worker {
     last_ok_ = now_s();
     const size_t cp = ctl.rfind(':'); if (cp != std::string::npos) { leader_host_ = ctl.substr(0, cp); leader_port_ = atoi(ctl.c_str() + cp + 1); }
     leader_http_ = http;
-    if (!sw.empty() && swarm_id_ != sw) { swarm_id_ = sw; std::ofstream(o_.dir + "/swarm.id") << sw << "\n"; }   // this directory now belongs to that swarm
+    if (!sw.empty() && swarm_id_.empty()) { swarm_id_ = sw; std::ofstream(o_.dir + "/swarm.id") << sw << "\n"; }   // the first swarm this directory joins is the one it belongs to
+    else if (!sw.empty() && swarm_id_ != sw) {   // there is ONE swarm: a directory full of its shards must not become part of another one (the other leader would overwrite them)
+      fprintf(stderr, "[worker %s] the leader at %s leads a different swarm (%.8s) than the one this node belongs to (%.8s). There is only one swarm: stop the other one, or give this node a new --dir.\n", net::disp(o_.name).c_str(), ctl.c_str(), sw.c_str(), swarm_id_.c_str()); fflush(stderr); _exit(2); }
     std::istringstream ps(r.payload); std::string tag; size_t n = 0; if (!(ps >> tag >> n) || tag != "R") return;
     roster_.clear(); for (size_t i = 0; i < n; i++) { Peer pe; int e = 1, a = 1; if (ps >> pe.id >> pe.host >> pe.port >> e >> a) { pe.elig = e != 0; pe.alive = a != 0; roster_.push_back(pe); } }
     const size_t at = r.payload.find("\nS\n");
@@ -267,6 +277,16 @@ class Worker {
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); return d;
   }
 
+  // The optimizer state of a shard read straight into its two vectors (no copy of the file in between); false if it is not what it should be.
+  static bool read_opt(const std::string& p, size_t nf, long& t, std::vector<float>& m, std::vector<float>& v) {
+    int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return false; struct stat st; fstat(fd, &st); bool ok = (size_t)st.st_size == 24 + 8 * nf; char hdr[24]; uint64_t tt = 0, n = 0;
+    auto all = [&](void* d, size_t len, size_t at) { for (size_t o = 0; o < len;) { ssize_t k = pread(fd, (char*)d + o, len - o, at + o); if (k <= 0) return false; o += (size_t)k; } return true; };
+    if (ok) ok = all(hdr, 24, 0) && memcmp(hdr, "SWOPT001", 8) == 0;
+    if (ok) { memcpy(&tt, hdr + 8, 8); memcpy(&n, hdr + 16, 8); ok = n == nf; }
+    if (ok) { m.resize(nf); v.resize(nf); ok = all(m.data(), nf * 4, 24) && all(v.data(), nf * 4, 24 + nf * 4); t = (long)tt; }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); return ok;
+  }
+
   // ---- write budget (docs/DESIGN.md, "Write endurance") -------------------------------------------------------------------------------------
   // Every byte this worker writes to its data directory is counted in hourly buckets (kept across restarts in <dir>/writes.txt). DEFERRABLE writes - the
   // periodic snapshots - are refused once the last 24 hours reached the budget; ESSENTIAL ones (repair copies, the final snapshot, restore, settling the
@@ -356,6 +376,18 @@ class Worker {
   }
   size_t ram_bytes() { size_t t = 0; std::error_code ec; if (!ramdir_.empty()) for (auto& e : fs::directory_iterator(ramdir_, ec)) if (e.is_regular_file(ec)) t += e.file_size(ec); return t; }
   void ram_account() { ram_train_ = ram_bytes(); }
+  // A training step allocates and frees buffers as big as the shards (gradients, activations, the moments of an update). glibc keeps what it freed in its arenas, so without
+  // this a node that has trained for a while holds on to the peak of its working set for ever (measured: ~200 MB resident on an idle node whose shards are 28 MB).
+  // Ten seconds after the last training command (SWARMLLM_TRIM_IDLE_S) the free memory goes back to the operating system.
+  std::atomic<bool> trim_needed_{false};
+  void trim_idle() {
+    static const double idle = [] { const char* e = getenv("SWARMLLM_TRIM_IDLE_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 10.0; }();
+    if (!(trim_needed_.load() && now_s() - last_train_.load() > idle && trim_needed_.exchange(false))) return;
+    static const bool dbg = getenv("SWARMLLM_DEBUG_MEM") != nullptr; struct mallinfo b = mallinfo();
+    malloc_trim(0);
+    if (dbg) { struct mallinfo a = mallinfo(); fprintf(stderr, "[worker %s] heap before trim: in use %.1f MB, free in arenas %.1f MB, mmapped %.1f MB | after: in use %.1f MB, free %.1f MB, mmapped %.1f MB | resident %.1f MB\n", net::disp(o_.name).c_str(),
+                                       b.uordblks / 1048576.0, b.fordblks / 1048576.0, b.hblkhd / 1048576.0, a.uordblks / 1048576.0, a.fordblks / 1048576.0, a.hblkhd / 1048576.0, rss_bytes() / 1048576.0); }
+  }
   void ram_rebuild() {   // a restarted worker keeps its RAM state (tmpfs outlives the process; a reboot clears it)
     const std::string d = ram_default_dir(); std::error_code ec; if (!fs::is_directory(d, ec)) return;
     { std::ifstream f(d + "/owner"); std::string who; std::getline(f, who); if (who != fs::absolute(o_.dir).string()) return; }   // not ours
@@ -434,6 +466,7 @@ class Worker {
   // Delete every set older than `below`, except those a live session is pinned to and, with grace_s, those younger than that: the master's view of this node
   // is a heartbeat old, so a set it has just decided to serve must not vanish under it.
   int snap_gc(long below, long grace_s = 0) {   // returns how many old sets it had to keep (pinned by a session or too young): they go later (snap_gc_pending)
+    const auto listed = snap_list(); std::set<long> removed;
     std::error_code ec; std::set<long> keep, kept_old; { const auto inuse = epochs_in_use(); for (auto& [sn, st, v] : snap_list()) if (inuse.count(v)) keep.insert(st); }
     if (grace_s > 0) {
       const auto t_now = fs::file_time_type::clock::now();
@@ -448,8 +481,11 @@ class Worker {
       const std::string ext = e.path().extension().string(); if (ext != ".bin" && ext != ".opt" && ext != ".meta") continue;
       const size_t d2 = st.rfind(".s"); if (d2 == std::string::npos) continue;
       const long step_ = atol(st.c_str() + d2 + 2);
-      if (step_ < below) { if (keep.count(step_)) kept_old.insert(step_); else fs::remove(e.path(), ec); }
+      if (step_ < below) { if (keep.count(step_)) kept_old.insert(step_); else { fs::remove(e.path(), ec); removed.insert(step_); } }
     }
+    // A set that is gone cannot be asked for again: the weights cached for its version (key "shard@version") are garbage. (Without this every version that was ever served stays
+    // in memory until the quota is full.)
+    for (auto& [sn, st, v] : listed) if (removed.count(st) && !keep.count(st)) cache_.invalidate(sn + "@" + std::to_string(v));
     return (int)kept_old.size();
   }
   std::atomic<long> snap_floor_{0}, snap_grace_{0}; std::atomic<bool> snap_pending_{false};
@@ -514,12 +550,56 @@ class Worker {
       struct stat sb{}; if (::stat(e.path().c_str(), &sb) == 0 && sb.st_nlink > 1 && !seen.insert({sb.st_dev, sb.st_ino}).second) continue;
       t += e.file_size();
     }
+    std::error_code ec; for (auto& e : fs::directory_iterator(o_.dir + "/data", ec)) if (e.is_regular_file(ec)) t += e.file_size(ec);   // chunks of the corpus (data shards)
     return t;
+  }
+  // ---- the corpus: data shards (src/data.hpp) --------------------------------------------------------------------------------------------------------------------
+  std::string data_file(const std::string& name) const { return o_.dir + "/data/" + name + ".dat"; }   // (callers check data::valid_name first: the name becomes a file name)
+  std::map<std::string, size_t> present_data() {
+    std::map<std::string, size_t> r; std::error_code ec;
+    for (auto& e : fs::directory_iterator(o_.dir + "/data", ec)) if (e.is_regular_file(ec) && e.path().extension() == ".dat") r[e.path().stem().string()] = (size_t)e.file_size(ec);
+    return r;
+  }
+  bool read_data(const std::string& name, size_t off, size_t len, std::string& out) {   // a range of a chunk; false if this node has no such bytes
+    if (!data::valid_name(name) || len == 0 || len > (64u << 20)) return false;
+    std::ifstream f(data_file(name), std::ios::binary); if (!f) return false;
+    f.seekg(0, std::ios::end); const size_t size = (size_t)f.tellg(); if (off > size || len > size - off) return false;
+    out.resize(len); f.seekg((std::streamoff)off); f.read(&out[0], (std::streamsize)len); return (bool)f;
+  }
+  std::string store_data(const std::string& name, const std::string& hash, const std::string& bytes) {   // a chunk, whole and checked against its content hash
+    if (!data::valid_name(name)) return "bad data name";
+    if (bytes.empty() || bytes.size() > (64u << 20)) return "bad chunk size";
+    if (data::content_hash(bytes) != hash) return "data hash mismatch (the chunk was damaged on the way)";
+    std::lock_guard<std::mutex> lk(mu_); std::error_code ec; const size_t had = fs::exists(data_file(name), ec) ? (size_t)fs::file_size(data_file(name), ec) : 0;
+    if (o_.disk_quota && used() - had + bytes.size() > o_.disk_quota) return "quota exceeded";
+    return write_atomic(data_file(name), bytes);
+  }
+  // The windows of a chained step, as the trainer described them (one line per sequence, src/data.hpp): fetched from the nodes that hold the data shards - this node's
+  // own disk first - and turned into what the first hop takes: int32 tokens, then int32 targets.
+  std::string windows_input(int S, int T, const std::string& desc, std::string& in) {
+    std::vector<std::string> lines; { std::istringstream ls(desc); std::string l; while (std::getline(ls, l)) if (!l.empty()) lines.push_back(l); }
+    if ((int)lines.size() != S) return "the data description has " + std::to_string(lines.size()) + " windows, expected " + std::to_string(S);
+    std::vector<std::string> win(S), errs(S); std::vector<std::thread> th; std::vector<char> ok(S, 0);
+    const data::LocalRead local = [this](const std::string& sh, size_t off, size_t len, std::string& out) { return read_data(sh, off, len, out); };
+    for (int b = 0; b < S; b++) th.emplace_back([&, b] { ok[b] = data::fetch_window(lines[b], local, win[b], errs[b]); });
+    for (auto& t : th) t.join();
+    const size_t rows = (size_t)S * T; in.assign(rows * 8, '\0');
+    for (int b = 0; b < S; b++) {
+      if (!ok[b]) return errs[b]; if (win[b].size() != (size_t)T + 1) return "a data window has " + std::to_string(win[b].size()) + " bytes, expected " + std::to_string(T + 1);
+      for (int t = 0; t < T; t++) { const int32_t x = (unsigned char)win[b][t], y = (unsigned char)win[b][t + 1]; memcpy(&in[((size_t)b * T + t) * 4], &x, 4); memcpy(&in[rows * 4 + ((size_t)b * T + t) * 4], &y, 4); }
+    }
+    return "";
   }
   std::string write_atomic(const std::string& p, const std::string& data) {
     { std::ofstream f(p + ".tmp", std::ios::binary); f.write(data.data(), data.size()); if (!f) return "disk write failed"; }
     sync_drop(p + ".tmp"); fs::rename(p + ".tmp", p);
     if (p.rfind(o_.dir, 0) == 0) note_written(data.size());   // the RAM directory is not on disk
+    return "";
+  }
+  std::string write_parts(const std::string& p, std::initializer_list<std::pair<const void*, size_t>> parts) {   // write_atomic for data that is not in one string (no copy is made to join it)
+    size_t total = 0; { std::ofstream f(p + ".tmp", std::ios::binary); for (auto& [d, n] : parts) { f.write((const char*)d, (std::streamsize)n); total += n; } if (!f) return "disk write failed"; }
+    sync_drop(p + ".tmp"); fs::rename(p + ".tmp", p);
+    if (p.rfind(o_.dir, 0) == 0) note_written(total);   // the RAM directory is not on disk
     return "";
   }
   void write_ver(const std::string& s, long v) { { std::ofstream f(path(s, ".ver.tmp")); f << v << "\n"; } fs::rename(path(s, ".ver.tmp"), path(s, ".ver")); }
@@ -681,6 +761,7 @@ class Worker {
     { std::lock_guard<std::mutex> lk(mu_);
       for (auto& sn : present_shards()) { long v = disk_version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }   // serving truth: the disk copies (the RAM training state is for the trainer: TVER)
       for (auto& [sn, st, v] : snap_list()) pl += sn + "@" + std::to_string(v) + " " + std::to_string(v) + "\n";   // published epochs: "shard@version"
+      for (auto& [dn, sz] : present_data()) pl += "data/" + dn + " " + std::to_string(sz) + "\n";   // chunks of the corpus: "data/name size"
       u = used(); }
     kvb = kv_bytes_.load();
     auto st = cache_.stats();
@@ -899,28 +980,29 @@ class Worker {
 
   // Stage the AdamW update of one shard (this node is its primary for the step): the new weights + optimizer state go to *.next
   // files here and, as one bundle, to every replica. Nothing becomes visible until TCOMMIT. `failed` lists replicas that did not take it.
-  // The AdamW update of one shard from a gradient: the new weights image and optimizer state. `grad_of(tensor, n)` returns that tensor's gradient (nullptr if
-  // there is none). ONE function for the primary and for every replica, so they cannot differ: AdamW is deterministic, so the same old state and the same
-  // gradient give the same new state, bit for bit. Callers hold tmu_ and mu_.
-  std::string update_shard(const Config& cf, const std::string& shard, long step, const AdamHyper& h, const std::function<const float*(const std::string&, size_t)>& grad_of, std::string& wimg, std::string& oimg) {
+  // The AdamW update of one shard from a gradient, staged next to the live files (*.next; nothing is visible until TCOMMIT). ONE function for the primary and for every
+  // replica, so they cannot differ: AdamW is deterministic, so the same old state and the same gradient give the same new state, bit for bit. The new state is computed IN
+  // PLACE (the weights in the loaded image, the moments in two vectors) and written straight from there, so it exists once in memory: 3x the shard's weights while it is
+  // staged (it used to be 6x: the image, the moments and a serialised copy of each). `grad_of(tensor, n)` returns that tensor's gradient (nullptr if there is none).
+  // Callers hold tmu_ and mu_.
+  std::string update_and_stage(const Config& cf, const std::string& shard, long want_ver, long step, const AdamHyper& h, const std::function<const float*(const std::string&, size_t)>& grad_of) {
     auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
     const size_t nf = shard_numel(cf, shard);
     WeightStore ws; try { ws.load(path(shard, ".bin")); } catch (std::exception& e) { return e.what(); }
     std::vector<float> m(nf, 0.f), v(nf, 0.f);
     if (fs::exists(path(shard, ".opt"))) {
-      long t0 = 0; if (!parse_opt(read_nocache(path(shard, ".opt")), nf, t0, m, v)) return "corrupt optimizer state";
+      long t0 = 0; if (!read_opt(path(shard, ".opt"), nf, t0, m, v)) return "corrupt optimizer state";
       if (t0 != step - 1) return "optimizer state is at step " + std::to_string(t0) + ", expected " + std::to_string(step - 1);
     }
     size_t off = 0;
     for (auto& sp : specs) { const size_t n = spec_numel(sp); const float* g = grad_of(sp.name, n); if (!g) return "no gradient for " + sp.name; adamw_tensor(ws.data(sp.name), g, &m[off], &v[off], n, h, adamw_decays(sp.name)); off += n; }
-    wimg.assign((const char*)ws.image(), ws.image_size()); oimg = make_opt(step, m, v); return "";
-  }
-  bool in_ram(const std::string& s) { std::lock_guard<std::mutex> lk(rmu_); return ramset_.count(s) > 0; }
-  std::string stage_files(const std::string& shard, long want_ver, long step, const std::string& wimg, const std::string& oimg) {   // next to the live files; nothing is visible until TCOMMIT
-    if (!in_ram(shard) && o_.disk_quota && used() + wimg.size() + oimg.size() > o_.disk_quota) return "quota exceeded (staging needs room for the new version next to the old)";
-    std::string err; if (!(err = write_atomic(path(shard, ".bin.next"), wimg)).empty() || !(err = write_atomic(path(shard, ".opt.next"), oimg)).empty()) return err;
+    if (!in_ram(shard) && o_.disk_quota && used() + ws.image_size() + 24 + 8 * nf > o_.disk_quota) return "quota exceeded (staging needs room for the new version next to the old)";
+    char hdr[24]; memcpy(hdr, "SWOPT001", 8); const uint64_t tt = (uint64_t)step, n64 = nf; memcpy(hdr + 8, &tt, 8); memcpy(hdr + 16, &n64, 8);   // (the layout of make_opt)
+    std::string err;
+    if (!(err = write_parts(path(shard, ".bin.next"), {{ws.image(), ws.image_size()}})).empty() || !(err = write_parts(path(shard, ".opt.next"), {{hdr, 24}, {m.data(), nf * 4}, {v.data(), nf * 4}})).empty()) return err;
     std::ofstream(path(shard, ".stg.next")) << want_ver << " " << step << "\n"; return "";
   }
+  bool in_ram(const std::string& s) { std::lock_guard<std::mutex> lk(rmu_); return ramset_.count(s) > 0; }
   // Stage the AdamW update of one shard (this node is its primary for the step). The replicas get the GRADIENT (1x the weights) instead of the new state (3x:
   // weights and both moments) and compute the same update themselves (TSTAGEGRAD); the sends start before the local update, so the two overlap. Nothing becomes
   // visible until TCOMMIT. `failed` lists replicas that did not take it (they are repaired afterwards).
@@ -935,9 +1017,8 @@ class Worker {
                              shard + "@" + std::to_string(want_ver) + " " + std::to_string(step) + " " + std::to_string(b[0]) + " " + std::to_string(b[1]) + " " + std::to_string(b[2]) + " " + std::to_string(b[3]) + " " + std::to_string(b[4]);
     std::vector<std::string> res(reps.size()); std::vector<std::thread> th;
     for (size_t i = 0; i < reps.size(); i++) th.emplace_back([&, i] { auto r = net::rpc(reps[i].first, reps[i].second, line, &gpay, 2000, 120000); if (!r.ok) res[i] = reps[i].first + ":" + std::to_string(reps[i].second) + "(" + r.line + ")"; });
-    { std::lock_guard<std::mutex> lk(mu_); std::string wimg, oimg;
-      err = update_shard(cf, shard, step, h, [&](const std::string& name, size_t n) -> const float* { auto it = tgrad_.find(name); return it != tgrad_.end() && it->second.size() == n ? it->second.data() : nullptr; }, wimg, oimg);
-      if (err.empty()) err = stage_files(shard, want_ver, step, wimg, oimg); }
+    { std::lock_guard<std::mutex> lk(mu_);
+      err = update_and_stage(cf, shard, want_ver, step, h, [&](const std::string& name, size_t n) -> const float* { auto it = tgrad_.find(name); return it != tgrad_.end() && it->second.size() == n ? it->second.data() : nullptr; }); }
     tl.unlock();
     for (auto& t : th) t.join();
     for (auto& r : res) if (!r.empty()) failed += (failed.empty() ? "" : " ") + r;
@@ -949,9 +1030,7 @@ class Worker {
     auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
     if (gpay.size() != shard_numel(cf, shard) * 4) return "the gradient has the wrong size";
     std::map<std::string, size_t> off; size_t o = 0; for (auto& sp : specs) { off[sp.name] = o; o += spec_numel(sp); }
-    std::string wimg, oimg;
-    err = update_shard(cf, shard, step, h, [&](const std::string& name, size_t) -> const float* { return (const float*)gpay.data() + off.at(name); }, wimg, oimg);
-    return err.empty() ? stage_files(shard, base, step, wimg, oimg) : err;
+    return update_and_stage(cf, shard, base, step, h, [&](const std::string& name, size_t) -> const float* { return (const float*)gpay.data() + off.at(name); });
   }
   std::string stage_receive(const std::string& shard, long base, long step, const std::string& bundle) {   // replica side of stage_update
     std::lock_guard<std::mutex> tl(tmu_);
@@ -1000,7 +1079,7 @@ class Worker {
       std::string pk, why; unsigned long seq; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; }
       if (pk.empty() ? seq == 0 : !leases_.check(pk, req_lease, why)) return reply("ERR forbidden: " + (pk.empty() ? std::string("this node has not heard from its swarm yet") : why));
     }
-    if (cmd.size() > 1 && cmd[0] == 'T' && cmd != "TVER" && cmd != "TINFO" && cmd != "TSNAPS") last_train_ = now_s();   // training is going on
+    if (cmd.size() > 1 && cmd[0] == 'T' && cmd != "TVER" && cmd != "TINFO" && cmd != "TSNAPS" && cmd != "TDPUT") { last_train_ = now_s(); trim_needed_ = true; }   // training is going on
     if (cmd == "VOTE") {   // VOTE <term> <candidate> <candidate's state version>
       const unsigned long t = strtoul(shard.c_str(), nullptr, 10); std::string cand; unsigned long cseq = 0; is >> cand >> cseq;
       std::lock_guard<std::mutex> lk(lmu_);
@@ -1037,6 +1116,17 @@ class Worker {
       return reply("OK " + std::to_string(version(shard)), o.empty() ? w : make_bundle(w, o));
     }
     if (cmd == "PUT") { long v; is >> v; return status(store(shard, v, payload), std::to_string(v)); }
+    if (cmd == "TDPUT") { std::string hash; is >> hash; const std::string err = store_data(shard, hash, payload); return err.empty() ? reply("OK " + std::to_string(payload.size())) : reply("ERR " + err); }   // TDPUT <name> <hash> + the bytes: a chunk of the corpus (the owner's: the lease, like every T* command)
+    if (cmd == "DGET") { size_t off = 0, len = 0; is >> off >> len; std::string out; return read_data(shard, off, len, out) ? reply("OK", out) : reply("ERR no such range of " + shard); }   // DGET <name> <offset> <length>: a range of a chunk (anybody may read, like GET)
+    if (cmd == "DFETCH") {   // DFETCH <name> <host> <port> <size> <hash>: the leader orders a copy of a chunk from another node
+      std::string h, hash; int p = 0; size_t size = 0; is >> h >> p >> size >> hash;
+      if (!data::valid_name(shard) || size == 0 || size > (64u << 20) || hash.size() != 32) return reply("ERR bad request");
+      { std::error_code ec; if (fs::exists(data_file(shard), ec) && fs::file_size(data_file(shard), ec) == size) return reply("OK have"); }
+      auto r = net::rpc(h, p, "DGET " + shard + " 0 " + std::to_string(size), nullptr, 2000, 120000);
+      if (!r.ok || r.payload.size() != size) return reply("ERR fetch of " + shard + " from " + h + ":" + std::to_string(p) + " failed: " + r.line.substr(0, 80));
+      const std::string err = store_data(shard, hash, r.payload); return err.empty() ? reply("OK") : reply("ERR " + err);
+    }
+    if (cmd == "DDROP") { if (!data::valid_name(shard)) return reply("ERR bad data name"); std::error_code ec; fs::remove(data_file(shard), ec); return reply("OK"); }
     if (cmd == "FETCH") {
       std::string h; int p; is >> h >> p;
       auto r = net::rpc(h, p, "GET " + shard, nullptr, 2000, 120000);
@@ -1074,6 +1164,14 @@ class Worker {
       Config cf; cf.vocab = atoi(shard.c_str()); long rid = 0; int g = 0, h = 0, m = 0, S = 0, T = 0; unsigned sb = 0; std::string specs, rest;
       is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
       std::string out, err; try { err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, req_lease, specs, rest, payload, out); } catch (std::exception& e) { err = e.what(); }
+      if (!err.empty() && err[0] != '@') err = "@" + o_.name + ": " + err;
+      return err.empty() ? reply("OK", out) : reply("ERR " + err);
+    }
+    if (cmd == "TCHAIND") {   // TCHAIND <the TCHAIN arguments>: the same, but the payload only DESCRIBES the windows (one line per sequence) and this node fetches their bytes from the holders of the data shards
+      Config cf; cf.vocab = atoi(shard.c_str()); long rid = 0; int g = 0, h = 0, m = 0, S = 0, T = 0; unsigned sb = 0; std::string specs, rest;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
+      std::string in, out, err;
+      try { if (S < 1 || T < 1 || T > cf.ctx) err = "bad batch shape"; else err = windows_input(S, T, payload, in); if (err.empty()) err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, req_lease, specs, rest, in, out); } catch (std::exception& e) { err = e.what(); }
       if (!err.empty() && err[0] != '@') err = "@" + o_.name + ": " + err;
       return err.empty() ? reply("OK", out) : reply("ERR " + err);
     }

@@ -3,6 +3,11 @@
 This document is the "why and how well" companion to the [README](../README.md) (which is about setting things up).
 
 ## Goal
+**One swarm, one model** (the user's imperative). There is exactly one swarm, and its nodes share a single model that keeps training; parallel swarms and parallel models would only eat each other's
+resources, so nothing manages several: no swarm names, no choosing between swarms, no `--new NAME`, and a second swarm is refused. A node belongs to the one swarm and there is nothing to choose between. What the
+swarm keeps is an *identity* (a random ID, so that a node's directory never joins a different swarm by mistake and a restarted leader recognises its own), not a name to choose by. Mixture of experts, later,
+is inside this rule: the experts are parts of the one network, trained together, one mind - never separate models.
+
 Thousands of machines, each with terabytes of disk, cooperating on ONE giant model over LAN or internet - **training and
 inference both distributed**, the model able to grow by adding nodes. It does not have to be fast; it has to scale, survive
 nodes coming and going, and be able to train itself.
@@ -12,7 +17,7 @@ nodes coming and going, and be able to train itself.
   of its own. It heartbeats its shard inventory and tier statistics once a second, copies shards peer to peer, executes layers, shows the dashboard and answers the API (a gateway to the
   current leader), and can take the master role. (`swarmllm worker` is the same program as `swarmllm node`; a dedicated `swarmllm master` runs the master role alone.)
 - **Master** (the leader: a *role*, one at a time, taken by a node - see "Without a central master"): registry, shard placement, self-healing, pipeline routing, public HTTP API, dashboard,
-  fair-use accounting. It holds no weights. Its state is one small file (`master.txt`: model config, replication factor, seed, which shards exist, swarm name, the owner's public key, the budget
+  fair-use accounting. It holds no weights. Its state is one small file (`master.txt`: model config, replication factor, seed, which shards exist, the owner's public key, the budget
   policy, which key each node ID is bound to), a copy of which every node keeps; node membership is rebuilt from heartbeats.
 - **Shard** = unit of storage, replication and compute: one transformer layer (`l<i>`), the embeddings (`emb`) or the output head
   (`head`). On disk a shard is one self-describing file (header, tensor table, page-aligned fp32 tensors) plus a version.
@@ -68,7 +73,7 @@ partial gradients are added in group order (`TGRADGET` / `TGRADADD`). That order
 `swarmllm train --dp-groups G` computes it on one machine, so the distributed result stays bit-identical to a single-process reference (a different sum
 order than plain training, hence different last bits from `--dp 1`). The norm, stage and commit phases run on all workers at once (stage calls must not hold
 a worker's training lock while they send to replicas: two primaries that replicate each other's shards would deadlock). What remains: the trainer is a
-*central coordinator* that holds the data and samples the batch (activations no longer pass through it: **chained steps**, below), every step ships
+*central coordinator* that samples the batch (activations no longer pass through it: **chained steps**, below - and with the corpus in the swarm it need not hold the text either: "The corpus lives in the swarm"), every step ships
 each shard's *gradient* (1x the weights) to every replica, which runs the same deterministic AdamW update itself - it used to ship the complete new state
 (weights plus both moments, 3x), and both the primary and the replicas now call one function, so they cannot differ (`TSTAGEGRAD`) - and everything has been run with all processes on one machine on models up to 4.9M parameters. Making
 the claim stronger still means running it on real machines and a model that does not fit one machine. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
@@ -304,9 +309,10 @@ seeing a higher term, and no two leaders may ever both accept a write (fencing b
 - **Fencing**: every master-to-worker command is prefixed `@term`; a worker refuses a term older than the leader it follows. A master that sees a
   newer term in a heartbeat, or a `DEPOSE`, exits. A restarted master first looks for a live leader (beacon, then the peers it saved) and exits if
   there is one. A leader that sees fewer than half of its electable nodes alive issues no repair commands (it may be the isolated one).
-- **Discovery**: the leader multicasts/broadcasts `SWARMLLM1 <swarm id> <name> <term> <control> <http>` every 2 s. A worker without `--master`
-  joins the swarm it hears (only its recorded swarm if its directory has one); `ctl`, `push`, `pull`, `dtrain` and `swarmllm leader` use it too.
-  Swarms are told apart by a random swarm ID made at `cluster-init`.
+- **Discovery**: the leader multicasts/broadcasts `SWARMLLM2 <swarm id> <term> <control> <http>` every 2 s. A worker without `--master`
+  joins the swarm it hears; `ctl`, `push`, `pull`, `dtrain` and `swarmllm leader` use it too. There is ONE swarm: a node that hears two announcing (a forgotten test swarm) refuses to choose and says so, `--new`
+  refuses to create a swarm where one announces itself, a node directory remembers the swarm it first joined and will not join another (a foreign leader would overwrite its shards), and a restarted master
+  recognises its own swarm by the random ID made at creation. A node waits the whole announcement period (2 s) before deciding, so that a second swarm is heard; clients that only look for the leader take the first answer.
 - **Built since**: trainer commands carry the term (a trainer that outlived a failover is refused and stops with a message; running it again resumes), and
   **gateways** (option B): `swarmllm gateway` and `worker --api-port` forward every connection to the current leader at the TCP level (streaming works, `/admin/`
   is refused by default), so clients keep one address across failovers (`tests/election_demo.sh`).
@@ -322,10 +328,10 @@ seeing a higher term, and no two leaders may ever both accept a write (fencing b
 The principle (the user's): there is no difference between "worker nodes" and "the master". One executable, and every node is the same: it stores shards and computes, it can take
 the master role, it shows the dashboard and it answers the API, so every node can be used to use the model. Built:
 - **The master is a role.** Any eligible node can be elected leader and runs the master as a child of itself (`/proc/self/exe master --child`); there is no master machine.
-- **The first node creates the swarm.** `swarmllm node --new NAME --d .. --layers ..` (the model flags of `cluster-init`) finds no swarm on the network, writes the swarm's state into its
+- **The first node creates the swarm.** `swarmllm node --new --d .. --layers ..` (the model flags of `cluster-init`) finds no swarm on the network, writes the swarm's state into its
   own directory and starts the master role at term 1, then takes part as a worker like any other. Every other node is `swarmllm node --disk .. --ram .. --threads ..` and finds the swarm
   by itself. No `cluster-init`, no `master` command (both remain for a dedicated coordinator). A random pause and a second look before creating keep two nodes started together from
-  both creating a swarm; start the first one alone to be sure.
+  both creating the swarm: the second one finds the first one's announcement and is refused - there is only one swarm; start the first one alone to be sure.
 - **A node that holds a swarm's state resumes it.** Every node keeps the replicated state; one that finds nobody leading takes over after the usual silence (an election of one). After
   everything was stopped, any one node brings the swarm back and the others rejoin (`tests/node_demo.sh`).
 - **Every node shows the dashboard and answers the API**: a gateway to the current leader on every node (on a free port the node remembers in its data directory, listening where the node
@@ -401,6 +407,41 @@ Overwriting weights over and over wears SSDs, so the working state of training b
 - Never written to disk, today or later: activations, gradients, KV caches. Other levers: larger batches (fewer optimizer steps per token),
   8-bit or bf16 optimizer moments, adapter-only fine-tuning (only megabytes change).
 
+## Space: what is stored, what it costs, what could be saved
+**Formats.** Everything that is big is binary. A shard's `.bin` is a small binary header (`TINYLLM1`, a tensor table) followed by the tensors as raw little-endian float32, each page-aligned (4.04 bytes per parameter for the toy models, 4.00 at scale); `.opt` is `SWOPT001`, a step number and the two Adam moments as raw
+float32 (8 bytes per parameter); a corpus chunk is the raw bytes of the text. Only bookkeeping is text (`.ver`, `master.txt`, `cluster.txt`: a few hundred bytes).
+
+**Compression does not pay.** Measured on the trained enwik8 weights (10.9M parameters), the demo model, randomly initialised weights of the enwik8 shape and the Adam moments after 40 steps: run-length encoding makes the files *bigger* (100.6%: a trained float almost never repeats - 0.1% of the values are exactly
+zero - and there are no runs); xz, bz2 and zstd -19 reach 92-95%; moving the four bytes of every float into separate planes first and then compressing reaches 83-85%; and the Shannon entropy of the byte planes says that no byte-wise lossless coder can beat 83.4%: the three low bytes of a float (the mantissa) are
+pure noise (8.0 bits per byte), only the sign-and-exponent byte has structure (2.7 bits). So the best case is a saving of 15-17% for a decode step on every load and the loss of page-aligned tensors that are read as they are. The zeros that do exist (fresh Adam moments, the zero projections of a grown
+block) are transient. The real savings are not in how the numbers are written but in *which* numbers are kept (below).
+
+**What a parameter costs.** W is the weights of a shard: 4 bytes per parameter.
+
+| | disk, per replica | RAM, per replica |
+|---|---|---|
+| serving | W | the shards in use, cached whole (bounded by `--ram`), plus the KV caches of the sessions |
+| a training run (RAM mode) | the live copy 3W (weights and both moments) plus the two newest snapshot sets (3W each; the newest is a hard link to the live copy): about 7W in the middle of a run | `/dev/shm` 3W (6W for the moment an update is staged next to the live state), plus in the process: the gradients (W), a micro-batch's activations and the update being staged (3W) |
+| after a run | 3W: the weights and the moments, nothing else | nothing: the process gives its memory back |
+
+Every shard exists R times. Measured (3 nodes, R = 2, the enwik8 shape: 10.9M parameters, 14 MB of weights per shard copy, 28 MB of weights on each node; batch 8 x 256): 3.0 x the weights on disk after a run and nothing in `/dev/shm`; `/dev/shm` 3.0 x during a run.
+
+**What was wasteful and is fixed** (found by measuring a node's memory in every state):
+- *Memory that never came back.* glibc gives every thread its own arena and keeps what a step freed; `malloc_trim` cannot return the top of such an arena. An idle node whose shards are 28 MB kept ~200 MB resident for ever (the allocator's statistics: 0.7 MB in use, 155-294 MB free but held). Now the worker uses one
+  arena and trims after ten quiet seconds: an idle node is back to its 6 MB. (`mallopt(M_MMAP_THRESHOLD, 1 MB)`, the other way to get memory back, cost 15% of the training speed - fresh multi-megabyte buffers are page-faulted on every step - and was rejected; the single arena costs nothing measurable: training
+  1,569-1,599 tok/s against 1,507-1,646 with glibc's defaults on a machine whose run-to-run noise is +-10%, 8 concurrent clients 836-873 tok/s against 844-893.)
+- *Copies of the update.* Staging an update built the new weights image, the new moments and a serialised copy of each: 6x the shard before a byte was written. The new state is now computed in place and written straight to the `.next` files (the same bytes: every test that compares weights bit for bit still passes).
+- *Weights nobody can ask for.* The weights cached for a published version stayed in memory after its snapshot set was deleted, so every version that was ever served stayed resident until the quota filled. The cache entry goes with the set.
+- Peak process memory of a training node, measured: 346-396 MB before (13x the weights on the node), 137-159 MB now (5x).
+
+**What could still be saved, and what each costs** (not built; most of these change what "the model" is or how a failure is survived, so they are decisions):
+1. *Older snapshot sets as weights only* (-2W per replica during a run, safe): serving a published version needs its weights, only the newest set must carry the moments for a restore.
+2. *Commit in place* (RAM 6W -> 4W while staging, exact): stage only the gradient (W), apply the AdamW update to the tmpfs state at commit. The protocol's safety is unchanged (an update that has not been committed everywhere is simply never applied) but the commit phase becomes compute.
+3. *The moments on one replica only* (R x 3W -> (R+2)W per shard, -33% at R = 2): if that node dies, Adam restarts from zero moments for that shard - a hiccup, no longer a bit-exact resume.
+4. *bf16 serving copies* (W -> W/2 on disk and in RAM for serving): the served model becomes the bf16 rounding of the trained one - deterministic and identical on every node, but not the fp32 model whose bits the tests compare.
+5. *bf16 or 8-bit moments* (-1W to -1.5W per replica of training state): changes the optimizer; the single-process reference would have to round the same way to stay comparable.
+6. *Erasure coding* of rarely read shards (R = 2 -> ~1.4x): worth its repair complexity only at scale.
+
 ## Growing the model as resources arrive
 **Status**: built for depth and MLP width - on a model directory, on a training checkpoint, on a running swarm (`ctl grow`) and automatically by a standing run (`dtrain --steps 0 --grow`); design for the
 rest (heads, experts, `d_model`, context, blocks in the middle).
@@ -473,8 +514,38 @@ of about 20, or the loss plateaus while resources are idle), and add expert laye
 `/status` facts it already has (usable capacity against model size, idle nodes, loss history); it becomes a new architecture epoch.
 
 Growing from scratch also needs **data that arrives continuously**: the corpus has to live in the swarm as replicated shards like the weights
-(a data shard is just another shard), and every training worker has to sample from it deterministically (the batch is already a pure function of
-seed and step).
+(built: "The corpus lives in the swarm"), and the batch is a pure function of seed and step, so every worker can reproduce it.
+
+## The corpus lives in the swarm
+**Status**: built, version 1 (`swarmllm data add|list|cat|clear`, `dtrain` without `--data`; `tests/data_demo.sh`, `tests/test_data.cpp`). Not built: see the end of this section.
+
+Until now the trainer read the corpus from its own disk and sent the tokens of every step down the pipeline. At the scale this project aims at - terabytes of text on the swarm's own disks, a trainer that may be any machine, a corpus that keeps growing - the text has to live where the
+disks are, be replicated and repaired like the weights, and be read where it is needed. That is what "the data fetched by the first hop instead of sent by the trainer" (roadmap, item 1) means.
+
+- **Data shards.** The corpus is a sequence of bytes cut into immutable **chunks** named `d000000`, `d000001`, ... (4 MB by default, `data add --chunk`). The leader's replicated state holds the **manifest**: the chunks in corpus order, each with its size and a content hash (the first 128 bits
+  of SHA-512); the corpus is their concatenation. A chunk is not a shard of the model: it has its own names (only `d` and digits: they become file names), its own files (`<dir>/data/<name>.dat`), its own commands and its own repair, which share the machinery of the model's shards
+  (the heartbeat inventory - `data/<name> <size>` lines -, term fencing, quotas, the idea of placement).
+- **Ingest** (`data add PATH...`, the owner's). The files (a directory: its files in name order) are read as one byte sequence with a newline between files - exactly what `train --data DIRECTORY` reads - and cut into chunks. For every chunk the tool asks the leader where to put it
+  (`/admin/data/place`: a fresh name, and the live node whose quota holds the least of the corpus so far and has room: the first copies spread), stores it there (`TDPUT name hash` + the bytes, carrying the owner's lease; the node checks the hash and its quota) and commits the chunks in batches of 16
+  (`/admin/data/commit`), so an interrupted add leaves a corpus that ends at a chunk. A second `data add` appends (with a newline in front). `data clear` empties the manifest.
+- **Repair.** Every second the leader compares the manifest with what the nodes report. A chunk with fewer than R live copies gets one more: the target is told `DFETCH name host port size hash`, pulls the bytes from a holder (`DGET`), checks the hash and its quota and stores it; a chunk with more than R copies
+  loses the one on the fullest node (`DDROP`); a chunk nobody listed - an add that never finished, a cleared corpus - is dropped after a grace period (ten minutes). Repair of chunks does not wait for training: it reads files that training does not touch. At most 64 repair actions per pass keep the
+  leader responsive when a node with thousands of chunks dies. Chunks count against a node's disk quota and its write budget.
+- **Reading.** `DGET name offset length` returns a range of a chunk (open like `GET`; anyone who can reach a worker can read the corpus, as they can read the weights). `GET /data/manifest` and `POST /data/holders` (read-only, no signature, also through a node's gateway) give a trainer the layout
+  and the live holders of the chunks one step needs. `data cat` reads the whole corpus back and checks every chunk against its hash.
+- **Training without the text.** A step's windows are a pure function of (seed, step, length of the corpus): `sample_starts`, the function single-process `train` uses, now separated from the reading of the bytes. The trainer cuts each window (T+1 bytes from a random offset) into segments of chunks - a window
+  may straddle a boundary -, asks the leader who holds them and sends the first hop a *description* instead of tokens: `TCHAIND`, the arguments of `TCHAIN`, and one line per sequence, `chunk/offset/length/host:port,host:port` per segment. The first hop reads from its own disk if it has the chunk, otherwise
+  from the holders in turn (all sequences in parallel), builds the very tokens and targets the trainer used to send and goes on as in `TCHAIN` (the lease and the term travel as for every chained step). A holder that does not answer costs a fallback to the next copy; if none answers the step fails
+  and is redone with fresh holders. So the trainer holds no text and its traffic does not grow with the batch's text; `--no-chain` makes the trainer fetch the bytes itself, the same code.
+- **Exactness.** The corpus the first hop assembles is the corpus `train` would read, so the weights are bit-identical to single-process training. Checked (`tests/data_demo.sh`) with 100 chunks of 2 KB (windows straddle boundaries), with the files moved away from the trainer, with a run that starts on the swarm's corpus
+  and goes on with `--data` (identical to ONE single-process run), with a node that holds chunks killed mid-run (the step is redone, the weights identical, the lost copies made again), and with a file added and read back byte for byte. `tests/test_data.cpp` cuts 12,000 random windows out of random
+  chunkings (chunks of 1 to 300 bytes: two thirds of the windows straddle a boundary) and compares them to the corpus, and checks that the window descriptions survive the trip to a worker.
+- **Health.** `/status` has a `data` block (chunks, bytes, the fewest copies of any chunk, chunks being copied, chunks with no live copy, unlisted chunks); `ctl status` prints a DATA line and the dashboard a tile. A corpus that is not fully replicated makes the swarm *yellow* - it can still serve; a chunk with
+  no live copy stops training that draws a window from it until a node that holds it returns.
+- **A growing corpus.** `data add` while a standing run goes on: the run looks at the manifest at its next publish (`--rescan`) and draws later windows from all of it. Earlier steps are not redrawn, so such a run is not comparable to one single-process `train` over the final corpus - the same as with a corpus directory.
+- **Not built.** No erasure coding for cold data, no scrubbing of chunks at rest (a damaged chunk is caught when it is copied or read by `data cat`, not when it sits), no rebalancing of old chunks onto a node that joins, no placement by failure domain; no removal of single chunks (`clear` empties everything), no deduplication, no streaming ingest from
+  remote sources (the files must be readable by the machine that runs `data add`, which also carries every byte once); chunks are readable by anyone who can reach a worker's port and are not encrypted (see "Privileges and identities"); the sampler draws uniformly over bytes, with no weighting of sources and no
+  accounting of epochs; the trainer fetches the manifest as one JSON document (hundreds of thousands of chunks need a paged or cached form); the other half of the roadmap item - asynchronous training for slow links, which gives up bit-exactness - is not started.
 
 ## Privileges and identities
 **Status**: built, version 1; what is not done is listed at the end of this section.
@@ -576,9 +647,9 @@ Built so far (each with a test): vectorized training kernels, resumable training
 serving the model at published versions while it trains, micro-batch pipelining, data parallelism and worker-to-worker activations, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
 running swarm, **one kind of node** (any node creates, joins or leads a swarm, shows the dashboard and answers the API; `ask` / `chat`), the pieces of a swarm that trains itself: a trainer that survives
 a change of leader, every published snapshot also made the live copy (hard links), standing runs (`--steps 0`: constant learning rate, a corpus directory, patience, clean stop), and **privileges and fair use**
-(version 1: an owner key with signed requests and leases, node keys bound to IDs, node tokens, token budgets that add up to less than the compute, 429 with `Retry-After`, connection and body limits). Next, roughly in the order they pay off:
+(version 1: an owner key with signed requests and leases, node keys bound to IDs, node tokens, token budgets that add up to less than the compute, 429 with `Retry-After`, connection and body limits), and the corpus in the swarm (replicated chunks, fetched by the first hop). Next, roughly in the order they pay off:
 0. **Autopilot** is complete as a mechanism: a standing run (`dtrain --steps 0 --grow`) trains for ever, survives a change of leader and the reboot of most workers, publishes every snapshot as the live version, picks up new corpus files and grows the model by a block whenever the disks have room (`tests/autogrow_demo.sh`). What it does not do yet: choose *what* to grow (depth only; a wider MLP or more heads are other policies), grow in the middle of the stack, or weigh the compute cost of a deeper model against the capacity it adds.
-1. Distributed training that scales further: the data (not only the activations) fetched by the first hop instead of sent by the trainer, asynchronous variants for slow links.
+1. Distributed training that scales further. **Done**: the data (not only the activations) fetched by the first hop instead of sent by the trainer - the corpus lives in the swarm (`data add`, `dtrain` without `--data`). **Still open**: asynchronous or stale-tolerant variants for slow links (local SGD, DiLoCo-style: they give up bit-exact reproducibility), and the corpus' own scale-out (paged manifest, erasure-coded cold chunks).
 2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); fair use, version 2: contribution measured by *verified* work and storage instead of declared threads, audits, per-machine and per-subnet limits, a training reserve the workers enforce
    by giving training steps priority, replicated balances.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.

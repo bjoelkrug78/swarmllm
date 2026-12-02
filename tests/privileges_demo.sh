@@ -6,7 +6,7 @@
 #   workers refuse training and push commands without the owner's lease (raw TCP, so no tool of ours is in between), and accept a valid one;
 #   `dtrain` and `push` need the key (clear messages without it or with the wrong one) and WITH it distributed training is bit-identical to single-process training.
 export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47315}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_privileges}; NAME=priv-test
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_privileges}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/nohome"
@@ -36,7 +36,7 @@ raw() {  # raw HOST PORT 'line': one command to a worker over a plain TCP connec
 }
 
 echo "== a swarm of three nodes, created by one command; the owner key is made with it"
-node 1 --new $NAME $DIMS --replication 2; P1=$(port 1); node 2; node 3
+node 1 --new $DIMS --replication 2; P1=$(port 1); node 2; node 3
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$P1 health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$P1 health)" = green ] && ok "green with 3 nodes" || { bad "not green"; exit 1; }
 [ -f $OWNERKEY ] && [ "$(stat -c %a $OWNERKEY)" = 600 ] && ok "the owner key is in $OWNERKEY (mode 600); $(grep -m1 'owner key written' $D/n1.log | cut -c1-60)..." || bad "no owner key file"

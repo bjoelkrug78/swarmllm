@@ -46,10 +46,17 @@ inline std::string corpus_signature(const std::string& path) {
 
 // The B training windows (T+1 bytes each) of optimizer step `step`, drawn from data[0, ntr). A pure function of
 // (seed, step): a run can be resumed at any step, and a failed step can be redone, with exactly the same data.
-inline std::vector<std::vector<int>> sample_batch(const std::string& data, size_t ntr, int T, int B, uint64_t seed, int step) {
+// Where the B windows of a step start (offsets into the corpus). Split from the reading so that a corpus that is not in this process's memory - the swarm's data shards -
+// is sampled in exactly the same places.
+inline std::vector<size_t> sample_starts(size_t ntr, int T, int B, uint64_t seed, int step) {
   std::mt19937_64 rng(seed * 1000003ull + (uint64_t)step);
+  std::vector<size_t> st(B); for (int b = 0; b < B; b++) st[b] = rng() % (ntr - T - 1);
+  return st;
+}
+inline std::vector<std::vector<int>> sample_batch(const std::string& data, size_t ntr, int T, int B, uint64_t seed, int step) {
+  const auto st = sample_starts(ntr, T, B, seed, step);
   std::vector<std::vector<int>> batch(B, std::vector<int>(T + 1));
-  for (int b = 0; b < B; b++) { size_t st = rng() % (ntr - T - 1); for (int i = 0; i <= T; i++) batch[b][i] = (unsigned char)data[st + i]; }
+  for (int b = 0; b < B; b++) for (int i = 0; i <= T; i++) batch[b][i] = (unsigned char)data[st[b] + i];
   return batch;
 }
 

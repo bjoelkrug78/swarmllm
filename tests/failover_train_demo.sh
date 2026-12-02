@@ -22,7 +22,7 @@ $T init $D/ref --nodes 1 $DIMS --seed 1 > /dev/null; $T train $D/ref --data $D/c
 $T serve $D/ref --port 18081 > $D/ref.serve.log 2>&1 & PIDS="$PIDS $!"
 
 echo "== a dedicated master and 4 workers that find it on the network"
-$T cluster-init --dir "$D/master" $DIMS --replication 2 --seed 1 --cluster-name failover-train > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T cluster-init --dir "$D/master" $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
 for i in 1 2 3 4; do $T worker --dir "$D/w$i" --disk 1G --ram 256M --threads 2 > "$D/w$i.log" 2>&1 & PIDS="$PIDS $!"; done
 wait_green $M 60 && ok "green, leader at term $(term)" || { bad "cluster not green"; exit 1; }

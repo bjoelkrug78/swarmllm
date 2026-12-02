@@ -29,6 +29,7 @@
 #include "auth.hpp"
 #include "budget.hpp"
 #include "crypto.hpp"
+#include "data.hpp"
 #include "shards.hpp"
 
 namespace swarm {
@@ -36,16 +37,16 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
-              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; std::string pk; double bench = 1, avail = 1; long first_wall = 0; };  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
+              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; std::string pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; };   // data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
   explicit Master(const std::string& dir) : dir_(dir) { load(); started_ = now(); }
   // owner_pk_hex: the public key of the swarm's owner (see auth.hpp); "" = an open swarm that has no owner (anyone who can reach it may train, push, administer).
-  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& name = "swarm", const std::string& owner_pk_hex = "") {
+  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& owner_pk_hex = "") {
     std::filesystem::create_directories(dir);
-    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.name_ = name; m.swarm_id_ = net::random_id(); m.owner_pk_ = owner_pk_hex;
+    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.swarm_id_ = net::random_id(); m.owner_pk_ = owner_pk_hex;
     for (auto& s : shard_names(c)) m.sh[s];
     m.save();
   }
@@ -77,17 +78,21 @@ class Master {
     { const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = "127.0.0.1"; ctl_adv_ = http_adv_ = adv; }
     { std::lock_guard<std::mutex> lk(mu_); save(); }   // records this term; the state version (seq) moves on
     if (!announce_file_.empty()) { std::ofstream(announce_file_ + ".tmp") << port_ << ' ' << http_port_ << "\n"; std::filesystem::rename(announce_file_ + ".tmp", announce_file_); }
-    std::thread([this] { beacon::announce([this] { return beacon::Info{swarm_id_, name_, ctl_adv_, http_adv_, port_, http_port_, term_}; }, [] { return true; }); }).detach();
+    std::thread([this] { beacon::announce([this] { return beacon::Info{swarm_id_, ctl_adv_, http_adv_, port_, http_port_, term_}; }, [] { return true; }); }).detach();
     accept_loop(cf, [this](int fd) { handle_ctl(fd); });
     for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); try { pass(); } catch (std::exception& e) { fprintf(stderr, "[master] pass error: %s\n", e.what()); } }
   }
 
  private:
   Master() = default;
-  std::string dir_, name_ = "swarm", host_; int R = 2, port_ = 0, http_port_ = 0; uint64_t seed = 1; double started_ = 0;
+  std::string dir_, host_; int R = 2, port_ = 0, http_port_ = 0; uint64_t seed = 1; double started_ = 0;
   std::string owner_pk_;   // hex public key of the swarm's owner; "" = open swarm. Part of the replicated state: every node can check the owner's signatures.
   std::string swarm_id_, ctl_adv_, http_adv_, announce_file_, state_blob_; unsigned long term_ = 0, seq_ = 0; bool quorum_ = true;
   std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
+  // ---- the corpus: data shards (src/data.hpp, docs/DESIGN.md "The corpus lives in the swarm") ----
+  std::vector<data::Shard> data_; std::unordered_map<std::string, size_t> data_size_; long next_data_ = 0; std::map<std::string, double> orphan_seen_;   // data_: the manifest, in corpus order (part of the replicated state); orphan_seen_: chunks nobody asked for, and since when
+  struct DataStats { size_t shards = 0, bytes = 0, under = 0, lost = 0, orphans = 0; int min_copies = 0; } dstats_;
+  static double orphan_grace_s() { static const double v = [] { const char* e = getenv("SWARMLLM_DATA_ORPHAN_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 600.0; }(); return v; }
   // ---- continuous batching state (see infer_step_batched) ----
   struct BReq { Session* s; const std::vector<int>* win; int pos; std::vector<float>* logits; std::mutex m; std::condition_variable cv; bool done = false, ok = false;
                 BReq(Session* s_, const std::vector<int>* w, int p, std::vector<float>* l) : s(s_), win(w), pos(p), logits(l) {} };
@@ -130,11 +135,12 @@ class Master {
   void save() {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
-      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\nname " << name_ << "\n";
+      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       f << "budget " << policy_.line() << "\n";
+      f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
     std::filesystem::rename(tmp, dir_ + "/master.txt");
@@ -145,15 +151,18 @@ class Master {
     std::string k;
     while (f >> k) {
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
-      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") f >> name_;
+      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
       else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
       else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; std::string rest; std::getline(f, rest); std::istringstream rs(rest); long fw = 0; double av = 1; if (rs >> fw >> av) known_[a] = {fw, av}; }
       else if (k == "bind") { std::string a, b; f >> a >> b; bound_pk_[a] = b; }
+      else if (k == "next_data") f >> next_data_;
+      else if (k == "data") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) data_.push_back(d); }
       else if (k == "budget") { std::string rest; std::getline(f, rest); BudgetPolicy q; if (q.parse(rest)) { q.clamp(); policy_ = q; } }
       else if (k == "grown") { std::string n; uint64_t gs = 0; long os = -1; f >> n >> gs >> os; Sh& g = sh[n]; g.zero = true; g.gseed = gs; g.ostep = os; }
       else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
     }
     if (swarm_id_.empty()) swarm_id_ = net::random_id();
+    for (auto& d : data_) data_size_[d.name] = d.size;
     std::ifstream g(dir_ + "/master.txt"); state_blob_.assign(std::istreambuf_iterator<char>(g), {});
   }
 
@@ -183,10 +192,11 @@ class Master {
         if (b != bound_pk_.end() && b->second != pk) { static double lw = 0; if (now() - lw > 10) { log("refused a node claiming the identity '%s' with another key (an owner can reset it: ctl unbind)", net::disp(name).c_str()); lw = now(); } net::send_msg(c, "ERR identity: node '" + name + "' is bound to another key"); return; }
         if (b == bound_pk_.end()) { bound_pk_[name] = pk; dirty_ = true; }
       }
-      Node& n = nodes[name]; n.name = name; n.pk = pk; n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.shards.clear(); n.sets.clear();
+      Node& n = nodes[name]; n.name = name; n.pk = pk; n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
+        if (s.rfind("data/", 0) == 0) { if (data::valid_name(s.substr(5))) n.data[s.substr(5)] = (size_t)v; continue; }   // "data/name size": a chunk of the corpus
         if (const auto at = s.find('@'); at != std::string::npos) { n.sets[s.substr(0, at)].insert(v); continue; }   // "shard@version": a published snapshot set, not the live copy
         auto it = sh.find(s); if (it == sh.end()) continue;
         n.shards[s] = v; if (!it->second.created) { it->second.created = true; dirty_ = true; }
@@ -203,9 +213,10 @@ class Master {
   }
 
   struct Act { std::string kind, shard, target, source; };
+  struct DAct { std::string kind, name, target, source; size_t size = 0; std::string hash; };   // DFETCH (copy a chunk of the corpus from `source` to `target`) / DDROP
 
   void pass() {
-    std::vector<Act> acts; Config c; uint64_t sd;
+    std::vector<Act> acts; std::vector<DAct> dacts; Config c; uint64_t sd;
     if (training_ && now() - training_beat_.load() > trainer_silence_s()) { training_ = false; log("TRAINING mode off: the trainer has been silent for %d s (the disk copies are the served model again)", trainer_silence_s()); }   // a trainer that died must not leave the swarm in training mode
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
       for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) / 21600.0; }   // availability: a six-hour moving average of "was there"
@@ -236,14 +247,36 @@ class Master {
           Node* w = *std::min_element(fresh.begin(), fresh.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
           acts.push_back({"DROP", shard, w->name, ""});
         } else if (!stale.empty()) acts.push_back({"DROP", shard, stale[0]->name, ""});
-      } }
+      }
+      // The corpus: every chunk of the manifest should be on R live nodes. A chunk never changes, so a copy of the right size is a good copy. (Repair does not wait for
+      // training: it reads files that training does not touch.)
+      { std::set<std::string> in_manifest; DataStats ds; ds.shards = data_.size(); ds.min_copies = data_.empty() ? 0 : 1 << 30;
+        for (auto& d : data_) {
+          in_manifest.insert(d.name); ds.bytes += d.size;
+          std::vector<Node*> have; for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.data.find(d.name); if (it != n.data.end() && it->second == d.size) have.push_back(&n); }
+          ds.min_copies = std::min(ds.min_copies, (int)have.size());
+          if (have.empty()) { ds.lost++; continue; }   // lost, or waiting for a node to return
+          if ((int)have.size() < R) {
+            ds.under++; Node* best = nullptr; double bs = -1e9;
+            for (auto& [nm, n] : nodes) { if (!alive(n) || n.data.count(d.name)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)d.size) continue; const double score = free_frac(n) - 0.001 * planned[nm]; if (score > bs) { bs = score; best = &n; } }
+            if (best && dacts.size() < 64) { dacts.push_back({"DFETCH", d.name, best->name, have[0]->name, d.size, d.hash}); best->pending += d.size; planned[best->name]++; }
+          } else if ((int)have.size() > R && dacts.size() < 64) {
+            Node* w = *std::min_element(have.begin(), have.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
+            dacts.push_back({"DDROP", d.name, w->name, "", 0, ""});
+          }
+        }
+        // chunks that are not in the manifest (an ingest that never finished, a corpus that was cleared): the space is freed after a grace period
+        std::map<std::string, std::vector<Node*>> orphans; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) if (!in_manifest.count(dn)) orphans[dn].push_back(&n);
+        for (auto it = orphan_seen_.begin(); it != orphan_seen_.end();) it = orphans.count(it->first) ? std::next(it) : orphan_seen_.erase(it);
+        for (auto& [dn, holders] : orphans) { auto os = orphan_seen_.emplace(dn, t).first; if (t - os->second > orphan_grace_s()) for (Node* n : holders) if (dacts.size() < 64) dacts.push_back({"DDROP", dn, n->name, "", 0, ""}); }
+        ds.orphans = orphans.size(); dstats_ = ds; } }
     { std::lock_guard<std::mutex> lk(mu_); int tot = 0, up = 0; const double t = now();   // a leader that cannot see most of the electable nodes may be cut off from them: it must not repair
       for (auto& [id, n] : nodes) if (n.elig && t - n.last < 600) { tot++; if (t - n.last < 4.0) up++; }
       const bool q = tot < 2 || 2 * up > tot;
       if (q && !quorum_) log("quorum regained (%d of %d electable nodes alive)", up, tot);
       if (!q && quorum_) log("QUORUM LOST (%d of %d electable nodes alive): no repair actions until it is back", up, tot);
       quorum_ = q; }
-    if (!quorum_) acts.clear();
+    if (!quorum_) { acts.clear(); dacts.clear(); }
     for (auto& a : acts) {
       Node tn, sn; std::string grown; uint64_t seed_used = sd;
       { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source];
@@ -258,6 +291,14 @@ class Master {
       if (a.kind == "DROP") { nodes[a.target].shards.erase(a.shard); log("DROP %s from %s (surplus)", a.shard.c_str(), a.target.c_str()); }
       else { long v = atol(r.line.c_str() + 2); nodes[a.target].shards[a.shard] = v; if (a.kind == "INIT") { sh[a.shard].created = true; sh[a.shard].zero = false; dirty_ = true; }
              log("%s %s -> %s%s%s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), a.source.empty() ? "" : " from ", a.source.c_str()); }
+    }
+    for (auto& a : dacts) {
+      Node tn, sn; { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source]; }
+      const net::Reply r = a.kind == "DFETCH" ? rpcm(tn.host, tn.port, "DFETCH " + a.name + " " + sn.host + " " + std::to_string(sn.port) + " " + std::to_string(a.size) + " " + a.hash, nullptr, 1000, 180000) : rpcm(tn.host, tn.port, "DDROP " + a.name);
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.name.c_str(), net::disp(a.target).c_str(), r.line.c_str()); continue; }
+      if (a.kind == "DDROP") { nodes[a.target].data.erase(a.name); log("DDROP %s from %s", a.name.c_str(), net::disp(a.target).c_str()); }
+      else { nodes[a.target].data[a.name] = a.size; log("DFETCH %s -> %s from %s", a.name.c_str(), net::disp(a.target).c_str(), net::disp(a.source).c_str()); }
     }
     std::lock_guard<std::mutex> lk(mu_); update_budget_locked(); if (now() - save_t_ > 120) { save_t_ = now(); dirty_ = true; }   // (the state is also saved every couple of minutes: it carries how long each node has been around)
     if (dirty_) { save(); dirty_ = false; }
@@ -525,6 +566,53 @@ class Master {
   }
   bool unbind(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); const bool had = bound_pk_.erase(id) > 0; if (had) { dirty_ = true; log("node %s was unbound from its key by the owner", net::disp(id).c_str()); } return had; }
 
+  // ---- the corpus (docs/DESIGN.md, "The corpus lives in the swarm"): the owner adds chunks, anybody may read the manifest and ask who holds what ----
+  // POST /admin/data/place {"bytes":N}: a name for the next chunk and a live node with room for it (the first copy goes there; the leader's repair makes the others)
+  Json data_place(size_t bytes, int& code) {
+    std::lock_guard<std::mutex> lk(mu_); Node* best = nullptr; double bl = 1e300;   // the node whose quota holds the least corpus so far gets the next chunk: the first copies spread out (the other copies are made by the repair)
+    for (auto& [nm, n] : nodes) {
+      if (!alive(n)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)bytes) continue;
+      size_t held = n.data_placed; for (auto& kv : n.data) held += kv.second;
+      const double load = (double)held / (n.quota ? (double)n.quota : 1e12); if (load < bl) { bl = load; best = &n; }
+    }
+    if (!best) { code = 507; return Json::object().set("ok", false).set("message", "no live node has room for a chunk of " + std::to_string(bytes) + " bytes"); }
+    best->pending += bytes; best->data_placed += bytes; dirty_ = true;
+    return Json::object().set("ok", true).set("name", data::shard_name(next_data_++)).set("node", best->name).set("host", best->host).set("port", best->port);
+  }
+  // POST /admin/data/commit {"shards":[{"name","size","hash"},...]}: these chunks (already stored on the node data_place named) are now part of the corpus, after the existing ones
+  Json data_commit(const Json& b, int& code) {
+    std::lock_guard<std::mutex> lk(mu_); std::set<std::string> seen; for (auto& d : data_) seen.insert(d.name); std::vector<data::Shard> add;
+    for (auto& e : b.get("shards").a) {
+      data::Shard d; d.name = e.get("name").s; d.size = (size_t)e.get("size").num(); d.hash = e.get("hash").s;
+      const long id = data::valid_name(d.name) ? atol(d.name.c_str() + 1) : -1;
+      if (id < 0 || id >= next_data_ || d.size == 0 || d.hash.size() != 32 || !seen.insert(d.name).second) { code = 400; return Json::object().set("ok", false).set("message", "bad chunk '" + d.name + "' (unknown, empty, or already part of the corpus)"); }
+      add.push_back(d);
+    }
+    if (add.empty()) { code = 400; return Json::object().set("ok", false).set("message", "nothing to commit"); }
+    for (auto& d : add) { data_.push_back(d); data_size_[d.name] = d.size; } dirty_ = true; size_t total = 0; for (auto& d : data_) total += d.size;
+    log("corpus: %zu chunk(s) added, now %zu chunks, %zu bytes", add.size(), data_.size(), total);
+    return Json::object().set("ok", true).set("shards", data_.size()).set("bytes", total);
+  }
+  Json data_clear() { std::lock_guard<std::mutex> lk(mu_); const size_t n = data_.size(); data_.clear(); data_size_.clear(); dirty_ = true; log("corpus: cleared (%zu chunks; the nodes drop them after the grace period)", n); return Json::object().set("ok", true).set("cleared", n); }
+  // GET /data/manifest: the corpus in order: [[name,size,hash],...]
+  std::string data_manifest() {
+    std::lock_guard<std::mutex> lk(mu_); Json a = Json::array(); size_t total = 0;
+    for (auto& d : data_) { a.push(Json::array().push(d.name).push(d.size).push(d.hash)); total += d.size; }
+    return Json::object().set("total", total).set("shards", a).dump();
+  }
+  // POST /data/holders {"names":[...]}: for each chunk the live nodes that have it ("host:port", the less busy first)
+  std::string data_holders(const Json& b) {
+    std::lock_guard<std::mutex> lk(mu_); Json out = Json::object();
+    for (auto& nm : b.get("names").a) {
+      std::vector<const Node*> v; const auto sz = data_size_.find(nm.s); const size_t want = sz == data_size_.end() ? 0 : sz->second;
+      if (want == 0) { out.set(nm.s, Json::array()); continue; }
+      for (auto& [id, n] : nodes) if (alive(n)) { auto it = n.data.find(nm.s); if (it != n.data.end() && it->second == want) v.push_back(&n); }
+      std::sort(v.begin(), v.end(), [](const Node* x, const Node* y) { return x->sessions + x->inflight < y->sessions + y->inflight; });
+      Json h = Json::array(); for (auto* n : v) h.push(n->host + ":" + std::to_string(n->port)); out.set(nm.s, h);
+    }
+    return out.dump();
+  }
+
   Session begin_session() {
     static std::atomic<uint64_t> ctr{0}; static const uint64_t base = ((uint64_t)std::random_device{}() << 32) ^ std::random_device{}();
     Session s; s.id = (base + 0x9E3779B97F4A7C15ull * (++ctr)) | 1; active_++; return s;
@@ -704,7 +792,7 @@ class Master {
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
     Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
-      mj.set("name", name_).set("role", "master").set("owner", owner_pk_.substr(0, 16)).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
+      mj.set("role", "master").set("owner", owner_pk_.substr(0, 16)).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
         .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
@@ -724,8 +812,11 @@ class Master {
       bj.set("capacity", rates_.total).set("capacity_estimated", rates_.estimated).set("train_reserve", policy_.train_reserve).set("serve_capacity", rates_.serve).set("guest_reserve", policy_.guest_reserve).set("guest_pool", rates_.pub)
         .set("sum_of_budgets", rates_.sum()).set("load", ledger_.load_rate_now(now())).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("nodes", nl)
         .set("public", Json::object().set("rate", rates_.pub).set("bucket", pb.tokens).set("admitted", (long)pb.admitted).set("rejected", (long)pb.rejected).set("spent", pb.spent)); }
+    size_t data_total = 0; for (auto& d : data_) data_total += d.size;
+    Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans);
+    any_deg |= dstats_.under > 0 || dstats_.lost > 0;   // a corpus that is not fully replicated is a degraded swarm
     Json out = Json::object();
-    out.set("budget", bj).set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -766,6 +857,11 @@ class DistBackend : public Backend {
       if (!auth::verify_admin(m_.owner_pk(), h == headers.end() ? "" : h->second, method, path, body, m_.nonces(), why)) {
         code = 401; out = Json::object().set("type", "error").set("error", Json::object().set("type", "authentication_error").set("message", why)).dump(); return true; }
     }
+    if (method == "POST" && path == "/admin/data/place") { try { int cd = 200; out = m_.data_place((size_t)Json::parse(body).get("bytes").num(0), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/data/commit") { try { int cd = 200; out = m_.data_commit(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
+    if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
+    if (method == "POST" && path == "/data/holders") { try { out = m_.data_holders(Json::parse(body)); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/maintenance") {
       try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_maintenance(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }

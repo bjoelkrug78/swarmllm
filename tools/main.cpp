@@ -67,6 +67,72 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
   return 0;
 }
 
+// ---- the corpus in the swarm: swarmllm data add PATH... [--chunk 4M] | list | clear  (docs/DESIGN.md, "The corpus lives in the swarm") ----------------------------------------------------
+// `add` cuts the files into chunks and stores each on a node the leader names (the leader's repair then makes the other copies); the chunks are committed to the corpus in batches,
+// in order, so an interrupted add leaves a corpus that ends cleanly at a chunk. The corpus is the files' bytes one after the other with a newline between files, exactly what
+// `train --data DIRECTORY` reads, so `dtrain` on the swarm's corpus equals `train` on the same files.
+static int cmd_data(const std::string& http) {
+  const std::string what = A.size() > 1 ? A[1] : "list";
+  if (what == "clear") { printf("%s\n", auth::admin_call(http, "/admin/data/clear", "{}").c_str()); return 0; }
+  if (what == "list") {
+    Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data");
+    if (d.is_null() || d.get("shards").num() == 0) { printf("the swarm holds no corpus (swarmllm data add FILE)\n"); return 0; }
+    printf("corpus in the swarm: %s in %ld chunks | at least %d copies of every chunk (replication %d) | being copied %ld, lost %ld, unlisted %ld\n", hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), (int)d.get("copies_min").num(), (int)st.get("replication").num(2),
+           (long)d.get("under_replicated").num(), (long)d.get("lost").num(), (long)d.get("orphans").num());
+    if (d.get("shards").num() <= 40) {
+      Json m = Json::parse(http_call(http, "GET", "/data/manifest")); Json req = Json::object(), names = Json::array(); for (auto& e : m.get("shards").a) names.push(e.a[0].s); req.set("names", names);
+      Json h = Json::parse(http_call(http, "POST", "/data/holders", req.dump())); size_t off = 0;
+      for (auto& e : m.get("shards").a) { printf("  %s  offset %10zu  %9s  %s  on %zu node(s)\n", e.a[0].s.c_str(), off, hs(e.a[1].num()).c_str(), e.a[2].s.substr(0, 12).c_str(), h.get(e.a[0].s).a.size()); off += (size_t)e.a[1].num(); }
+    }
+    return 0;
+  }
+  if (what == "cat") {   // the corpus, read back out of the swarm (every chunk is checked against its hash): to stdout, or to the file given
+    Json m = Json::parse(http_call(http, "GET", "/data/manifest")); const auto& sh = m.get("shards").a; std::string path; for (size_t i = 2; i < A.size(); i++) if (A[i].rfind("--", 0) != 0) path = A[i];
+    FILE* out = path.empty() ? stdout : fopen(path.c_str(), "wb"); if (!out) { fprintf(stderr, "cannot write %s\n", path.c_str()); return 1; }
+    for (size_t i = 0; i < sh.size(); i += 64) {
+      Json req = Json::object(), names = Json::array(); for (size_t j = i; j < std::min(sh.size(), i + 64); j++) names.push(sh[j].a[0].s); req.set("names", names);
+      Json h = Json::parse(http_call(http, "POST", "/data/holders", req.dump()));
+      for (size_t j = i; j < std::min(sh.size(), i + 64); j++) {
+        data::Segment sg; sg.shard = sh[j].a[0].s; sg.off = 0; sg.len = (size_t)sh[j].a[1].num(); for (auto& x : h.get(sg.shard).a) sg.holders.push_back(x.s);
+        std::string bytes, err; if (!data::fetch_segment(sg, nullptr, bytes, err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (data::content_hash(bytes) != sh[j].a[2].s) { fprintf(stderr, "chunk %s is damaged: its hash does not match the manifest\n", sg.shard.c_str()); return 1; }
+        fwrite(bytes.data(), 1, bytes.size(), out);
+      }
+    }
+    if (out != stdout) fclose(out); return 0;
+  }
+  if (what != "add") { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M] | list | cat [FILE] | clear\n"); return 2; }
+  std::vector<std::string> paths; for (size_t i = 2; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { i++; continue; } paths.push_back(A[i]); }
+  if (paths.empty()) { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M]   (files, or directories of files)\n"); return 2; }
+  const size_t chunk = parse_size(opt("--chunk", "4M")); if (chunk < 1024 || chunk > (32u << 20)) { fprintf(stderr, "--chunk must be between 1K and 32M\n"); return 2; }
+  std::vector<std::string> files; for (auto& p : paths) { auto v = corpus_files(p); if (v.empty() || (v.size() == 1 && !std::filesystem::exists(v[0]))) { fprintf(stderr, "nothing to add at %s\n", p.c_str()); return 1; } for (auto& f : v) files.push_back(f); }
+  const bool had = Json::parse(http_call(http, "GET", "/status")).get("data").get("bytes").num() > 0;   // a corpus that already has data gets a newline before the next file, as `train --data DIRECTORY` puts one between files
+  std::string buf; size_t total = 0, nchunks = 0; std::vector<Json> batch; std::string first, last;
+  auto commit = [&]() { if (batch.empty()) return; Json arr = Json::array(); for (auto& e : batch) arr.push(e); Json b = Json::object(); b.set("shards", arr); batch.clear();
+    Json r = Json::parse(auth::admin_call(http, "/admin/data/commit", b.dump())); if (!r.get("ok").b) throw std::runtime_error("the leader refused the chunks: " + r.get("message").s); };
+  auto upload = [&](const std::string& part) {
+    Json pl = Json::parse(auth::admin_call(http, "/admin/data/place", "{\"bytes\":" + std::to_string(part.size()) + "}")); if (!pl.get("ok").b) throw std::runtime_error(pl.get("message").s.empty() ? "no node to store the chunk" : pl.get("message").s);
+    const std::string name = pl.get("name").s, hash = data::content_hash(part);
+    auto r = net::rpc(pl.get("host").s, (int)pl.get("port").num(), auth::lease_prefix() + "TDPUT " + name + " " + hash, &part, 2000, 120000);
+    if (!r.ok) throw std::runtime_error("storing " + name + " on node " + net::disp(pl.get("node").s) + " failed: " + r.line.substr(0, 100) + (r.line.find("forbidden") != std::string::npos ? " (the owner's key is needed)" : ""));
+    batch.push_back(Json::object().set("name", name).set("size", part.size()).set("hash", hash)); if (first.empty()) first = name; last = name; total += part.size(); nchunks++;
+    if (batch.size() >= 16) commit();
+    if (nchunks % 25 == 0) { fprintf(stderr, "  %zu chunks, %s stored\n", nchunks, hs((double)total).c_str()); }
+  };
+  auto drain = [&](bool force) { while (buf.size() >= chunk || (force && !buf.empty())) { const std::string part = buf.substr(0, std::min(chunk, buf.size())); buf.erase(0, part.size()); upload(part); } };
+  bool firstfile = true;
+  for (auto& f : files) {
+    std::ifstream in(f, std::ios::binary); if (!in) { fprintf(stderr, "cannot read %s\n", f.c_str()); return 1; }
+    if (!firstfile || had) buf += '\n'; firstfile = false;
+    std::string blk(chunk, '\0'); while (in) { in.read(&blk[0], (std::streamsize)chunk); const size_t n = (size_t)in.gcount(); if (!n) break; buf.append(blk, 0, n); drain(false); }
+  }
+  drain(true); commit();
+  Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data");
+  printf("added %s in %zu chunks (%s .. %s) from %zu file(s); the swarm's corpus is now %s in %ld chunks; the leader copies every chunk to %d nodes (swarmllm ctl status shows the DATA line)\n", hs((double)total).c_str(), nchunks, first.c_str(), last.c_str(), files.size(),
+         hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), (int)st.get("replication").num(2));
+  return 0;
+}
+
 static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0fs", s); else if (s < 5400) snprintf(b, 32, "%.0fm%02.0fs", s / 60, std::fmod(s, 60)); else snprintf(b, 32, "%.1fh", s / 3600); return b; }
 
 
@@ -118,7 +184,7 @@ static void print_cluster(const Json& s) {
              pf.get("prefill_steps").num(), pf.get("decode_steps").num(), pf.get("recoveries").num(), pf.get("batching").b ? "on" : "off", pf.get("batching").b ? (pf.get("batching_engaged").b ? " (engaged)" : " (idle: hops cost only < 0.6 ms)") : "", pf.get("batches").num(), pf.get("avg_batch").num()); }
   { auto& ms = s.get("master"); auto& nt = s.get("network");
     if (!ms.is_null() && !nt.is_null()) {
-      printf("MASTER  '%s'  term %d  api %s  control :%d | up %s | rss %s | load %.1f on %d hw threads | state dir free %s\n", ms.get("name").s.c_str(), (int)ms.get("term").num(), ms.get("address").s.c_str(), (int)ms.get("control_port").num(), dur(ms.get("uptime_s").num()).c_str(),
+      printf("MASTER  term %d  api %s  control :%d | up %s | rss %s | load %.1f on %d hw threads | state dir free %s\n", (int)ms.get("term").num(), ms.get("address").s.c_str(), (int)ms.get("control_port").num(), dur(ms.get("uptime_s").num()).c_str(),
              hs(ms.get("rss_bytes").num()).c_str(), ms.get("load1").num(), (int)ms.get("hw_threads").num(), hs(ms.get("state_dir_fs_free_bytes").num()).c_str());
       printf("OWNER   %s\n", ms.get("owner").s.empty() ? "none: an OPEN swarm - anyone who can reach it may train, push to and administer it" : ("key " + ms.get("owner").s + "...: only the owner's signature may train, push, grow or change replication; anyone may use the model").c_str());
       printf("NETWORK %d/%d nodes alive on %d machine(s) | %d compute threads in use of %d hw threads | disk quota %s (used %s) | RAM quota %s (in use %s) | machine disks: %s free of %s\n",
@@ -140,6 +206,10 @@ static void print_cluster(const Json& s) {
   }
   { auto& tr = s.get("training"); if (!tr.is_null() && tr.get("step").num() > 0)
       { const int ts = (int)tr.get("steps").num(); printf("TRAINING %s: step %d%s | loss %.3f | gnorm %.2f | lr %.5f | %.0f tok/s\n", tr.get("active").b ? "running" : "last run", (int)tr.get("step").num(), ts > 0 ? ("/" + std::to_string(ts)).c_str() : " (no end)", tr.get("loss").num(), tr.get("gnorm").num(), tr.get("lr").num(), tr.get("tok_s").num()); } }
+  { auto& d = s.get("data"); if (!d.is_null() && d.get("shards").num() > 0) {   // the corpus that lives in the swarm
+      const int rep = (int)s.get("replication").num(2), mn = (int)d.get("copies_min").num(); const long under = (long)d.get("under_replicated").num(), lost = (long)d.get("lost").num(), orph = (long)d.get("orphans").num();
+      printf("DATA    corpus in the swarm: %s in %ld chunks | every chunk on at least %d node(s) (replication %d)%s%s%s\n", hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), mn, rep,
+             under ? (" | " + std::to_string(under) + " being copied").c_str() : "", lost ? (" | " + std::to_string(lost) + " LOST (no live copy)").c_str() : "", orph ? (" | " + std::to_string(orph) + " unlisted chunks, to be dropped").c_str() : ""); } }
   { auto& b = s.get("budget"); if (!b.is_null() && b.get("capacity").num() > 0) {   // fair use: what the swarm can serve and what each node may use of it
       const double ssum = b.get("sum_of_budgets").num(), serve = b.get("serve_capacity").num();
       printf("BUDGET  the swarm can serve %.0f tokens/s%s; %.0f%% is reserved for training, leaving %.0f tokens/s to share: guest pool %.1f + nodes %.1f (sum %.1f <= %.1f) | load %.0f%%\n", b.get("capacity").num(), b.get("capacity_estimated").b ? " (an estimate; the owner can set it: ctl budget capacity N)" : "",
@@ -207,10 +277,9 @@ static int cmd_grow(const std::string& src, const std::string& dst) {
 // Where is the swarm's leader? An explicit HOST:HTTPPORT that answers wins; otherwise ask the local network, where the leader announces itself.
 static std::string resolve_http(const std::string& given) {
   if (!given.empty()) { try { http_call(given, "GET", "/status"); return given; } catch (std::exception&) {} }
-  const std::string want = opt("--swarm", "");
-  std::vector<beacon::Info> m; for (auto& i : beacon::discover(3.5)) if (want.empty() || i.name == want || i.swarm_id.rfind(want, 0) == 0) m.push_back(i);
+  const auto m = beacon::discover(3.5);   // there is ONE swarm: whoever announces itself is its leader
   if (m.empty()) throw std::runtime_error(given.empty() ? "no swarm announced itself on this network - pass --master HOST:HTTPPORT" : "no answer from " + given + ", and no swarm announced itself on this network");
-  if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + (i.name.empty() ? std::string("-") : i.name) + "(" + i.swarm_id.substr(0, 8) + ")"; throw std::runtime_error("several swarms announce themselves here:" + l + " - pass --swarm NAME"); }
+  if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + i.swarm_id.substr(0, 8); throw std::runtime_error("more than one swarm announces itself on this network (" + l.substr(1) + "): there must be only one - stop the others, or pass --master HOST:HTTPPORT to choose a leader"); }
   return m[0].http_host + ":" + std::to_string(m[0].http_port);
 }
 // Is somebody else leading this swarm right now? A restarted master must not depose a leader the swarm elected while it was away.
@@ -309,7 +378,7 @@ int main(int argc, char** argv) {
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
   auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)
   if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
-      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 | master --dir D --port 7000 --http 7080\n  data add PATH... [--chunk 4M] | data list | data cat [FILE] | data clear   (the corpus that lives in the swarm; dtrain without --data trains on it)\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
     if (A[0] == "crypto" && A.size() >= 3) {   // developer tool, used by tests/crypto_demo.sh to cross-check src/crypto.hpp against Python: crypto pub SEEDHEX | sign SEEDHEX FILE | verify PKHEX SIGHEX FILE | sha512 FILE
@@ -337,7 +406,7 @@ int main(int argc, char** argv) {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
       std::string owner_pk; std::filesystem::create_directories(opt("--dir", ""));
       if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", opt("--dir", "") + "/owner.key"));
-      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), opt("--cluster-name", "swarm"), owner_pk);
+      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), owner_pk);
       printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
@@ -357,7 +426,8 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "leader") {   // where is the leader of the swarm on this network?
       auto v = beacon::discover(3.5, false); if (v.empty()) { fprintf(stderr, "no swarm announced itself on this network\n"); return 1; }
-      for (auto& i : v) printf("swarm '%s' (%s)  term %lu  API http://%s:%d  control %s:%d\n", i.name.c_str(), i.swarm_id.substr(0, 8).c_str(), i.term, i.http_host.c_str(), i.http_port, i.ctl_host.c_str(), i.ctl_port);
+      for (auto& i : v) printf("leader  term %lu  API http://%s:%d  control %s:%d  (swarm %s)\n", i.term, i.http_host.c_str(), i.http_port, i.ctl_host.c_str(), i.ctl_port, i.swarm_id.substr(0, 8).c_str());
+      if (v.size() > 1) fprintf(stderr, "WARNING: more than one swarm announces itself on this network - there must be only one\n");
       return 0;
     }
     if (A[0] == "master") {   // control port for workers + the public HTTP API (Anthropic/OpenAI/admin) on --http. Started by hand to create a swarm's first leader, or by a worker that won an election (--child).
@@ -396,33 +466,36 @@ int main(int argc, char** argv) {
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
       wo.eligible = !nomaster;
-      // THERE IS ONE KIND OF NODE. It stores shards, computes, may take the master role, serves the dashboard and the API. The first node CREATES the swarm (--new NAME,
-      // with the model flags of cluster-init); every other node only says what it offers and finds the swarm by itself. A node that holds the state of a swarm (it
-      // created it, or led it) and finds nobody leading resumes it on its own.
-      const std::string newname = opt("--new", "");
-      if (!newname.empty() && nomaster) { fprintf(stderr, "--new: the node that creates a swarm must be able to lead it (drop --no-master)\n"); return 2; }
+      // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
+      // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
+      // is none; a swarm that already announces itself makes it an error, because there is only one. Every other node only says what it offers and finds the swarm by
+      // itself. A node that holds the swarm's state (it created or led it) and finds nobody leading resumes it on its own.
+      const bool is_new = has_flag("--new");
+      if (is_new && nomaster) { fprintf(stderr, "--new: the node that creates the swarm must be able to lead it (drop --no-master)\n"); return 2; }
+      if (is_new && !mh.empty()) { fprintf(stderr, "--new creates the swarm, --master joins one: use one of them\n"); return 2; }
       const bool holds_state = std::filesystem::exists(wo.dir + "/master-state/master.txt");
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
-        std::string want_id; { std::ifstream f(wo.dir + "/swarm.id"); f >> want_id; }   // a directory that belongs to a swarm only follows that swarm
-        const std::string want = !opt("--swarm", "").empty() ? opt("--swarm", "") : newname;
+        std::string want_id; { std::ifstream f(wo.dir + "/swarm.id"); f >> want_id; }   // a directory that belongs to the swarm only follows it
         for (;;) {
-          std::vector<beacon::Info> m; for (auto& i : beacon::discover(4.0)) if ((want_id.empty() || i.swarm_id == want_id) && (want.empty() || i.name == want || i.swarm_id.rfind(want, 0) == 0)) m.push_back(i);
-          if (m.size() == 1) { wo.master_host = m[0].ctl_host; wo.master_port = m[0].ctl_port; fprintf(stderr, "found swarm '%s' (%s), leader at %s:%d\n", m[0].name.c_str(), m[0].swarm_id.substr(0, 8).c_str(), wo.master_host.c_str(), wo.master_port); break; }
-          if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + (i.name.empty() ? std::string("-") : i.name) + "(" + i.swarm_id.substr(0, 8) + ")"; fprintf(stderr, "several swarms announce themselves here:%s - start with --swarm NAME\n", l.c_str()); return 2; }
+          std::vector<beacon::Info> m; for (auto& i : beacon::discover(4.0, false)) if (want_id.empty() || i.swarm_id == want_id) m.push_back(i);   // (the whole window: a swarm announces every 2 s, and a second one must be heard before this node decides)
+          if (m.size() == 1) {
+            if (is_new && want_id.empty()) { fprintf(stderr, "there is already a swarm on this network (its leader is at %s:%d). There is only ONE swarm: start this node without --new and it joins it.\n", m[0].ctl_host.c_str(), m[0].ctl_port); return 2; }
+            wo.master_host = m[0].ctl_host; wo.master_port = m[0].ctl_port; fprintf(stderr, "found the swarm (%.8s), leader at %s:%d\n", m[0].swarm_id.c_str(), wo.master_host.c_str(), wo.master_port); break; }
+          if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + i.swarm_id.substr(0, 8); fprintf(stderr, "more than one swarm announces itself on this network (%s): there must be only one. Stop the others, or choose a leader with --master HOST:PORT.\n", l.substr(1).c_str()); return 2; }
           if (holds_state && !nomaster) {   // nobody leads: this node has the swarm's state, so it takes over after the usual silence (an election of one)
             wo.master_host = "127.0.0.1"; wo.master_port = 7000; fprintf(stderr, "no swarm announces itself, but this node holds the state of one: it will lead it again\n"); break; }
-          if (!newname.empty()) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create one.)
+          if (is_new) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create the swarm.)
             static std::mt19937 rng{std::random_device{}()}; std::this_thread::sleep_for(std::chrono::milliseconds(std::uniform_int_distribution<int>(0, 2000)(rng)));
-            { bool there = false; for (auto& i : beacon::discover(2.5)) if (i.name == newname) there = true; if (there) continue; }   // (a swarm of that name appeared meanwhile: join it; one with another name is none of our business)
+            if (!beacon::discover(2.5, false).empty()) continue;   // somebody else created it meanwhile: the loop above now tells this node so
             Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
             const int R = (int)optd("--replication", 2);
             std::string owner_pk; std::filesystem::create_directories(wo.dir);
             if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", wo.dir + "/owner.key"));
-            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), newname, owner_pk);
+            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), owner_pk);
             wo.lead_now = true; wo.http_hint = opt("--http-port", "7080"); wo.master_host = "127.0.0.1"; wo.master_port = 7000;
-            fprintf(stderr, "no swarm found: creating '%s' (%zu parameters, %zu shards, replication %d); this node leads it and is a worker like any other\n", newname.c_str(), count_params(c), shard_names(c).size(), R);
+            fprintf(stderr, "no swarm found: creating it (%zu parameters, %zu shards, replication %d); this node leads it and is a worker like any other\n", count_params(c), shard_names(c).size(), R);
             break; }
-          fprintf(stderr, "no swarm has announced itself on this network yet - waiting (or start with --master HOST:PORT, or create one with --new NAME)\n");
+          fprintf(stderr, "no swarm has announced itself on this network yet - waiting (give --master HOST:PORT, or start the swarm with --new and the model's size)\n");
         }
       } else if (cpos == std::string::npos) { wo.master_host = mh; wo.master_port = 7000; } else { wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); }
       wo.disk_quota = disk; wo.ram_quota = ram; wo.prefetch = prefetch;
@@ -437,6 +510,7 @@ int main(int argc, char** argv) {
       return DistTrainer(o).run();
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
+    if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
     if (A[0] == "ctl") {  // swarmllm ctl HOST:HTTPPORT status | health | replication N
       const bool has_addr = A[1].find(':') != std::string::npos; const size_t k = has_addr ? 2 : 1;   // "ctl status" finds the leader on the network by itself
       std::string what = A.size() > k ? A[k] : "status"; const std::string addr = resolve_http(has_addr ? A[1] : "");

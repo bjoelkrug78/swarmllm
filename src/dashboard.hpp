@@ -62,6 +62,7 @@ function render(s){
   c.appendChild(card('model',hs(n.model_bytes),'x'+s.replication+' = '+hs(n.model_stored_bytes)+' stored'));
   var sv=s.serving||{};if(sv.mode)c.appendChild(card('serving version',sv.version>=0?String(sv.version):'-',sv.mode==='training'?'a published snapshot, training goes on':sv.mode==='maintenance'?'out of service':'the live model'));
   c.appendChild(card('usable capacity',hs(n.usable_model_bytes),((n.model_fill||0)*100).toFixed(2)+'% full'));
+  var dd=s.data||{};if(dd.shards>0)c.appendChild(card('corpus in the swarm',hs(dd.bytes),dd.shards+' chunks, '+dd.copies_min+'+ copies each'+(dd.under_replicated?' ('+dd.under_replicated+' being copied)':'')+(dd.lost?' - '+dd.lost+' LOST':'')));
   var steps=(p.prefill_steps||0)+(p.decode_steps||0),now=Date.now();
   if(prev){var dt=(now-prev.t)/1000;if(dt>0){hist.push(Math.max(0,(steps-prev.s)/dt));if(hist.length>60)hist.shift()}}
   prev={t:now,s:steps};if(p.tok_s_history&&p.tok_s_history.length)hist=p.tok_s_history.slice(-60);var cur=hist.length?hist[hist.length-1]:0;$('tps').textContent=cur.toFixed(1);

@@ -13,12 +13,12 @@
 #   WORK=swarm-local       where master state, worker "disks", logs and pids live
 #   SWARM=build/swarmllm   the binary
 #   MODEL="--d 128 --heads 4 --layers 4 --ctx 128"   model dimensions (only used when the cluster is first created; these are the shape of the pre-trained models/demo)
-#   REPLICATION=2  QUOTA=2G  RAM=512M  THREADS=2  MASTER_PORT=7000  HTTP_PORT=7080  BASE_PORT=7100  NAME=swarm
+#   REPLICATION=2  QUOTA=2G  RAM=512M  THREADS=2  MASTER_PORT=7000  HTTP_PORT=7080  BASE_PORT=7100
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$HERE/swarm-local}; SWARM=${SWARM:-$HERE/build/swarmllm}
 MODEL=${MODEL:-"--d 128 --heads 4 --layers 4 --ctx 128"}
 REPLICATION=${REPLICATION:-2}; QUOTA=${QUOTA:-2G}; RAM=${RAM:-512M}; THREADS=${THREADS:-2}
-MASTER_PORT=${MASTER_PORT:-7000}; HTTP_PORT=${HTTP_PORT:-7080}; BASE_PORT=${BASE_PORT:-7100}; NAME=${NAME:-swarm}
+MASTER_PORT=${MASTER_PORT:-7000}; HTTP_PORT=${HTTP_PORT:-7080}; BASE_PORT=${BASE_PORT:-7100}
 mkdir -p "$WORK/logs"; PIDS="$WORK/pids"; touch "$PIDS"
 [ -x "$SWARM" ] || { echo "binary not found: $SWARM (build first, see README)"; exit 1; }
 
@@ -32,7 +32,7 @@ start_worker() {  # name
 case "$1" in
   up)
     N=${2:-4}
-    [ -f "$WORK/master/master.txt" ] || "$SWARM" cluster-init --dir "$WORK/master" $MODEL --replication "$REPLICATION" --cluster-name "$NAME"
+    [ -f "$WORK/master/master.txt" ] || "$SWARM" cluster-init --dir "$WORK/master" $MODEL --replication "$REPLICATION"
     if ! grep -q " master\$" "$PIDS" || ! kill -0 "$(grep ' master$' "$PIDS" | tail -1 | cut -d' ' -f1)" 2>/dev/null; then
       nohup "$SWARM" master --dir "$WORK/master" --port "$MASTER_PORT" --http "$HTTP_PORT" >> "$WORK/logs/master.log" 2>&1 &
       echo "$! master" >> "$PIDS"; echo "started master (workers connect to :$MASTER_PORT, API/dashboard on :$HTTP_PORT)"; sleep 0.5

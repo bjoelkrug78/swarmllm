@@ -18,7 +18,7 @@ ask_at() { curl -s -m 60 "http://$1/v1/messages" -d '{"max_tokens":24,"temperatu
 ask() { ask_at "$(api)"; }
 worker() { local x=""; [ "$1" = 1 ] && x="--api-port 0"; $T worker --dir "$D/w$1" --disk 1G --ram 256M --threads 2 $x > "$D/w$1.log" 2>&1 & echo $!; }   # no --master: found on the network
 
-$T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 --cluster-name election-test > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
 for i in 1 2 3 4; do eval "WP$i=$(worker $i)"; eval "PIDS=\"\$PIDS \$WP$i\""; done
 wait_green 60 && ok "4 workers started with no --master found the swarm on the network: green" || { bad "cluster not green"; tail -3 "$D/w1.log"; }
@@ -62,10 +62,15 @@ cat "$HERE"/src/*.hpp > "$D/corpus.txt"
 $T dtrain --data "$D/corpus.txt" --steps 6 --batch 2 --lr 3e-3 --log-every 6 > "$D/dtrain.log" 2>&1 && ok "trained 6 steps through the new leader with worker $AWAY away" || { bad "dtrain failed: $(tail -2 "$D/dtrain.log")"; }
 eval "WP$AWAY=$(worker $AWAY)"; eval "PIDS=\"\$PIDS \$WP$AWAY\""
 wait_green 90 && ok "worker $AWAY is back and the swarm is green" || bad "not green after the worker returned"
-curl -s "http://$(api)/status" | python3 -I -c '
+stale_check() {   # 0 once every shard is at one version above 0 and no live replica is outdated
+  curl -s "http://$(api)/status" | python3 -I -c '
 import sys, json
 d = json.load(sys.stdin); vs = {s["version"] for s in d["shards"]}
 stale = [(s["name"], c["node"][:8]) for s in d["shards"] for c in s["copies"] if c["alive"] and not c["fresh"]]
 print("  all shards at version %s, %d stale replicas" % (sorted(vs), len(stale)))
-sys.exit(0 if len(vs) == 1 and min(vs) > 0 and not stale else 1)' && ok "outdated shards were repaired automatically (every replica is at the latest version)" || bad "stale replicas remain"
+sys.exit(0 if len(vs) == 1 and min(vs) > 0 and not stale else 1)'
+}
+# (the leader refreshes or drops the returned worker's outdated copies one pass - a second - at a time once training has ended, so "green" comes first: wait for it)
+for i in $(seq 1 40); do stale_check > $D/stale.txt && break; sleep 1; done; cat $D/stale.txt
+stale_check > /dev/null && ok "outdated shards were repaired automatically (every replica is at the latest version)" || bad "stale replicas remain"
 [ $fail = 0 ] && echo "PASS: the swarm has no fixed master" || { echo "FAIL"; exit 1; }

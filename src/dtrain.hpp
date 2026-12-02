@@ -22,6 +22,7 @@
 #include <set>
 #include <thread>
 #include "auth.hpp"
+#include "data.hpp"
 #include "json.hpp"
 #include "net.hpp"
 #include "shards.hpp"
@@ -30,7 +31,7 @@
 namespace swarm {
 
 struct DTrainOpts {
-  std::string master = "127.0.0.1:7080", data;
+  std::string master = "127.0.0.1:7080", data;   // data: the corpus on THIS machine (a file, or a directory of files); empty: the corpus that lives in the swarm (swarmllm data add)
   int steps = 100, batch = 8, retries = 6, log_every = 1, stop_after = 0;   // stop_after: pause after this step (the schedule still covers `steps`); run again to continue
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
   int dp = 1;   // data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
@@ -53,7 +54,8 @@ class DistTrainer {
     const bool standing = o_.steps <= 0;
     if (standing && !o_.ram) { fprintf(stderr, "--steps 0 (a standing run) needs the training state in RAM: drop --no-ram\n"); return 1; }
     g_stop.store(false); signal(SIGINT, on_stop_signal); signal(SIGTERM, on_stop_signal);
-    std::string data = load_corpus(o_.data), corpus_sig = corpus_signature(o_.data);
+    swarm_data_ = o_.data.empty();   // no --data: train on the corpus that lives in the swarm; the workers fetch the windows, this process never holds the text
+    std::string data, corpus_sig; if (!swarm_data_) { data = load_corpus(o_.data); corpus_sig = corpus_signature(o_.data); }
     Json st; try { st = status(); } catch (LeaderLost& e) { fprintf(stderr, "cannot reach the master: %s\n", e.what()); return 1; }
     read_config(st);
     { const std::string owner = st.get("master").get("owner").s;   // training changes the model: if the swarm has an owner, only the owner's key may do it
@@ -63,13 +65,15 @@ class DistTrainer {
         if (k->pk_hex().rfind(owner, 0) != 0) { fprintf(stderr, "the owner key %s is not this swarm's: the swarm's owner has public key %s... (this key: %.16s...)\n", auth::find_owner_key().c_str(), owner.c_str(), k->pk_hex().c_str()); return 1; }
       } }
     const int T = cfg_.ctx;
-    if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
-    size_t ntr = data.size() - data.size() / 20;
+    if (swarm_data_) { std::string e; if (!load_layout(e)) { fprintf(stderr, "no corpus to train on: %s\n(give --data FILE, or put a corpus into the swarm first: swarmllm data add FILE)\n", e.c_str()); return 1; } }
+    const size_t total = swarm_data_ ? layout_.total : data.size();
+    if ((int)total < 4 * (T + 1)) { fprintf(stderr, "need %s with at least %d bytes\n", swarm_data_ ? "a corpus in the swarm" : "--data", 4 * (T + 1)); return 1; }
+    size_t ntr = total - total / 20;
     long done = 0; std::string err;
     struct Resume { DistTrainer* t; ~Resume() { t->release(); } } resume{this};
     try { if (!locate(done, err)) { fprintf(stderr, "cannot start: %s\n", err.c_str()); return 1; } } catch (LeaderLost& e) { fprintf(stderr, "cannot start: %s\n", e.what()); return 1; }
     { Plan p0; Json st2 = status(); if (!plan(st2, p0, err)) { fprintf(stderr, "cannot plan a route: %s\n", err.c_str()); return 1; }
-      printf("distributed training on %zu hops: %zu bytes of data, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), data.size(), count_params(cfg_), o_.batch, T, done + 1, o_.steps); }
+      printf("distributed training on %zu hops: %zu bytes of data%s, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), total, swarm_data_ ? (" (in the swarm: " + std::to_string(layout_.shards.size()) + " chunks, fetched by the first hop)").c_str() : "", count_params(cfg_), o_.batch, T, done + 1, o_.steps); }
     const int last = standing ? (o_.stop_after > 0 ? o_.stop_after : INT_MAX) : (o_.stop_after > 0 && o_.stop_after < o_.steps) ? o_.stop_after : o_.steps;
     if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
     if (standing) printf("a standing run: no end, constant learning rate %g after the warm-up; stop it with SIGINT or SIGTERM (it ends with a final snapshot)\n", (double)o_.lr);
@@ -90,7 +94,10 @@ class DistTrainer {
           }
           if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) {
             snapshot(step); next_snap = (step / snap_every_ + 1) * snap_every_;
-            if (standing && o_.rescan_s > 0 && now() - last_scan_ >= o_.rescan_s) {   // the corpus may have grown: batches are drawn from what is there now
+            if (standing && swarm_data_ && o_.rescan_s > 0 && now() - last_scan_ >= o_.rescan_s) {   // chunks may have been added to the swarm's corpus
+              last_scan_ = now(); const size_t was = layout_.total; std::string e;
+              if (load_layout(e) && layout_.total != was) { printf("the corpus in the swarm changed: %zu -> %zu bytes (new batches are drawn from all of it)\n", was, layout_.total); fflush(stdout); ntr = layout_.total - layout_.total / 20; }
+            } else if (standing && o_.rescan_s > 0 && now() - last_scan_ >= o_.rescan_s) {   // the corpus may have grown: batches are drawn from what is there now
               last_scan_ = now(); const std::string sig = corpus_signature(o_.data);
               if (sig != corpus_sig) { std::string nd = load_corpus(o_.data); if ((int)nd.size() >= 4 * (T + 1)) { printf("the corpus changed: %zu -> %zu bytes (new batches are drawn from all of it)\n", data.size(), nd.size()); fflush(stdout); data.swap(nd); ntr = data.size() - data.size() / 20; corpus_sig = sig; } }
             }
@@ -191,6 +198,23 @@ class DistTrainer {
   }
   net::Reply rpc_t(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
     return net::rpc(host, port, "@" + std::to_string(term_) + " " + auth::lease_prefix() + line, payload, connect_ms, io_ms);   // the owner's lease: workers refuse training commands without it
+  }
+  // ---- the corpus in the swarm ----
+  bool swarm_data_ = false; data::Layout layout_;
+  bool load_layout(std::string& err) {   // the manifest from the leader: the chunks in corpus order
+    try {
+      Json j = Json::parse(net::http_call(o_.master, "GET", "/data/manifest")); std::vector<data::Shard> v;
+      for (auto& e : j.get("shards").a) { data::Shard d; if (e.a.size() < 3) { err = "bad manifest"; return false; } d.name = e.a[0].s; d.size = (size_t)e.a[1].num(); d.hash = e.a[2].s; if (!data::valid_name(d.name) || d.size == 0) { err = "bad manifest"; return false; } v.push_back(d); }
+      if (v.empty()) { err = "the swarm holds no data"; return false; }
+      layout_.set(std::move(v)); return true;
+    } catch (std::exception& e) { err = e.what(); return false; }
+  }
+  // Who holds the chunks the windows of this step lie in: asked at every attempt (a node may have died since the last one)
+  std::map<std::string, std::vector<std::string>> holders_of(const std::set<std::string>& names) {
+    Json req = Json::object(), arr = Json::array(); for (auto& n : names) arr.push(n); req.set("names", arr); Json j;
+    try { j = Json::parse(net::http_call(o_.master, "POST", "/data/holders", req.dump())); } catch (std::exception& e) { throw LeaderLost(std::string("the master does not answer: ") + e.what()); }
+    std::map<std::string, std::vector<std::string>> m; for (auto& kv : j.o) { auto& v = m[kv.first]; for (auto& h : kv.second.a) v.push_back(h.s); }
+    return m;
   }
   std::vector<Addr> known_;   // the workers the master listed last time: whom to ask for the new leader when it is gone
   Json status() {
@@ -496,9 +520,25 @@ class DistTrainer {
     { std::vector<std::function<void()>> jobs; for (auto& a : P.nodes) jobs.push_back([&, a] { call(a, "TZERO " + std::to_string(rid), nullptr, 30000); }); par(jobs); }   // clean slate: no gradients, no staged updates anywhere
     lap("zero");
     const int T = cfg_.ctx, B = o_.batch; const size_t rows = (size_t)B * T;
-    auto batch = sample_batch(data, ntr, T, B, o_.seed, step);
-    std::string tokens(rows * 4, '\0'), targets(rows * 4, '\0');
-    for (int b = 0; b < B; b++) for (int t = 0; t < T; t++) { int32_t x = batch[b][t], y = batch[b][t + 1]; memcpy(&tokens[((size_t)b * T + t) * 4], &x, 4); memcpy(&targets[((size_t)b * T + t) * 4], &y, 4); }
+    // THE DATA. From a corpus on this machine the trainer cuts the windows out and sends the tokens. From the swarm's corpus it only DESCRIBES them (chunk, offset, length,
+    // who holds the chunk) and the first hop fetches the bytes itself (TCHAIND); without chaining (--no-chain) this process fetches them.
+    std::vector<std::vector<int>> batch; std::vector<std::string> windows;
+    if (swarm_data_) {
+      const auto starts = sample_starts(ntr, T, B, o_.seed, step); std::vector<std::vector<data::Segment>> segs(B); std::set<std::string> names;
+      for (int b = 0; b < B; b++) { segs[b] = layout_.cut(starts[b], (size_t)T + 1); if (segs[b].empty()) throw std::runtime_error("a training window lies outside the corpus"); for (auto& sg : segs[b]) names.insert(sg.shard); }
+      const auto holders = holders_of(names);
+      for (int b = 0; b < B; b++) for (auto& sg : segs[b]) { auto it = holders.find(sg.shard); if (it != holders.end()) sg.holders = it->second; }
+      if (o_.chain) for (int b = 0; b < B; b++) windows.push_back(data::encode_window(segs[b]));
+      else {
+        batch.assign(B, std::vector<int>(T + 1));
+        for (int b = 0; b < B; b++) { std::string w, e; for (auto& sg : segs[b]) { std::string part; if (!data::fetch_segment(sg, nullptr, part, e)) throw std::runtime_error(e); w += part; } for (int i = 0; i <= T; i++) batch[b][i] = (unsigned char)w[i]; }
+      }
+    } else batch = sample_batch(data, ntr, T, B, o_.seed, step);
+    std::string tokens, targets;
+    if (!(swarm_data_ && o_.chain)) {
+      tokens.assign(rows * 4, '\0'); targets.assign(rows * 4, '\0');
+      for (int b = 0; b < B; b++) for (int t = 0; t < T; t++) { int32_t x = batch[b][t], y = batch[b][t + 1]; memcpy(&tokens[((size_t)b * T + t) * 4], &x, 4); memcpy(&targets[((size_t)b * T + t) * 4], &y, 4); }
+    }
     // MICRO-BATCH PIPELINE. The batch is cut into M contiguous groups of sequences. Forward passes are stateless (the backward hop recomputes from its stored
     // input), so they run concurrently, which keeps every hop busy; but gradients ACCUMULATE on a worker in the order its backward calls arrive, and single-process
     // training accumulates sequence by sequence in order. So each hop's backward calls go through a turnstile: micro-batch m may enter hop h only after m-1 has left
@@ -543,8 +583,8 @@ class DistTrainer {
           const int Bm = lo_[m + 1] - lo_[m]; const auto& hs = *routes[g];
           std::string rest; for (size_t h = 1; h < Hg; h++) rest += (rest.empty() ? "" : ";") + hs[h].a.node + "|" + hs[h].a.host + "|" + std::to_string(hs[h].a.port) + "|" + specs(hs[h]);
           if (rest.empty()) rest = "-";
-          std::string pl = tokens.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4) + targets.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
-          auto r = call(hs[0].a, "TCHAIN " + cfgs() + " " + std::to_string(rid) + " " + std::to_string(g) + " 0 " + std::to_string(m) + " " + std::to_string(Bm) + " " + std::to_string(T) + " " + std::to_string(bits(scale)) + " " + specs(hs[0]) + " " + rest, &pl);
+          std::string pl; if (swarm_data_) { for (int i = lo_[m]; i < lo_[m + 1]; i++) pl += windows[i] + "\n"; } else pl = tokens.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4) + targets.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
+          auto r = call(hs[0].a, std::string(swarm_data_ ? "TCHAIND " : "TCHAIN ") + cfgs() + " " + std::to_string(rid) + " " + std::to_string(g) + " 0 " + std::to_string(m) + " " + std::to_string(Bm) + " " + std::to_string(T) + " " + std::to_string(bits(scale)) + " " + specs(hs[0]) + " " + rest, &pl);
           if (r.payload.size() != (size_t)Bm * 4) throw std::runtime_error("bad reply from the first hop");
           for (int i = 0; i < Bm; i++) memcpy(&seq_loss[lo_[m] + i], &r.payload[(size_t)i * 4], 4);
         } catch (...) {
