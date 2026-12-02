@@ -134,7 +134,7 @@ static void print_cluster(const Json& s) {
            hs(n.get("fs_free_bytes").num()).c_str(), wrp.c_str(), pair(n.get("ram_weights_bytes").num() + n.get("ram_kv_bytes").num(), n.get("ram_quota_bytes").num()).c_str(), hr, (int)n.get("sessions").num(), cpu, sh.c_str());
   }
   { auto& tr = s.get("training"); if (!tr.is_null() && tr.get("step").num() > 0)
-      printf("TRAINING %s: step %d/%d | loss %.3f | gnorm %.2f | lr %.5f | %.0f tok/s\n", tr.get("active").b ? "running" : "last run", (int)tr.get("step").num(), (int)tr.get("steps").num(), tr.get("loss").num(), tr.get("gnorm").num(), tr.get("lr").num(), tr.get("tok_s").num()); }
+      { const int ts = (int)tr.get("steps").num(); printf("TRAINING %s: step %d%s | loss %.3f | gnorm %.2f | lr %.5f | %.0f tok/s\n", tr.get("active").b ? "running" : "last run", (int)tr.get("step").num(), ts > 0 ? ("/" + std::to_string(ts)).c_str() : " (no end)", tr.get("loss").num(), tr.get("gnorm").num(), tr.get("lr").num(), tr.get("tok_s").num()); } }
   { auto& rq = s.get("requests"); if (!rq.is_null()) {
       size_t na = rq.get("active").a.size(); printf("REQUESTS %zu running", na);
       for (auto& x : rq.get("active").a) printf(" | %s: %d tok in %.1fs", x.get("id").s.c_str(), (int)x.get("new_tokens").num(), x.get("seconds").num());
@@ -220,7 +220,7 @@ static bool other_leader_alive(const std::string& mdir, const std::string& swarm
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
-      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --no-ram --no-chain]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (distributed training; --steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
     if (A[0] == "cluster-init") {
@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
     if (A[0] == "dtrain") {   // distributed training over the worker pipeline
       DTrainOpts o; o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
       o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);
-      o.snapshot_every = (int)optd("--snapshot-every", 100); o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) { if (a == "--no-ram") o.ram = false; else if (a == "--no-chain") o.chain = false; }
+      o.snapshot_every = (int)optd("--snapshot-every", 100); o.reattach_s = (int)optd("--reattach", 300); o.rescan_s = (int)optd("--rescan", 60); for (auto& a : A) if (a == "--grow") o.grow = true; o.grow_max_layers = (int)optd("--grow-max-layers", 0); o.grow_every = (int)optd("--grow-every", 500); o.grow_free = optd("--grow-free", 0.35); o.constant_lr = opt("--lr-schedule", "cosine") == "constant"; o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) { if (a == "--no-ram") o.ram = false; else if (a == "--no-chain") o.chain = false; }
       return DistTrainer(o).run();
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
@@ -359,7 +359,8 @@ int main(int argc, char** argv) {
       printf("%016llx  (%zu parameters)\n", (unsigned long long)h, total); return 0;
     }
     if (cmd == "train") {
-      std::ifstream f(opt("--data", ""), std::ios::binary); std::string data((std::istreambuf_iterator<char>(f)), {});
+      std::string data = load_corpus(opt("--data", ""));   // a file, or a directory of files
+      const bool const_lr = opt("--lr-schedule", "cosine") == "constant";   // a warm-up and then a constant rate: what a standing dtrain run (--steps 0) uses
       int T = cl.cfg.ctx, B = (int)optd("--batch", 8), steps = (int)optd("--steps", 500); float lr0 = (float)optd("--lr", 3e-3);
       if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
       size_t nval = data.size() / 20, ntr = data.size() - nval;
@@ -388,7 +389,7 @@ int main(int argc, char** argv) {
       const int stop_after = (int)optd("--stop-after", 0);   // test hook: stop early WITHOUT a final checkpoint, like a crash
       for (int step = start; step <= steps; step++) {
         if (stop_after > 0 && step > stop_after) break;
-        float lr = lr_at(step, steps, lr0);
+        float lr = lr_at(step, const_lr ? 0 : steps, lr0);
         m.zero_grads(); double loss = 0;
         auto batch = sample_batch(data, ntr, T, B, seed, step);
         loss = m.fwd_bwd_groups(batch, T, dp_groups);

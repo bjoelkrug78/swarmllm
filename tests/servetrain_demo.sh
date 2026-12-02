@@ -86,7 +86,7 @@ sleep 2; S1=$(curl -s http://$M/status | python3 -I -c 'import sys,json; d=json.
 echo "  2 s later the master still serves: $S1"
 case "$S1" in "training "*) ok "the swarm keeps serving the last published version while the trainer is silent";; *) bad "unexpected state 2 s after the kill: $S1";; esac
 sleep 6; S2=$(curl -s http://$M/status | python3 -I -c 'import sys,json; d=json.load(sys.stdin)["serving"]; print(d["mode"], d["version"])')
-[ "$S2" = "live 0" ] && ok "after 4 s of silence the master leaves training mode: the disk copies (version 0) are served again" || bad "after the silence the master serves: $S2"
+V2=${S2#live }; { [ "${S2%% *}" = live ] && [ "$V2" -ge $((SNAP * 2)) ] && [ $((V2 % SNAP)) = 0 ]; } && ok "after 4 s of silence the master leaves training mode and serves the disk copies - which are the last PUBLISHED version ($V2), not the version the run started from: every snapshot is also made the live copy (hard links, nothing written)" || bad "after the silence the master serves: $S2"
 DT > $D/b2.out 2>&1; RC=$?
 grep -E "restoring|^distributed|stays in service" $D/b2.out | cut -c1-170 | sed 's/^/  /'
 sleep 1; stop_streams

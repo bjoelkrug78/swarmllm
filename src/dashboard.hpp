@@ -67,7 +67,7 @@ function render(s){
   var mx=Math.max.apply(null,hist.concat([1])),pts=hist.map(function(v,i){return (i*6)+','+(44-42*v/mx)}).join(' ');
   $('spark').innerHTML='<polyline fill="none" stroke="#2563eb" stroke-width="2" points="'+pts+'"/>';
   $('perf').textContent=(p.batching?'batching on · avg batch '+(p.avg_batch||0).toFixed(1):'batching off')+' · hop '+(p.avg_hop_ms||0).toFixed(2)+' ms (worker '+(p.avg_worker_compute_ms||0).toFixed(2)+' ms) · recoveries '+(p.recoveries||0);
-  var tr=s.training||{};if(tr.step>0){$('trstep').textContent='step '+tr.step+' / '+tr.steps;$('trsub').textContent=(tr.active?'training now':'last run')+' - loss '+(+tr.loss).toFixed(3);
+  var tr=s.training||{};if(tr.step>0){$('trstep').textContent='step '+tr.step+(tr.steps>0?' / '+tr.steps:' (no end)');$('trsub').textContent=(tr.active?'training now':'last run')+' - loss '+(+tr.loss).toFixed(3);
     var hh=tr.history||[],lo=Math.min.apply(null,hh.concat([99])),hi=Math.max.apply(null,hh.concat([0])),n=Math.max(1,hh.length-1),
       X=function(i){return (i*358/n).toFixed(1)},Y=function(v){return (44-42*(v-lo)/Math.max(1e-9,hi-lo)).toFixed(1)},
       sm=hh.map(function(v,i){var a=Math.max(0,i-9),t=0;for(var k=a;k<=i;k++)t+=hh[k];return t/(i-a+1)}),

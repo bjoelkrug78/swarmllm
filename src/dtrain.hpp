@@ -11,7 +11,9 @@
 #include <condition_variable>
 #include <exception>
 #include <mutex>
+#include <atomic>
 #include <climits>
+#include <csignal>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -33,6 +35,10 @@ struct DTrainOpts {
   int dp = 1;   // data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
   int microbatches = 1;   // the batch is cut into this many groups of sequences that flow through the hops one behind the other (0 = one per hop); the result does not depend on it
   bool chain = true;   // the workers hand activations to each other (TCHAIN); false: every activation goes through this process (the relay)
+  int reattach_s = 300;   // when the leader changes (or the master is gone), wait this long for the swarm's new leader and carry on instead of stopping
+  bool constant_lr = false;   // a warm-up and then a constant learning rate instead of a cosine decay over --steps (a run of --steps 0 always does)
+  int rescan_s = 60;          // a standing run (--steps 0) looks for new or changed corpus files this often (checked when a snapshot is published); 0 = never
+  bool grow = false; int grow_max_layers = 0, grow_every = 500; double grow_free = 0.35;   // a standing run grows the model by a block when the swarm has room: at a publish, if at least grow_every steps passed since the last growth, the model has fewer than grow_max_layers layers (0 = no limit) and at least grow_free of the disks' quota would still be free afterwards
   bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
 };
 
@@ -41,47 +47,90 @@ class DistTrainer {
   explicit DistTrainer(DTrainOpts o) : o_(std::move(o)) {}
 
   int run() {
-    std::ifstream f(o_.data, std::ios::binary); std::string data((std::istreambuf_iterator<char>(f)), {});
-    Json st = status(); read_config(st);
+    // --steps 0: a STANDING run. It has no end: the learning rate is constant after the warm-up, new corpus files are picked up while it runs, a step that cannot
+    // be completed (too few workers for a while) is waited out instead of ending the run, and it stops - cleanly, with a final snapshot - on SIGINT / SIGTERM.
+    const bool standing = o_.steps <= 0;
+    if (standing && !o_.ram) { fprintf(stderr, "--steps 0 (a standing run) needs the training state in RAM: drop --no-ram\n"); return 1; }
+    g_stop.store(false); signal(SIGINT, on_stop_signal); signal(SIGTERM, on_stop_signal);
+    std::string data = load_corpus(o_.data), corpus_sig = corpus_signature(o_.data);
+    Json st; try { st = status(); } catch (LeaderLost& e) { fprintf(stderr, "cannot reach the master: %s\n", e.what()); return 1; }
+    read_config(st);
     const int T = cfg_.ctx;
     if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
-    const size_t ntr = data.size() - data.size() / 20;
+    size_t ntr = data.size() - data.size() / 20;
     long done = 0; std::string err;
-    if (o_.ram) sync_with_snapshots();   // after a reboot or a partial loss: go back to the newest snapshot every shard has
-    if (!find_start(done, err)) { fprintf(stderr, "cannot start: %s\n", err.c_str()); return 1; }   // resumes where the shards' AdamW state says training stopped
-    st = status(); Plan p0; if (!plan(st, p0, err)) { fprintf(stderr, "cannot plan a route: %s\n", err.c_str()); return 1; }
-    printf("distributed training on %zu hops: %zu bytes of data, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), data.size(), count_params(cfg_), o_.batch, T, done + 1, o_.steps);
-    const int last = (o_.stop_after > 0 && o_.stop_after < o_.steps) ? o_.stop_after : o_.steps;
-    if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
-    // With the working state in the workers' RAM the disk copies are not touched while training runs, so the model stays in service: the master serves
-    // it at a published version (the one this run starts from, then every snapshot). Otherwise the model changes on disk with every step: out of service.
-    hold_ = (o_.ram && set_training(true)) ? Hold::Serving : Hold::None;
     struct Resume { DistTrainer* t; ~Resume() { t->release(); } } resume{this};
-    if (o_.ram) {
-      ram_ = enter_ram_mode();
-      if (ram_) printf("working state kept in the workers' RAM, snapshot to disk every %d steps and at the end%s\n", o_.snapshot_every, hold_ == Hold::Serving ? "; the model stays in service (served at its last snapshot)" : "");
-      else fprintf(stderr, "note: a worker cannot keep the training state in RAM (no tmpfs, or not enough RAM): committing every step to disk instead\n");
-    }
-    if (hold_ == Hold::Serving && !ram_) { set_training(false); hold_ = Hold::None; }
-    if (hold_ == Hold::None) { set_maintenance(true); hold_ = Hold::Maintenance; }
-    auto t0 = std::chrono::steady_clock::now(); long cur = done; snap_every_ = o_.snapshot_every; long next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0;   // snapshots sit on multiples of the interval, also after a resume
-    try {
-      for (int step = (int)done + 1; step <= last; step++) {
-        float gn = 0; double loss = run_step(step, data, ntr, gn); cur = step;
-        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        report(step, loss, gn, lr_at(step, o_.steps, o_.lr), (double)(step - done) * o_.batch * T / secs, step < last);
-        if (step % o_.log_every == 0 || step == (int)done + 1 || step == last) {
-          printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, lr_at(step, o_.steps, o_.lr), (double)(step - done) * o_.batch * T / secs); fflush(stdout);
+    try { if (!locate(done, err)) { fprintf(stderr, "cannot start: %s\n", err.c_str()); return 1; } } catch (LeaderLost& e) { fprintf(stderr, "cannot start: %s\n", e.what()); return 1; }
+    { Plan p0; Json st2 = status(); if (!plan(st2, p0, err)) { fprintf(stderr, "cannot plan a route: %s\n", err.c_str()); return 1; }
+      printf("distributed training on %zu hops: %zu bytes of data, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), data.size(), count_params(cfg_), o_.batch, T, done + 1, o_.steps); }
+    const int last = standing ? (o_.stop_after > 0 ? o_.stop_after : INT_MAX) : (o_.stop_after > 0 && o_.stop_after < o_.steps) ? o_.stop_after : o_.steps;
+    if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
+    if (standing) printf("a standing run: no end, constant learning rate %g after the warm-up; stop it with SIGINT or SIGTERM (it ends with a final snapshot)\n", (double)o_.lr);
+    take_hold(true);
+    auto t0 = std::chrono::steady_clock::now(); long cur = done, base = done; snap_every_ = o_.snapshot_every; long next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0;   // snapshots sit on multiples of the interval, also after a resume
+    // A change of leader (or a master that is gone for a while) does not end the run: the trainer waits for the swarm's new leader, finds where training stands
+    // (the shards' own state - exactly what running the same command again does) and goes on.
+    bool continue_after_grow = false;
+    for (;;) {
+      std::string lost;
+      try {
+        for (int step = (int)cur + 1; step <= last; step++) {
+          float gn = 0; double loss = run_step(step, data, ntr, gn); cur = step; stall_s_ = 5;
+          double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load());
+          if (step % o_.log_every == 0 || step == (int)base + 1 || step == last) {
+            printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, (double)lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs); fflush(stdout);
+          }
+          if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) {
+            snapshot(step); next_snap = (step / snap_every_ + 1) * snap_every_;
+            if (standing && o_.rescan_s > 0 && now() - last_scan_ >= o_.rescan_s) {   // the corpus may have grown: batches are drawn from what is there now
+              last_scan_ = now(); const std::string sig = corpus_signature(o_.data);
+              if (sig != corpus_sig) { std::string nd = load_corpus(o_.data); if ((int)nd.size() >= 4 * (T + 1)) { printf("the corpus changed: %zu -> %zu bytes (new batches are drawn from all of it)\n", data.size(), nd.size()); fflush(stdout); data.swap(nd); ntr = data.size() - data.size() / 20; corpus_sig = sig; } }
+            }
+          }
+          if (standing && o_.grow && ram_ && last_snap_ == step && !g_stop.load() && step - last_grow_ >= o_.grow_every) {   // just published: a good moment to grow
+            std::string why; Json stg = status();
+            if (grow_wanted(stg, why)) {
+              if (grow_model(step, done)) { cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0; last_grow_ = step; continue_after_grow = true; break; }
+              last_grow_ = step;   // it did not work: do not try again at once
+            } else if (!why.empty() && now() - last_grow_note_ > 300) { last_grow_note_ = now(); printf("not growing: %s\n", why.c_str()); fflush(stdout); }
+          }
+          if (g_stop.load()) { printf("stop requested: ending after step %d with a final snapshot\n", step); fflush(stdout); break; }
         }
-        if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) { snapshot(step); next_snap = (step / snap_every_ + 1) * snap_every_; }
+        if (continue_after_grow) { continue_after_grow = false; continue; }
+        break;   // all steps done, or a stop was requested
+      } catch (LeaderLost& e) { lost = e.what(); }
+      catch (FatalStep& e) { fprintf(stderr, "training stopped: %s\n", e.what()); return 1; }   // a torn commit: leave the RAM state exactly as it is, the next run completes it
+      catch (std::exception& e) {
+        if (standing && !g_stop.load()) {   // a standing run waits out a step that cannot be completed (too few workers, a network problem), finds where training stands and goes on
+          fprintf(stderr, "a step could not be completed (%s): waiting %d s, then going on from the shards' own state\n", e.what(), stall_s_); fflush(stderr);
+          for (int i = 0; i < stall_s_ * 10 && !g_stop.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          stall_s_ = std::min(60, stall_s_ * 2);
+          if (g_stop.load()) break;
+          if (!recover(done, true, err)) { if (g_stop.load()) break; fprintf(stderr, "training stopped: %s\n", err.c_str()); return 1; }
+          cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0;
+          continue;
+        }
+        fprintf(stderr, "training stopped: %s\n(the model is consistent at the last committed step; run the same command again to resume)\n", e.what());
+        try { finish_ram(cur); } catch (std::exception& e2) { fprintf(stderr, "(the training state stays in the workers' RAM: %s)\n", e2.what()); }
+        return 1;
       }
-    } catch (FatalStep& e) { fprintf(stderr, "training stopped: %s\n", e.what()); return 1; }   // a torn commit: leave the RAM state exactly as it is, the next run completes it
-    catch (std::exception& e) {
-      fprintf(stderr, "training stopped: %s\n(the model is consistent at the last committed step; run the same command again to resume)\n", e.what());
-      try { finish_ram(cur); } catch (std::exception& e2) { fprintf(stderr, "(the training state stays in the workers' RAM: %s)\n", e2.what()); }
-      return 1;
+      if (g_stop.load()) break;   // asked to stop while the leader was away: finish below
+      if (!reattach(lost)) { fprintf(stderr, "training stopped: no leader found within %d s (the model is consistent at the last committed step; run the same command again to resume)\n", o_.reattach_s); return 1; }
+      if (!recover(done, standing, err)) { if (g_stop.load()) break; fprintf(stderr, "training stopped: cannot resume after the change of leader: %s\n", err.c_str()); return 1; }
+      cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0;
+      printf("resumed after the change of leader (term %ld) at step %ld\n", term_, done); fflush(stdout);
+      if (done >= last) break;
     }
-    try { finish_ram(cur); } catch (std::exception& e2) { fprintf(stderr, "(could not finish cleanly: %s; the state stays in the workers' RAM, run the same command again)\n", e2.what()); return 1; }
+    if (g_stop.load()) printf("stopped on request at step %ld\n", cur);
+    for (int tries = 0;; tries++) {
+      try { finish_ram(cur); break; }
+      catch (LeaderLost& e) {
+        if (tries >= 3 || !reattach(e.what())) { fprintf(stderr, "(could not finish cleanly: %s; the state stays in the workers' RAM, run the same command again)\n", e.what()); return 1; }
+        try { take_hold(false); } catch (LeaderLost&) {}
+      }
+      catch (std::exception& e2) { fprintf(stderr, "(could not finish cleanly: %s; the state stays in the workers' RAM, run the same command again)\n", e2.what()); return 1; }
+    }
     printf("trainer network traffic: %llu bytes sent, %llu bytes received (%s)\n", (unsigned long long)net::rpc_tx.load(), (unsigned long long)net::rpc_rx.load(), o_.chain ? "workers pass the activations on themselves" : "every activation goes through the trainer");
     return 0;
   }
@@ -93,15 +142,121 @@ class DistTrainer {
   struct Plan { std::vector<Hop> hops; std::vector<std::vector<Hop>> groups; std::map<std::string, std::vector<Addr>> replicas; std::vector<Addr> nodes; };   // hops: the first group's route (it also holds the total gradient); groups: the routes of the other data-parallel groups
   struct StepFailure : std::runtime_error { std::string node; StepFailure(const std::string& n, const std::string& m) : std::runtime_error(n + ": " + m), node(n) {} };
   struct FatalStep : std::runtime_error { using std::runtime_error::runtime_error; };
+  struct LeaderLost : std::runtime_error { using std::runtime_error::runtime_error; };   // the master is gone, or a worker follows a newer leader than the one this trainer started under
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
   // Every command carries the term of the leader this trainer started under ("@term"): a worker that follows a NEWER leader refuses it, so a trainer that
   // outlived a failover stops instead of working against a stale view of the swarm (a new run resumes from the shards' own state).
   long term_ = 0;
+  static inline std::atomic<bool> g_stop{false};   // a standing run is ended by SIGINT / SIGTERM: it finishes the step in progress and ends with a final snapshot (a second signal ends it at once)
+  static void on_stop_signal(int) { if (g_stop.exchange(true)) _exit(130); }
+  int lr_steps() const { return (o_.constant_lr || o_.steps <= 0) ? 0 : o_.steps; }   // what lr_at() gets: 0 = constant after the warm-up
+  double last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0;
+  // Is there room to grow by one block? The swarm's disks must keep grow_free of their quota free once every replica of the new block (live copy plus the previous
+  // snapshot, 6x the weights) is stored; needs quotas on every node (an unlimited node says nothing about capacity).
+  bool grow_wanted(const Json& st, std::string& why) {
+    const Json& net = st.get("network"); const double quota = net.get("disk_quota_bytes").num(), used = net.get("disk_used_bytes").num(); const int R = std::max(1, (int)st.get("replication").num(1));
+    if (o_.grow_max_layers > 0 && cfg_.layers + 1 > o_.grow_max_layers) { why.clear(); return false; }
+    if (net.get("disk_quota_unlimited_nodes").b || quota <= 0) { why = "a node has no disk quota, so there is no capacity to measure (give every node --disk)"; return false; }
+    const double need = (double)R * 6.0 * (double)shard_bytes(cfg_, "l0"), free_after = (quota - used - need) / quota;
+    if (free_after < o_.grow_free) { char b[160]; snprintf(b, sizeof b, "a new block would leave %.0f%% of the disk quota free (wanted at least %.0f%%)", 100 * free_after, 100 * o_.grow_free); why = b; return false; }
+    return true;
+  }
+  // Grow the model by one block (the swarm's growth is function-preserving: the grown model computes exactly what it did, see Master::grow): publish the final snapshot
+  // and leave RAM mode, let the master grow (the model is out of service for those moments), look at the new shape, go back into RAM mode and carry on.
+  bool grow_model(long step, long& done) {
+    printf("growing the model at step %ld: %d -> %d layers\n", step, cfg_.layers, cfg_.layers + 1); fflush(stdout);
+    try { finish_ram(step); } catch (std::exception& e) { fprintf(stderr, "not growing: could not publish the model first (%s)\n", e.what()); return false; }
+    bool grown = false; std::string msg;
+    for (int tries = 0; tries < 3 && !grown; tries++) {
+      try { Json r = Json::parse(net::http_call(o_.master, "POST", "/admin/grow", "{\"add_layers\":1,\"seed\":1}")); grown = r.get("ok").b; msg = r.get("message").s; }
+      catch (std::exception& e) { msg = e.what(); }
+      if (!grown) std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+    if (!grown) fprintf(stderr, "the master did not grow the model: %s\n", msg.c_str());
+    std::string err;
+    for (int i = 0; i < 60; i++) {   // the new block is created and copied in the background; wait for a consistent model, then look at its shape and where training stands
+      try { read_config(status()); if (locate(done, err)) { take_hold(false); break; } } catch (std::exception& e) { err = e.what(); }
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    last_snap_ = -1; if (grown) printf("grown: %s\n", msg.c_str()); fflush(stdout);
+    return grown;
+  }
   net::Reply rpc_t(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
     return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);
   }
-  Json status() { Json j = Json::parse(net::http_call(o_.master, "GET", "/status")); term_ = (long)j.get("master").get("term").num((double)term_); return j; }
+  std::vector<Addr> known_;   // the workers the master listed last time: whom to ask for the new leader when it is gone
+  Json status() {
+    Json j;
+    try { j = Json::parse(net::http_call(o_.master, "GET", "/status")); } catch (std::exception& e) { throw LeaderLost(std::string("the master does not answer: ") + e.what()); }
+    term_ = (long)j.get("master").get("term").num((double)term_);
+    std::vector<Addr> v; for (auto& n : j.get("nodes").a) { const std::string ad = n.get("address").s; const auto c = ad.rfind(':'); if (c != std::string::npos) v.push_back(Addr{n.get("name").s, ad.substr(0, c), atoi(ad.c_str() + c + 1)}); }
+    if (!v.empty()) known_ = v;
+    return j;
+  }
+  // The master is gone or a newer leader exists: ask the workers who leads (the highest term wins), check that leader answers, adopt its term and wait a moment
+  // for the workers to report to it. false if nobody turns up within --reattach seconds.
+  bool reattach(const std::string& why) {
+    fprintf(stderr, "lost the leader (%s): waiting up to %d s for the swarm's new leader, then training goes on from the shards' own state\n", why.substr(0, 120).c_str(), o_.reattach_s); fflush(stderr);
+    const double deadline = now() + o_.reattach_s;
+    while (now() < deadline && !g_stop.load()) {
+      long best = -1; std::string where;
+      for (auto& a : known_) {
+        auto r = net::rpc(a.host, a.port, "WHO", nullptr, 500, 1500); if (!r.ok) continue;
+        std::istringstream rs(r.line); std::string ok, ctl, http, sw; long t = 0; rs >> ok >> t >> ctl >> http >> sw;
+        if (t > best && http.find(':') != std::string::npos) { best = t; where = http; }
+      }
+      std::vector<std::string> cand; if (!where.empty()) cand.push_back(where); cand.push_back(o_.master);   // a gateway or the old address may lead again
+      for (auto& c : cand) {
+        try {
+          Json j = Json::parse(net::http_call(c, "GET", "/status")); const long t = (long)j.get("master").get("term").num(0);
+          if (t < best) continue;   // a deposed leader that still answers
+          o_.master = c; term_ = t;
+          const size_t want = known_.size(); const double ready = now() + 30;   // the new leader learns the swarm from heartbeats: give it a moment
+          for (;;) { Json k = Json::parse(net::http_call(c, "GET", "/status")); if ((size_t)k.get("nodes_alive").num(0) >= want || now() > ready) { status(); break; } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+          fprintf(stderr, "found the leader at %s (term %ld)\n", c.c_str(), term_); return true;
+        } catch (std::exception&) {}
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    }
+    return false;
+  }
+  // After a failure the run cannot go on from memory (shards may have been restored to an older snapshot, a worker rebooted, the leader changed): find where training
+  // stands in the shards' own state and take the hold again. A standing run keeps trying (the swarm may be short of workers for a while); a finite one tries once.
+  bool recover(long& done, bool patient, std::string& why) {
+    int wait_s = 5;
+    for (;;) {
+      std::string err;
+      try { if (locate(done, err)) { take_hold(false); return true; } why = err; }
+      catch (LeaderLost& e) { why = e.what(); if (!reattach(why)) return false; continue; }
+      catch (std::exception& e) { why = e.what(); }
+      if (!patient || g_stop.load()) return false;
+      fprintf(stderr, "cannot go on yet (%s): trying again in %d s\n", why.substr(0, 150).c_str(), wait_s); fflush(stderr);
+      for (int i = 0; i < wait_s * 10 && !g_stop.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      wait_s = std::min(60, wait_s * 2);
+    }
+  }
+  // Where does training stand, and is the model in a state to continue? (After a reboot or a partial loss: back to the newest snapshot every shard has; after a
+  // killed run: finish or refuse a torn commit.)
+  bool locate(long& done, std::string& err) {
+    if (o_.ram) sync_with_snapshots();
+    return find_start(done, err);
+  }
+  // How the model is held while this run goes on: with the working state in the workers' RAM the disk copies are not touched, so the model stays in service and the
+  // master serves it at a published version (the one this run starts from, then every snapshot); otherwise it changes on disk with every step: out of service.
+  // Also called again after a change of leader: the new master knows nothing of this run yet.
+  void take_hold(bool first) {
+    hold_ = (o_.ram && set_training(true)) ? Hold::Serving : Hold::None;
+    if (o_.ram) {
+      ram_ = enter_ram_mode();
+      if (first) {
+        if (ram_) printf("working state kept in the workers' RAM, snapshot to disk every %d steps and at the end%s\n", o_.snapshot_every, hold_ == Hold::Serving ? "; the model stays in service (served at its last snapshot)" : "");
+        else fprintf(stderr, "note: a worker cannot keep the training state in RAM (no tmpfs, or not enough RAM): committing every step to disk instead\n");
+      }
+    }
+    if (hold_ == Hold::Serving && !ram_) { set_training(false); hold_ = Hold::None; }
+    if (hold_ == Hold::None) { set_maintenance(true); hold_ = Hold::Maintenance; }
+  }
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active) {   // progress for `ctl status` and the dashboard (best effort)
     char b[320]; snprintf(b, sizeof b, "{\"active\":%s,\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
     try { net::http_call(o_.master, "POST", "/admin/train", b); } catch (...) {}
@@ -188,7 +343,7 @@ class DistTrainer {
   }
   net::Reply call(const Addr& a, const std::string& line, const std::string* payload = nullptr, int io_ms = 600000) {
     auto r = rpc_t(a.host, a.port, line, payload, 2000, io_ms);
-    if (!r.ok && r.line.find("stale-term") != std::string::npos) throw FatalStep("the swarm has a newer leader (" + r.line.substr(0, 60) + "): run the same command again, training resumes from the shards' state");
+    if (!r.ok && r.line.find("stale-term") != std::string::npos) throw LeaderLost("the swarm has a newer leader (" + r.line.substr(0, 60) + ")");
     if (!r.ok) {
       std::string node = a.node;   // a chained step names the worker that failed ("ERR @node: reason"), however deep in the chain it was
       if (r.line.rfind("ERR @", 0) == 0) { const size_t c = r.line.find(':', 5); if (c != std::string::npos) node = r.line.substr(5, c - 5); }
@@ -250,6 +405,9 @@ class DistTrainer {
       return false;
     }
     snap_every_ = std::max(o_.snapshot_every, snap_every_ / 2);
+    // Publish = promote: the snapshot becomes the live disk copy as well (a hard link on each worker: nothing is written). So the published version is what a
+    // worker that restarts, or a leader that has just been elected, sees - the served model never falls back to the version this run started from.
+    if (!fin) for (auto& r : ask_all(nodes, "TPROMOTE " + std::to_string(step))) if (!r.ok) fprintf(stderr, "warning: a worker could not make the snapshot its live copy: %s\n", r.line.substr(0, 150).c_str());
     // While the model is served from the snapshots the one before this stays too: sessions that began on it finish there, and the master moves to the new
     // one only once every shard has it. (Otherwise only the newest set is kept: a set is a full copy of weights and optimizer state.)
     ask_all(nodes, "TSNAPGC " + std::to_string(hold_ == Hold::Serving && last_snap_ >= 0 ? last_snap_ : step) + " " + std::to_string(hold_ == Hold::Serving ? kServeGraceS : 0)); last_snap_ = step; return true;
@@ -258,7 +416,7 @@ class DistTrainer {
   static constexpr int kServeGraceS = 30;   // while the model is served from snapshots, a set stays at least this long (the master's view of a worker is a heartbeat old)
   void finish_ram(long step) {   // training ended with a consistent model at `step`: make it durable and go back to ordinary files
     if (!ram_) return;
-    if (!snapshot(step, true)) { fprintf(stderr, "the final snapshot failed: the training state stays in the workers' RAM; run the same command again to continue or to retry\n"); return; }
+    if (last_snap_ != step && !snapshot(step, true)) { fprintf(stderr, "the final snapshot failed: the training state stays in the workers' RAM; run the same command again to continue or to retry\n"); return; }   // (a periodic snapshot at this very step is already the final one)
     auto nodes = alive_nodes(); ask_all(nodes, "TRESTORE " + std::to_string(step)); ram_ = false;   // the disk copies are now the final model
     release();                                                                                         // the master goes back to serving them (sessions on the last snapshot carry on: it is the same version)
     ask_all(nodes, "TSNAPGC 4611686018427387904");                                                     // and only now the snapshot sets can go
@@ -301,6 +459,7 @@ class DistTrainer {
     for (int attempt = 0;; attempt++) {
       try { return try_step(step, data, ntr, gnorm); }
       catch (FatalStep&) { throw; }
+      catch (LeaderLost&) { throw; }
       catch (std::exception& e) {
         if (auto* sf = dynamic_cast<StepFailure*>(&e)) bad_until_[sf->node] = now() + 15;
         fprintf(stderr, "step %d attempt %d failed: %s\n", step, attempt + 1, e.what());
@@ -401,7 +560,7 @@ class DistTrainer {
     double total = 0; for (auto& kv : sq) total += kv.second;
     float gnorm; float cs = grad_clip_scale(total, o_.clip, gnorm);
     // stage the update on every primary (which also sends it to the replicas) ...
-    const float lr = lr_at(step, o_.steps, o_.lr);
+    const float lr = lr_at(step, lr_steps(), o_.lr);
     std::string all; { std::vector<std::function<void()>> jobs; std::mutex wm;
       for (auto& hop : P.hops) for (auto& sh : hop.shards) {
         all += (all.empty() ? "" : ",") + sh;

@@ -3,6 +3,10 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -13,7 +17,31 @@ namespace swarm {
 // One compiled copy (noinline): under -ffast-math two inlined copies can round differently in the last bit, and a learning rate
 // that differs by one bit makes single-process and distributed training drift apart.
 [[gnu::noinline]] inline float lr_at(int step, int steps, float lr0) {
+  if (steps <= 0) return lr0 * std::min(1.f, step / 50.f);   // open-ended: a warm-up, then constant (a run that has no end cannot decay towards one)
   return lr0 * std::min(1.f, step / 50.f) * (0.1f + 0.9f * 0.5f * (1 + std::cos(3.14159265f * step / steps)));
+}
+
+// A corpus is a file, or a directory of files (every regular file in it, in name order, one newline between them). New files can be added to the directory while
+// a standing trainer runs; corpus_signature() tells cheaply whether anything changed.
+inline std::vector<std::string> corpus_files(const std::string& path) {
+  std::vector<std::string> v; std::error_code ec;
+  if (std::filesystem::is_directory(path, ec)) { for (auto& e : std::filesystem::directory_iterator(path, ec)) if (e.is_regular_file(ec)) v.push_back(e.path().string()); std::sort(v.begin(), v.end()); }
+  else v.push_back(path);
+  return v;
+}
+inline std::string load_corpus(const std::string& path) {
+  std::string data; bool first = true;
+  for (auto& f : corpus_files(path)) {
+    std::ifstream in(f, std::ios::binary); if (!in) continue;
+    if (!first) data += '\n';
+    data.append(std::istreambuf_iterator<char>(in), {}); first = false;
+  }
+  return data;
+}
+inline std::string corpus_signature(const std::string& path) {
+  std::string sig; std::error_code ec;
+  for (auto& f : corpus_files(path)) { sig += f + ":" + std::to_string((long long)std::filesystem::file_size(f, ec)) + ":" + std::to_string((long long)std::filesystem::last_write_time(f, ec).time_since_epoch().count()) + ";"; }
+  return sig;
 }
 
 // The B training windows (T+1 bytes each) of optimizer step `step`, drawn from data[0, ntr). A pure function of

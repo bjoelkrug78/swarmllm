@@ -421,15 +421,48 @@ class Worker {
     if (!snap_pending_) return;
     std::lock_guard<std::mutex> lk(mu_); snap_pending_ = snap_gc(snap_floor_, snap_grace_) > 0;
   }
+  // `dst` becomes another name of `src`: no byte is written (a copy only if the file system cannot link). The new name replaces the old one atomically.
+  std::string link_replace(const std::string& src, const std::string& dst) {
+    const std::string tmp = dst + ".lnk"; std::error_code ec; fs::remove(tmp, ec);
+    if (::link(src.c_str(), tmp.c_str()) == 0) { fs::rename(tmp, dst, ec); return ec ? "cannot replace " + dst : ""; }
+    const std::string data = read_nocache(src); if (data.empty()) return "cannot read " + src;
+    return write_atomic(dst, data);
+  }
+  // Publish = promote: the snapshot set of `step` becomes the live disk copy of the shard, by hard links (the live name and the set name are the same file; nothing is
+  // written). The live copy it replaces is first kept as a set of its own (also links) unless a set already holds that version, so a session pinned to it can still be
+  // served. Snapshots are never modified in place and every other writer replaces files by rename, so sharing the file is safe. Callers hold mu_.
+  std::string promote_one(const std::string& s, long step, long v, bool hasopt, bool keep_old) {
+    const std::string base = dpath(s, ".s" + std::to_string(step)); std::string err; const long oldv = disk_version(s);
+    if (oldv == v && fs::exists(dpath(s, ".bin"))) return "";   // already live
+    if (keep_old && oldv >= 0 && fs::exists(dpath(s, ".bin"))) {
+      bool held = false; for (auto& [n, st2, v2] : snap_list()) if (n == s && v2 == oldv) held = true;
+      const std::string ob = dpath(s, ".s" + std::to_string(oldv));
+      if (!held && !fs::exists(ob + ".meta") && !fs::exists(ob + ".bin")) {   // (a set of that name that is not this version: do not touch it)
+        std::error_code ec; const bool oo = fs::exists(dpath(s, ".opt"));
+        if (::link(dpath(s, ".bin").c_str(), (ob + ".bin").c_str()) == 0 && (!oo || ::link(dpath(s, ".opt").c_str(), (ob + ".opt").c_str()) == 0))
+          write_atomic(ob + ".meta", std::to_string(oldv) + " " + std::to_string(oldv) + " " + (oo ? "1" : "0") + "\n");
+        else { fs::remove(ob + ".bin", ec); fs::remove(ob + ".opt", ec); }
+      }
+    }
+    if (hasopt) { if (!(err = link_replace(base + ".opt", dpath(s, ".opt"))).empty()) return err; } else fs::remove(dpath(s, ".opt"));
+    if (!(err = link_replace(base + ".bin", dpath(s, ".bin"))).empty()) return err;
+    { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));   // the version file last: it is what makes the copy visible as that version
+    cache_.invalidate(s); return "";
+  }
+  std::string snap_promote(long step, std::string& done) {
+    for (auto& [s, st, v] : snap_list()) {
+      if (st != step) continue;
+      std::string err = promote_one(s, st, v, fs::exists(dpath(s, ".s" + std::to_string(st) + ".opt")), true); if (!err.empty()) return err;
+      done += (done.empty() ? "" : " ") + s;
+    }
+    return "";
+  }
   std::string snap_restore(long step, std::string& done) {   // make the snapshot of `step` the live disk state and leave RAM mode (step < 0: just leave)
     std::set<std::string> ramv; { std::lock_guard<std::mutex> lk(rmu_); ramv = ramset_; }
     for (auto& [s, st, v] : snap_list()) {
       if (st != step) continue;
-      const std::string base = dpath(s, ".s" + std::to_string(st)), w = read_nocache(base + ".bin"), o = fs::exists(base + ".opt") ? read_nocache(base + ".opt") : ""; std::string err;
-      if (w.empty()) return "snapshot of " + s + " is unreadable";
-      if (!(err = write_atomic(dpath(s, ".bin"), w)).empty()) return err;
-      if (!o.empty()) { if (!(err = write_atomic(dpath(s, ".opt"), o)).empty()) return err; } else fs::remove(dpath(s, ".opt"));
-      { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
+      { std::error_code ec; if (fs::file_size(dpath(s, ".s" + std::to_string(st) + ".bin"), ec) == 0 || ec) return "snapshot of " + s + " is unreadable"; }
+      const std::string err = promote_one(s, st, v, fs::exists(dpath(s, ".s" + std::to_string(st) + ".opt")), false); if (!err.empty()) return err;
       cache_.invalidate_family(s); done += (done.empty() ? "" : " ") + s;
     }
     ram_drop_all(); clear_staged(); for (auto& s : ramv) cache_.invalidate_family(s);
@@ -437,11 +470,12 @@ class Worker {
   }
   long version(const std::string& s) { std::ifstream f(path(s, ".ver")); long v; return (f >> v) ? v : -1; }
   bool have(const std::string& s) { return version(s) >= 0 && fs::exists(path(s, ".bin")); }
-  size_t used(const std::string& except = "") {   // all files of all shards (weights, optimizer state, staged updates), except those of `except`
-    size_t t = 0;
+  size_t used(const std::string& except = "") {   // all files of all shards (weights, optimizer state, staged updates), except those of `except`; a file with several names counts once
+    size_t t = 0; std::set<std::pair<dev_t, ino_t>> seen;
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) {
       if (!e.is_regular_file() || e.path().extension() == ".ver") continue;
       if (!except.empty() && e.path().filename().string().rfind(except + ".", 0) == 0) continue;
+      struct stat sb{}; if (::stat(e.path().c_str(), &sb) == 0 && sb.st_nlink > 1 && !seen.insert({sb.st_dev, sb.st_ino}).second) continue;
       t += e.file_size();
     }
     return t;
@@ -1033,6 +1067,10 @@ class Worker {
     if (cmd == "TSNAP") {   // TSNAP <step> [final]: write every RAM-resident shard to disk as a snapshot set; refused when the write budget is used up, unless it is the final one
       std::string fin; is >> fin;
       std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_write(atol(shard.c_str()), done, fin == "final");
+      return err.empty() ? reply("OK", done) : reply("ERR " + err);
+    }
+    if (cmd == "TPROMOTE") {   // TPROMOTE <step>: the snapshot of <step> (complete on every node) becomes the live disk copy: the published version is also what a restart or a new leader sees
+      std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_promote(atol(shard.c_str()), done);
       return err.empty() ? reply("OK", done) : reply("ERR " + err);
     }
     if (cmd == "TSNAPGC") { long grace = 0; is >> grace; std::lock_guard<std::mutex> lk(mu_); snap_floor_ = atol(shard.c_str()); snap_grace_ = grace; snap_pending_ = snap_gc(snap_floor_, grace) > 0; return reply("OK"); }   // TSNAPGC <step> [<grace s>]: delete the sets older than <step>, except the younger than <grace> seconds
