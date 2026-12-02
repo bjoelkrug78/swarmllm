@@ -2,7 +2,7 @@
 //   the OWNER   holds an Ed25519 key made when the swarm is created; its PUBLIC key is part of the swarm's replicated state, the private key never leaves the owner's
 //               machine. Only the owner may change the model or the swarm: train, push, grow, change replication, maintenance. Everything the owner does is signed.
 //   a NODE      holds a key of its own (see below); it may use the model within its budget (src/budget.hpp).
-//   anyone else may use the model only from the shared public allowance.
+//   anyone else (a machine that runs no node of the swarm) may not use the model at all: the swarm is used by running a node of it.
 // Two credential forms for the owner, both checked with nothing but the owner's public key:
 //   admin request  X-Swarm-Owner: <expiry>.<nonce>.<signature>   bound to ONE request (method, path, body hash) and good for a minute, once (nonces are remembered)
 //   lease          L1.<expiry>.<signature>   a short-lived bearer the trainer / push attach to every command it sends to workers (verifying a signature costs ~2 ms,

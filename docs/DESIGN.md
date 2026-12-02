@@ -8,6 +8,9 @@ resources, so nothing manages several: no swarm names, no choosing between swarm
 swarm keeps is an *identity* (a random ID, so that a node's directory never joins a different swarm by mistake and a restarted leader recognises its own), not a name to choose by. Mixture of experts, later,
 is inside this rule: the experts are parts of the one network, trained together, one mind - never separate models.
 
+**You are in the swarm or you do not use it** (the user's imperative). Using the model means running a node of the swarm: there are no guests, no anonymous pool, no stand-alone gateway or client that talks to a swarm it is not part of. A node's own API port serves its operator
+(no credential needed on that machine); another device of the same operator uses a **token of a running node**; a machine that runs no node is refused (`HTTP 403`, with the way in in the message). The model is for those who feed it - which is also what keeps the budgets honest (below, "Fair use").
+
 Thousands of machines, each with terabytes of disk, cooperating on ONE giant model over LAN or internet - **training and
 inference both distributed**, the model able to grow by adding nodes. It does not have to be fast; it has to scale, survive
 nodes coming and going, and be able to train itself.
@@ -281,7 +284,7 @@ which model version is current and who may change it. Serving and repair can be 
 | option | removes | what stays | volunteer setup | scale | effort |
 |---|---|---|---|---|---|
 | **A. Any node can be the master**: nodes hold a copy of the tiny state; when the master stops answering they elect one (term number + majority, Raft-style, for this one small state) and the winner starts the master role in-process | the fixed machine, the single point of failure | a leader, but any node | unchanged (a join link) | hundreds to ~2k nodes (then delta/hierarchical heartbeats) | small-medium: the master is already a library class |
-| **B. Gateways anywhere**: any node, or a thin process on a user's laptop (`swarmllm gateway`, local API on :8080 for Claude Code), keeps a membership view, plans its own routes and pins its sessions | the API and routing bottleneck | placement and versions stay with the leader | none | - | small |
+| **B. Gateways anywhere**: any node (its API port; a thin stand-alone gateway on a laptop was built and dropped again: using the swarm means running a node), keeps a membership view, plans its own routes and pins its sessions | the API and routing bottleneck | placement and versions stay with the leader | none | - | small |
 | **C. Gossip + deterministic placement**: SWIM-style gossip for liveness; every node computes who holds shard S by weighted rendezvous hashing of (S, node ID); each node repairs its own duties | the repair leader, the registry | agreement on versions (D) | a join link or a LAN beacon | 10k+ | large (reconciler rewrite; views are only eventually equal, so transient over/under-replication) |
 | **D. Authority is a key, not a server**: shards named by content hash; a model version is a manifest of shard hashes plus the step, signed by the owner's key (or a trainer the owner certified); peers verify every shard by hash even from strangers; "current" = the highest valid signature | trust in a central authority; makes untrusted peers safe to copy from; replaces the maintenance gate by immutable epochs (the same objects as the train/serve epochs) | an offline key | the link carries the swarm ID (hash of config + owner key) | - | medium |
 | **E. Bootstrap without a server**: a LAN beacon (multicast) so a node on the same network finds the swarm with no argument; a join link with a few peer addresses; volunteer "seed" nodes with stable names that only introduce and relay for nodes behind a NAT | the need to know a master's address | seeds are replaceable and hold no authority (BitTorrent trackers, Bitcoin DNS seeds) | none on a LAN | - | small (LAN) to medium (relays) |
@@ -292,7 +295,7 @@ What cannot go away, whatever the design: *agreement on who may change the model
 nothing you have to keep running yourself.
 
 Suggested path: **A + B + the LAN beacon first** ("no special machine": `swarmllm start` on any machine creates a swarm and prints a join link,
-every node runs the same executable, a leader is elected automatically, a gateway runs anywhere), then **D** together with security, then
+every node runs the same executable, a leader is elected automatically, every node has a gateway), then **D** together with security, then
 **C** when node counts or churn demand it. Tested on one machine with a swarm of 10 processes: kill or `SIGSTOP` the leader repeatedly while
 serving and training; answers and trained weights must stay identical (the existing fingerprints), the stopped leader must step down on
 seeing a higher term, and no two leaders may ever both accept a write (fencing by term).
@@ -314,8 +317,8 @@ seeing a higher term, and no two leaders may ever both accept a write (fencing b
   refuses to create a swarm where one announces itself, a node directory remembers the swarm it first joined and will not join another (a foreign leader would overwrite its shards), and a restarted master
   recognises its own swarm by the random ID made at creation. A node waits the whole announcement period (2 s) before deciding, so that a second swarm is heard; clients that only look for the leader take the first answer.
 - **Built since**: trainer commands carry the term (a trainer that outlived a failover is refused and stops with a message; running it again resumes), and
-  **gateways** (option B): `swarmllm gateway` and `worker --api-port` forward every connection to the current leader at the TCP level (streaming works, `/admin/`
-  is refused by default), so clients keep one address across failovers (`tests/election_demo.sh`).
+  **gateways** (option B): every node's API port (`node --api-port`) forwards every connection to the current leader at the TCP level (streaming works, `/admin/`
+  is refused by default), so clients keep one address across failovers (`tests/election_demo.sh`). (A stand-alone `swarmllm gateway` existed for a while and was removed: it was a way to use the swarm without being in it.)
 - **Also built**: a trainer that survives a failover without being restarted (a worker answering with a newer term makes it ask the workers `WHO` leads now, wait for the new leader and go on from the shards' own
   state: `tests/failover_train_demo.sh`), and the **owner key** (see "Privileges and identities"): who may change the model does not depend on who leads.
 - **Not yet**: a majority of the electable workers must be alive for an election; no admission (anyone who can reach the leader's control port may join) and no proof that a leader is the leader - a node that wins an election is believed about the term and
@@ -336,9 +339,9 @@ the master role, it shows the dashboard and it answers the API, so every node ca
   everything was stopped, any one node brings the swarm back and the others rejoin (`tests/node_demo.sh`).
 - **Every node shows the dashboard and answers the API**: a gateway to the current leader on every node (on a free port the node remembers in its data directory, listening where the node
   listens: on this machine only when the swarm is local, on the network otherwise); the dashboard lists each node's own address. It is the same page everywhere and survives a failover.
-  The policy for an API that is open on every node is built: every request is charged to a node's token budget or to the guest pool, and training and administration need the owner's key (see "Privileges and identities" and "Fair use").
-- **Every node can use the model from the command line**: `swarmllm ask TEXT` (a raw continuation, streamed; `--chat` for a conversation turn) and `swarmllm chat`; they find a node on
-  the machine or the swarm on the network. `/v1/completions` is the raw OpenAI-style endpoint a base model wants.
+  The policy for an API that every node serves is built: only a node may use the model, every request is charged to a node's token budget (a machine that runs no node is refused), and training and administration need the owner's key (see "Privileges and identities" and "Fair use").
+- **Every node can use the model from the command line**: `swarmllm ask TEXT` (a raw continuation, streamed; `--chat` for a conversation turn) and `swarmllm chat`; they talk to the
+  node on this machine (or the API address of a node given with `--node`; there is no other way in). `/v1/completions` is the raw OpenAI-style endpoint a base model wants.
 
 Still the goal: download one file, run it, and it adds itself to the swarm as a node. There is one binary (`swarmllm`: node, master role, trainer, CLI). What is missing:
 1. **Zero arguments means "join"**: find the swarm (LAN beacon; a join link embedded in the download, in a file next to the binary or in
@@ -550,7 +553,7 @@ disks are, be replicated and repaired like the weights, and be read where it is 
 ## Privileges and identities
 **Status**: built, version 1; what is not done is listed at the end of this section.
 
-The principle (the user's): *using* the model in its current state is open to every contributing node; *changing* it - training, pushing weights, growing, changing replication or the budget policy - needs an elevated credential. Anyone may contribute
+The principle (the user's): *using* the model in its current state is for the nodes of the swarm - whoever contributes a node may use it, nobody else - and *changing* it - training, pushing weights, growing, changing replication or the budget policy - needs an elevated credential. Anyone may contribute
 a node and use the model; only the owner decides what the model becomes. Everything is checked by the receiver against the owner's **public** key, which is part of the swarm's replicated state, so nothing depends on the network or on which node leads.
 
 - **Crypto without dependencies** (`src/crypto.hpp`): SHA-512 and Ed25519 (RFC 8032), written from the RFC in the style of TweetNaCl: about 1 ms to sign and 2 ms to verify. Checked against the FIPS 180-4 and RFC 8032 vectors
@@ -571,19 +574,22 @@ a node and use the model; only the owner decides what the model becomes. Everyth
   | `PUT` and every `T*` command on a worker | the owner's lease |
   | the master's repair and growth commands to workers (`INIT FETCH DROP GROW*`) | the leader's term only: fencing against *stale* leaders, not authentication |
   | a node's heartbeat to the leader | nothing: its key is bound to its ID, but the message is not signed |
-  | reading: the API, `/status`, `/ui`, `pull` | nothing, by design |
+  | using the model: the API (`/v1/*`) | being a node: a request through a node's own API port, a token of a node that is running, or the loopback of the machine that runs the leader; anybody else gets 403 |
+  | reading the swarm's state: `/status`, `/ui`, `pull`, `GET`/`DGET` on a worker | nothing, by design (see "Not done": the data plane is open to whoever can reach a worker) |
 - **Node identity.** Every node makes a key pair of its own (`<dir>/node.key`) next to its random ID and reports the public key with its heartbeat. The leader **binds** the key to the ID the first time it sees the ID (trust on first use; the binding is
   part of the replicated state, so it survives a change of leader) and refuses the same ID with another key (`ERR identity`); the owner can release an ID (`ctl unbind`). The binding buys attribution: only the holder of the key can speak for the node,
   which is what lets a request be charged to a node and to nobody else:
   - a **node token** `N1.<id>.<expiry>.<signature>` (`swarmllm token`, valid for 30 days unless `--days` says otherwise): a bearer the operator puts where the client keeps its API key (`ANTHROPIC_AUTH_TOKEN`, `x-api-key`, `ask --token`); the leader checks it with
     the bound key and remembers the verdict;
-  - the node's own **gateway** vouches for a request that reaches it from the machine it runs on with `X-Swarm-Node: <id>.<time>.<signature>`, where the signature covers the *address of the gateway's connection to the leader*: the assertion is good for that one
-    connection and for a minute, and the gateway deletes any such header a client sent;
-  - a request over loopback straight to the leader is the operator's: charged to the node that runs the leader (to nobody - unlimited - on a dedicated master).
-  Anything else is anonymous and shares the guest pool. A swarmllm token that does not verify is refused (401); any other bearer (a dummy `ANTHROPIC_AUTH_TOKEN=x`) is ignored.
+  - the node's own **API port** (its gateway) vouches for a request that reaches it from the machine it runs on - over loopback or to one of the machine's own addresses - with `X-Swarm-Node: <id>.<time>.<signature>`, where the signature covers the *address of the gateway's connection to the leader*: the assertion is good for that one
+    connection and for a minute. It also adds `X-Swarm-Client: <where the request really came from>` (`127.0.0.1` for this machine). The gateway reads the **whole head** of a request before it forwards anything and deletes every `X-Swarm-Node` and `X-Swarm-Client` header a client sent (a client that sends its
+    request line first and its headers in a later packet gets nothing through: `tests/fairuse_demo.sh` does exactly that);
+  - a request straight to the leader from the leader's own machine (loopback, or to its own address) is the operator's: charged to the node that runs the leader (to nobody - unlimited - on a dedicated master) - unless `X-Swarm-Client` says that a gateway forwarded it for a client somewhere else.
+  A token or an assertion counts only while its node is **running** (alive in the leader's registry): a token is an extension of a node, not a free-standing credential. Anything else - a machine that runs no node - is refused with 403. A swarmllm token that does not verify is refused (401); any other bearer (a dummy `ANTHROPIC_AUTH_TOKEN=x`) is ignored.
 - **Tests**: `tests/privileges_demo.sh` (HTTP admin refused without a credential, with garbage, with another swarm's key, replayed, with a swapped body; workers refuse `TZERO`, `PUT`, `TSNAPGC` over raw TCP without a lease or with a made-up one, and accept a valid one made by the Python
   reference; `dtrain` and `push` stop at once without the key or with the wrong one, and with it a distributed run is bit-identical to single-process training - the lease travels through chained steps and replica updates), `tests/fairuse_demo.sh` for the node side.
 - **Not done, and why it matters**:
+  - *The data plane is open.* Using the model needs a node, but `GET` and `DGET` on a worker's port (the weights, the corpus chunks) answer anybody who can reach that port, so a stranger on the network can copy the model. Closing it needs the same authentication as the control plane (below) and, for the chunks, encryption at rest.
   - *Transport encryption.* The two bearer credentials - a lease (ten minutes) and a node token (30 days) - can be replayed by anyone who can read the network; prompts and answers are in the clear. TLS, or a Noise-style handshake with the node keys, is the item.
   - *An authenticated control plane.* Anyone who can reach the leader's control port may join, and heartbeats and the master's commands are not signed, so a malicious member can lie about what it holds and about its speed (and so claim a bigger budget share).
     Admission by join token, signed heartbeats and verification of volunteers' work (redundant compute on a sample of hops, signed model versions) are the items.
@@ -594,28 +600,28 @@ a node and use the model; only the owner decides what the model becomes. Everyth
 ## Fair use
 **Status**: built, version 1 - a token budget for every node; what it does not do yet is listed at the end of this section.
 
-Anyone who connects a node may use the swarm's model for their own purposes, and **how much** follows from **how much the node gives**. Because the swarm's capacity is measurable it can be divided: each node gets a budget of tokens (prompt and generated) per
+Whoever runs a node of the swarm may use its model for their own purposes - and nobody else may - and **how much** follows from **how much the node gives**. Because the swarm's capacity is measurable it can be divided: each node gets a budget of tokens (prompt and generated) per
 second, its share of what the whole swarm can serve. (A *budget* here, so as not to confuse it with the LLM's tokens; a token is a byte in this model.) `src/budget.hpp` is the arithmetic, `tests/test_budget.cpp` and `tests/fairuse_demo.sh` check it.
 
 **The arithmetic as built.**
 - **Capacity K** (tokens per second the whole swarm could serve if all its compute served): set by the owner (`ctl budget capacity N`) or *estimated* as the larger of a guess from the nodes (for each, threads x min(200, max(0.5, 5% of one thread's measured flops / 2 flops per
   parameter)) tokens per second) and the best throughput seen while the swarm was busy, divided by `1 - f_train`. The speed of a thread is a short benchmark every node runs in the background after it starts (`SWARMLLM_BENCH_GFLOPS` overrides it). The estimate follows the best throughput seen
   with a half-life of about seven hours; when the model grows, so that a token costs more, it adapts slowly, so after a growth step the owner may want to set `capacity`.
-- **A part of the swarm's compute is reserved for training, so the budgets add up to *less* than what the swarm can do.** `f_train` (`train-reserve`, default 0.25) of K is never given to requests: the serving capacity is `C = (1 - f_train) K`, and everything below - the guest pool,
-  every node's share - is carved out of C. Seen from one node it is a tax: a fraction of what it contributes goes into training the shared model that everybody then uses. The tests include random policies and node sets and check that the sum never exceeds `(1 - f_train) K`.
-- **The guest pool**: `guest-reserve` (default 0.10) of C belongs to anyone who is not a node, and to the first moments of a new one. One address may use a quarter of it.
-- **A node's entitlement**: `r_i = (C - guest pool) x w_i / sum(w)` with `w_i = threads x speed x availability x ramp-up`. Availability is a six-hour moving average of "was there" (so a laptop that sleeps at night earns less than a machine that does not), and the ramp-up lets a new node's weight grow from a quarter to
+- **A part of the swarm's compute is reserved for training, so the budgets add up to *less* than what the swarm can do.** `f_train` (`train-reserve`, default 0.25) of K is never given to requests: the serving capacity is `C = (1 - f_train) K`, and every node's share
+  is carved out of C. Seen from one node it is a tax: a fraction of what it contributes goes into training the shared model that everybody then uses. The tests include random policies and node sets and check that the sum never exceeds `(1 - f_train) K`.
+- **No pool for outsiders.** All of C is divided among the nodes: there are no guests, so nobody has a share without contributing (an earlier version kept `guest-reserve` of C for anonymous callers; it was removed with the nodes-only rule).
+- **A node's entitlement**: `r_i = C x w_i / sum(w)` with `w_i = threads x speed x availability x ramp-up`. Availability is a six-hour moving average of "was there" (so a laptop that sleeps at night earns less than a machine that does not), and the ramp-up lets a new node's weight grow from a quarter to
   its full value over an hour (`ramp`, default 3600 s), which is the first answer to cheap identities (below). The leader recomputes it about once a second from the nodes that are alive; a node that leaves gives its share to the rest.
 - **A token bucket per node** that refills at `r_i` and holds `burst` seconds of it (default 120). A request costs its `max_tokens` plus a quarter token per prompt token (`prompt-cost`: reading a prompt is parallel and cheap), reserved when it is admitted and refunded for what was not generated when it ends - however it ends:
-  the reservation is released by a guard object, also when the client disconnects. Anonymous callers need two buckets to allow: their address's and the guest pool's.
+  the reservation is released by a guard object, also when the client disconnects.
 - **A guarantee, not a wall (work-conserving).** The leader measures the load it has admitted (a decaying sum, about ten seconds); while it is below 80% of C a node may spend beyond its bucket and go into debt (bounded: four buckets), which its refill pays off before it may borrow again. When the swarm is busy, a node whose bucket
   cannot cover the request gets **429** with `Retry-After` (the time its refill needs) and the `x-ratelimit-rate-tokens-per-second` and `x-ratelimit-remaining-tokens` headers; a node's own successful requests carry the headers too. Claude Code and the SDKs already back off on exactly this answer.
   The owner's lease and the operator of a dedicated master are not limited (they count towards the load). At most 256 generations run at once whoever asks (429).
 - **Training is not scheduled against serving yet.** The reserve keeps the *admitted* serving load below C; it does not make the workers prefer a training step over a request. So the reserve means what it says only while K is right (set `capacity` when you know it); a hard guarantee would need workers that give training
   steps priority and yield at a step boundary when requests arrive - the elasticity argument for work-conserving both ways.
 
-**Who is charged** is the question of identity (see "Privileges and identities"): the node whose gateway the request came through, the node whose token it carries, the operator on the machine of the leader, else the guest pool. **Visible**: `/status` has a `budget` block (capacity and whether it is estimated, serving capacity,
-guest pool, load, the sum of all budgets, and per node its rate, bucket, spending, admissions and refusals), `ctl status` prints it as the BUDGET section, the dashboard has a "Token budgets" table and a serving-capacity card. The policy is the owner's (`ctl budget capacity|train-reserve|guest-reserve|burst|ramp|prompt-cost`),
+**Who is charged** is the question of identity (see "Privileges and identities"): the node whose gateway the request came through, the node whose token it carries (while that node runs), the operator on the machine of the leader; nobody else is served. **Visible**: `/status` has a `budget` block (capacity and whether it is estimated, serving capacity,
+load, the sum of all budgets, and per node its rate, bucket, spending, admissions and refusals), `ctl status` prints it as the BUDGET section, the dashboard has a "Token budgets" table and a serving-capacity card. The policy is the owner's (`ctl budget capacity|train-reserve|burst|ramp|prompt-cost`),
 kept in the swarm's state; availability and first-seen times are saved with it every two minutes.
 
 **Besides budgets, limits that need no identity** (so that a flood cannot take the leader down): 512 connections at once and 64 per address (four times that from this machine), a request must arrive within 15 s (a client that dribbles it is cut off), a body is at most 4 MB (413), a gateway carries at most 512 connections (503).
@@ -624,8 +630,7 @@ kept in the swarm's state; availability and first-seen times are saved with it e
 - **Contribution is declared, not verified.** `w_i` uses a node's own thread count and benchmark and the leader's availability measure; a node can lie. The numerics contract makes verification cheap - a hop's result is bit-identical on every honest node of the same instruction set, so the leader can re-run a sample of hops on
   a second replica and compare bits - but audits are not built. The target metric is *verified work* (compute delivered, plus weights for storage held per replica, RAM and bandwidth, averaged over a window like BOINC's recent average credit); v1 pays for declared compute only, so a storage-only volunteer with a big disk and a weak CPU earns little.
 - **Cheap identities.** A random ID costs nothing. The ramp-up and the fixed pool (a new node dilutes everybody, including the other new nodes, instead of adding to the total) limit what an ID can take at once, but one person can still run many IDs on one machine, each declaring its threads. Per-machine and per-subnet limits, or verified work, are needed.
-- Balances are in the leader's memory: after a change of leader every bucket starts full (at worst one extra bucket per node), and gateways do not hold leases of a node's budget (the leader is asked per request, which is one map lookup). A gateway does not forward the client's address, so anonymous callers behind one node's gateway share that
-  address's allowance.
+- Balances are in the leader's memory: after a change of leader every bucket starts full (at worst one extra bucket per node), and gateways do not hold leases of a node's budget (the leader is asked per request, which is one map lookup).
 - The currency is the token (a quarter token per prompt token); a cost that depends on the model size and the context ("compute units") is not modelled, and there is no explicit welcome budget beyond the first bucket and the ramp-up.
 - **Alternatives** considered: a credit ledger (earn by serving, spend by using, saved over time) is more flexible but needs a trusted, replicated ledger and invites inflation tricks, so shares first; a flat limit per node is simpler but ignores contribution, which is the point.
 

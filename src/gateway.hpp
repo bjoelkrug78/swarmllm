@@ -40,7 +40,13 @@ class Gateway {
 
  private:
   Resolver resolve_; bool allow_admin_; Signer sign_; std::atomic<int> port_{0}, active_{0};
-  static bool loopback(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; return getpeername(fd, (sockaddr*)&a, &l) == 0 && a.sin_family == AF_INET && (ntohl(a.sin_addr.s_addr) >> 24) == 127; }
+  static std::string peer_ip(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; char ip[INET_ADDRSTRLEN] = ""; if (getpeername(fd, (sockaddr*)&a, &l) == 0) inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip); return ip; }
+  // The client is on THIS machine: it connected over loopback, or to one of this machine's own addresses (a connection to your own address is answered from that same address).
+  static bool same_machine(int fd) {
+    sockaddr_in p{}, l{}; socklen_t pl = sizeof p, ll = sizeof l;
+    if (getpeername(fd, (sockaddr*)&p, &pl) != 0 || getsockname(fd, (sockaddr*)&l, &ll) != 0 || p.sin_family != AF_INET) return false;
+    return (ntohl(p.sin_addr.s_addr) >> 24) == 127 || p.sin_addr.s_addr == l.sin_addr.s_addr;
+  }
   static std::string local_addr(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; char ip[INET_ADDRSTRLEN] = ""; if (getsockname(fd, (sockaddr*)&a, &l) != 0) return ""; inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip); return std::string(ip) + ":" + std::to_string(ntohs(a.sin_port)); }
 
   static bool send_all(int fd, const char* p, size_t n) { while (n) { ssize_t w = send(fd, p, n, MSG_NOSIGNAL); if (w <= 0) return false; p += w; n -= (size_t)w; } return true; }
@@ -50,8 +56,10 @@ class Gateway {
   }
   void serve(int c) {
     net::set_timeout(c, 10000);
-    std::string head; char buf[65536];
-    while (head.find('\n') == std::string::npos && head.size() < 16384) { ssize_t n = recv(c, buf, sizeof buf, 0); if (n <= 0) return; head.append(buf, (size_t)n); }
+    std::string head; char buf[65536]; size_t hend = std::string::npos;
+    // The WHOLE head is read before anything is forwarded (up to the blank line, as the leader's own parser does): what is added or removed below must apply to every header the leader will see.
+    while ((hend = head.find("\r\n\r\n")) == std::string::npos && head.size() < 16384) { ssize_t n = recv(c, buf, sizeof buf, 0); if (n <= 0) return; head.append(buf, (size_t)n); }
+    if (hend == std::string::npos || hend > 16384) { reply(c, 431, "Request Header Fields Too Large", "{\"error\":\"the request head is too large\"}"); return; }
     const size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
     if (sp1 == std::string::npos || sp2 == std::string::npos) { reply(c, 400, "Bad Request", "{\"error\":\"not an HTTP request\"}"); return; }
     const std::string path = head.substr(sp1 + 1, sp2 - sp1 - 1);
@@ -63,13 +71,17 @@ class Gateway {
     }
     if (b < 0) { unreachable++; reply(c, 503, "Service Unavailable", "{\"error\":\"the swarm has no reachable leader right now\"}"); return; }
     net::set_timeout(b, 600000); net::set_timeout(c, 600000); forwarded++;
-    {   // Who is asking? A client may not claim to be a node: drop any such header it sent. A request from THIS machine is its operator's: the node signs for it (bound to this
-      // very connection, so it cannot be replayed on another), and the leader charges the request to this node's budget.
-      for (size_t pos = head.find('\n'); pos != std::string::npos && pos + 1 < head.size();) {
-        const size_t e = head.find('\n', pos + 1); const std::string ln = head.substr(pos + 1, (e == std::string::npos ? head.size() : e + 1) - pos - 1);
-        if (ln.size() > 13 && strncasecmp(ln.c_str(), "x-swarm-node:", 13) == 0) { head.erase(pos + 1, ln.size()); continue; }
+    {   // Who is asking? A client may not claim to be a node, or to be somewhere it is not: drop every such header it sent (only in the head: the body is not touched). A request from THIS
+      // machine is its operator's: the node signs for it (bound to this very connection, so it cannot be replayed on another), and the leader charges the request to this node's budget.
+      std::string h = head.substr(0, hend + 2); const std::string rest = head.substr(hend + 2);   // h: the request line and the headers, each line ending in CRLF; rest: the blank line and what has arrived of the body
+      for (size_t pos = h.find('\n'); pos != std::string::npos && pos + 1 < h.size();) {
+        const size_t e = h.find('\n', pos + 1); const std::string ln = h.substr(pos + 1, (e == std::string::npos ? h.size() : e + 1) - pos - 1);
+        if ((ln.size() > 13 && strncasecmp(ln.c_str(), "x-swarm-node:", 13) == 0) || (ln.size() > 15 && strncasecmp(ln.c_str(), "x-swarm-client:", 15) == 0)) { h.erase(pos + 1, ln.size()); continue; }
         pos = e; }
-      if (sign_ && loopback(c)) { const std::string v = sign_(local_addr(b)); const size_t nl = head.find('\n'); if (!v.empty() && nl != std::string::npos) head.insert(nl + 1, "X-Swarm-Node: " + v + "\r\n"); }
+      const bool here = same_machine(c); const size_t nl = h.find('\n');
+      h.insert(nl + 1, "X-Swarm-Client: " + (here ? std::string("127.0.0.1") : peer_ip(c)) + "\r\n");   // where the request really came from: the leader trusts "this machine" only if it really did
+      if (sign_ && here) { const std::string v = sign_(local_addr(b)); if (!v.empty()) h.insert(nl + 1, "X-Swarm-Node: " + v + "\r\n"); }
+      head = h + rest;
     }
     if (!send_all(b, head.data(), head.size())) { close(b); return; }
     pollfd p[2] = {{c, POLLIN, 0}, {b, POLLIN, 0}}; bool open[2] = {true, true};

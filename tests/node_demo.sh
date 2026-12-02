@@ -1,7 +1,8 @@
 #!/bin/bash
 # There is ONE kind of node. It stores shards, computes, may take the master role, serves the dashboard and answers the API. Nothing here uses `cluster-init` or the
 # `master` command: the first node CREATES the swarm (`node --new`), every other node only says what it offers and finds the swarm on the network.
-#   1) four nodes: every one of them shows the dashboard and gives the same answers; the model can be used from the command line (`ask`) through any of them
+#   1) four nodes: every one of them shows the dashboard and gives the same answers; the model can be used from the command line (`ask`) through any of them - and only through a node:
+#      on a machine that runs none, `ask` has nothing to talk to
 #   2) the node that created the swarm (and leads it) is killed: another leads, every remaining node still shows the dashboard and answers alike
 #   3) the creator is started again with the same command: it JOINS (it does not create a second swarm)
 #   4) the whole swarm is stopped and ONE node (not the creator) is started: it resumes the swarm by itself from the state it holds; the others rejoin; same answers
@@ -43,6 +44,8 @@ X=$($T ask "Hello" --node 127.0.0.1:$(port 2) --max-tokens 40 --temperature 0 | 
 [ -n "$X" ] && [ "$X" = "$Y" ] && ok "command line: swarmllm ask through node 2 and through node 4 gives the same text: '$(echo "$X" | tr '\n' ' ' | cut -c1-50)'" || bad "ask differs or is empty ('$X' vs '$Y')"
 C1=$($T ask "hello swarm" --chat --node 127.0.0.1:$(port 3) --max-tokens 30 --temperature 0); [ "$C1" = "$A" ] && ok "swarmllm ask --chat gives exactly the API's answer" || bad "ask --chat '$C1' differs from the API's '$A'"
 CH=$(printf 'hello swarm\n/quit\n' | $T chat --node 127.0.0.1:$(port 1) --max-tokens 30 --temperature 0 | tr -d '\n'); [ -n "$CH" ] && ok "swarmllm chat works (piped): '$(echo "$CH" | cut -c1-40)'" || bad "chat printed nothing"
+mkdir -p $D/nohome; OUT=$(HOME=$D/nohome $T ask "hello" 2>&1); RC=$?
+[ $RC != 0 ] && echo "$OUT" | grep -q "no node of the swarm is running on this machine" && ok "on a machine that runs no node there is nothing to ask: '$(echo "$OUT" | head -1 | cut -c1-90)...' (the swarm is used by running a node of it)" || bad "ask without a node on this machine: rc $RC '$OUT'"
 
 echo; echo "== 2) the node that created the swarm (and leads it) is killed"
 kill -9 ${NP[1]}; sleep 1

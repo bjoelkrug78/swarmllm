@@ -1,8 +1,8 @@
 #!/bin/bash
-# Privileges. Anyone may USE the model; only the OWNER may change the swarm. The owner is a key pair made when the swarm is created (`node --new`): the public key is part of
+# Privileges. Only the NODES of the swarm may USE the model (a machine that runs none is refused); only the OWNER may change it. The owner is a key pair made when the swarm is created (`node --new`): the public key is part of
 # the replicated state, the private key stays in a file on the owner's machine. Everything that changes the model or the swarm - HTTP admin requests, and the commands the trainer
 # and `push` send to workers - must be signed with it. Checked against a swarm of three nodes (created with one command, no cluster-init):
-#   usage is open; admin requests are refused without a credential, with garbage, with another swarm's key, with a replayed request; the owner's request works;
+#   usage needs a node (and no credential on a machine that runs one); admin requests are refused without a credential, with garbage, with another swarm's key, with a replayed request; the owner's request works;
 #   workers refuse training and push commands without the owner's lease (raw TCP, so no tool of ours is in between), and accept a valid one;
 #   `dtrain` and `push` need the key (clear messages without it or with the wrong one) and WITH it distributed training is bit-identical to single-process training.
 export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47315}   # a private beacon port: never mix with a real swarm on this network
@@ -44,9 +44,10 @@ LEADER=$(curl -s http://127.0.0.1:$P1/status | jget 'd["master"]["address"]'); P
 [ -n "$PKP" ] && ok "the swarm's state carries the owner's PUBLIC key ($PKP...); leader at $LEADER" || bad "no owner in the status"
 $T ctl 127.0.0.1:$P1 status | grep -q "^OWNER   key" && ok "ctl status says so: $($T ctl 127.0.0.1:$P1 status | grep '^OWNER' | cut -c1-110)" || bad "ctl status does not show the owner"
 
-echo; echo "== using the model is open"
-A=$($T ask "hello" --node 127.0.0.1:$P1 --max-tokens 20 --temperature 0 | head -c 100); [ -n "$A" ] && ok "ask works with no credential at all" || bad "ask does not work"
-C=$(curl -s -m 30 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d '{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'); [ "$C" = 200 ] && ok "and so does a plain request to the leader (HTTP $C)" || bad "plain request: HTTP $C"
+echo; echo "== using the model is for the nodes of the swarm: no credential is needed on a machine that runs one"
+A=$($T ask "hello" --node 127.0.0.1:$P1 --max-tokens 20 --temperature 0 | head -c 100); [ -n "$A" ] && ok "ask through this machine's node needs no credential (the node vouches for its own operator)" || bad "ask does not work"
+C=$(curl -s -m 30 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d '{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'); [ "$C" = 200 ] && ok "and so does a plain request to the leader from this machine (HTTP $C)" || bad "plain request: HTTP $C"
+C=$(curl -s -m 30 -o $D/resp.json -w '%{http_code}' -H "X-Swarm-Client: 10.9.8.7" http://$LEADER/v1/messages -d '{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'); [ "$C" = 403 ] && ok "a client on a machine that runs no node is refused: HTTP $C - $(jget 'd["error"]["message"][:90]' < $D/resp.json)" || bad "a client of another machine: HTTP $C"
 
 echo; echo "== administering needs the owner's signature (HTTP)"
 code() { curl -s -o $D/resp.json -w '%{http_code}' "$@"; }
@@ -84,5 +85,5 @@ OUT=$(env -u SWARMLLM_OWNER_KEY HOME=$D/nohome $T push $D/ref --master $LEADER 2
 [ $RC != 0 ] && echo "$OUT" | grep -q "HTTP 401" && ok "push without the key is refused before anything is touched: '$(echo "$OUT" | tail -1 | cut -c1-110)'" || bad "push without a key: rc $RC '$OUT'"
 OUT=$($T push $D/ref --master $LEADER 2>&1); RC=$?; rm -rf $D/pulled2; $T pull $D/pulled2 --master $LEADER > /dev/null 2>&1
 [ $RC = 0 ] && [ "$(fp $D/pulled2)" = "$REF" ] && ok "push with the key works (back in service, $(echo "$OUT" | tail -1 | cut -c1-60))" || bad "push with the key: rc $RC; $(echo "$OUT" | tail -2 | tr '\n' ' ' | cut -c1-200)"
-A2=$($T ask "hello" --node 127.0.0.1:$P1 --max-tokens 20 --temperature 0 | head -c 100); [ -n "$A2" ] && ok "and the model is in service for everyone afterwards" || bad "no answer after push"
-[ $fail = 0 ] && echo "PASS: anyone may use the model, only the owner may change it" || { echo "FAIL"; exit 1; }
+A2=$($T ask "hello" --node 127.0.0.1:$P1 --max-tokens 20 --temperature 0 | head -c 100); [ -n "$A2" ] && ok "and the model is in service for the nodes afterwards" || bad "no answer after push"
+[ $fail = 0 ] && echo "PASS: the nodes use the model, only the owner may change it" || { echo "FAIL"; exit 1; }

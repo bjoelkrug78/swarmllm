@@ -94,13 +94,13 @@ class Server {
     for (size_t o = 0; o < s.size();) { ssize_t n = send(fd, s.data() + o, s.size() - o, MSG_NOSIGNAL); if (n <= 0) throw std::runtime_error("client gone"); o += n; }
   }
   static void respond(int fd, int code, const std::string& body, const char* ctype = "application/json", const std::string& extra = "") {
-    const char* msg = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : code == 500 ? "Internal Server Error" : code == 503 ? "Service Unavailable" : "Bad Request";
+    const char* msg = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : code == 500 ? "Internal Server Error" : code == 503 ? "Service Unavailable" : "Bad Request";
     send_all(fd, "HTTP/1.1 " + std::to_string(code) + " " + msg + "\r\nContent-Type: " + ctype + "\r\n" + extra +
                      "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
   }
   // A refused request: 401 (a credential that does not check out) or 429 (the budget is used up and the swarm is busy) in the shape the Anthropic and OpenAI clients expect.
   static void refuse(int fd, const Admission& a) {
-    Json e = Json::object(); e.set("type", "error").set("error", Json::object().set("type", a.code == 429 ? "rate_limit_error" : a.code == 401 ? "authentication_error" : "api_error").set("message", a.message));
+    Json e = Json::object(); e.set("type", "error").set("error", Json::object().set("type", a.code == 429 ? "rate_limit_error" : a.code == 401 ? "authentication_error" : a.code == 403 ? "permission_error" : "api_error").set("message", a.message));
     respond(fd, a.code, e.dump(), "application/json", a.headers + (a.retry_after > 0 ? "Retry-After: " + std::to_string(a.retry_after) + "\r\n" : std::string()));
   }
   struct Ticket { Backend& be; Admission ad; int prompt; int used = 0; ~Ticket() { be.settle(ad, prompt, used); } };   // charges what the request really used, whatever way it ends
@@ -188,7 +188,8 @@ class Server {
         while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back(); const size_t c = ln.find(':');
         if (c != std::string::npos) { std::string k = ln.substr(0, c), v = ln.substr(c + 1); for (auto& ch : k) ch = (char)tolower((unsigned char)ch); while (!v.empty() && v[0] == ' ') v.erase(0, 1); hdr[k] = v; }
         pos = e; }
-      sockaddr_in pa{}; socklen_t pl = sizeof pa; char ip[INET_ADDRSTRLEN] = ""; if (getpeername(fd, (sockaddr*)&pa, &pl) == 0) inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); hdr[":peer"] = ip; hdr[":peerport"] = std::to_string(ntohs(pa.sin_port)); }
+      sockaddr_in pa{}; socklen_t pl = sizeof pa; char ip[INET_ADDRSTRLEN] = ""; if (getpeername(fd, (sockaddr*)&pa, &pl) == 0) inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); hdr[":peer"] = ip; hdr[":peerport"] = std::to_string(ntohs(pa.sin_port));
+      sockaddr_in la{}; socklen_t ll = sizeof la; char lip[INET_ADDRSTRLEN] = ""; if (getsockname(fd, (sockaddr*)&la, &ll) == 0) inet_ntop(AF_INET, &la.sin_addr, lip, sizeof lip); hdr[":local"] = lip; }   // (":local": the address the client connected TO)
     { std::string out; int code = 200; if (be_.admin(method, path, body, hdr, out, code)) return respond(fd, code, out); }
     if (method == "GET" && (path == "/ui" || path == "/")) { std::string h = be_.ui(); if (!h.empty()) return respond(fd, 200, h, "text/html; charset=utf-8"); }
     if (method == "GET" && (path == "/status" || path == "/health")) return respond(fd, 200, be_.status().dump());

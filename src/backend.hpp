@@ -19,7 +19,7 @@ struct ServiceUnavailable : std::runtime_error { using std::runtime_error::runti
 struct Served { long version = -1; int moved = 0; };
 inline thread_local Served g_served;
 
-// The headers of an HTTP request (names lower-cased), plus ":peer" - the address the connection came from.
+// The headers of an HTTP request (names lower-cased), plus ":peer" - the address the connection came from - and ":local" - the address it connected to.
 using Headers = std::map<std::string, std::string>;
 
 // What the entry point decided about a request: it may run (and is accounted for at the end), or it is refused with an HTTP code, a message and a Retry-After.
