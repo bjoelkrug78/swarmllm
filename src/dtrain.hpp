@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <set>
@@ -41,7 +42,8 @@ struct DTrainOpts {
   int reattach_s = 300;   // when the leader changes (or the master is gone), wait this long for the swarm's new leader and carry on instead of stopping
   bool constant_lr = false;   // a warm-up and then a constant learning rate instead of a cosine decay over --steps (a run of --steps 0 always does)
   int rescan_s = 60;          // a standing run (--steps 0) looks for new or changed corpus files this often (checked when a snapshot is published); 0 = never
-  bool grow = false; int grow_max_layers = 0, grow_every = 500; double grow_free = 0.35;   // a standing run grows the model by a block when the swarm has room: at a publish, if at least grow_every steps passed since the last growth, the model has fewer than grow_max_layers layers (0 = no limit) and at least grow_free of the disks' quota would still be free afterwards
+  bool grow = false; int grow_max_layers = 0, grow_every = 500; double grow_free = 0.35, grow_gain = 0.01;   // a standing run grows the model by a block when the swarm has room AND the current size has had its say: at a publish, if grow_every steps passed since the last growth, the loss over the last grow_every steps improved by less than grow_gain (1%) against the grow_every steps before, the model has fewer than grow_max_layers layers (0 = no limit) and at least grow_free of the disks' quota would still be free afterwards
+  int repair_every_s = 300;   // a standing run opens a REPAIR WINDOW at a publish when the leader has copies to make or drop (a node joined, one left, an always-on node needs its copy): at most this often (0 = never)
   bool yield = true;   // a standing run gives way to the swarm's users: while requests are served it takes only the share of the time the owner's policy reserves for training (--no-yield: always full speed)
   std::string trainer;   // this run's name: the leader lets ONE trainer train the model at a time (the swarm's own trainer is `auto-<node>`)
   bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
@@ -66,9 +68,14 @@ class DistTrainer {
     { const std::string owner = st.get("master").get("owner").s;   // training changes the model: if the swarm has an owner, only the owner's key may do it
       if (!owner.empty()) {
         const crypto::KeyPair* k = auth::owner_key();
-        if (!k) { fprintf(stderr, "this swarm has an owner (public key %s...) and training needs the owner's key: give it with --owner-key FILE, $SWARMLLM_OWNER_KEY or ~/.swarmllm/owner.key\n", owner.c_str()); return 1; }
+        if (!k) {   // no owner key here: a node the owner has allowed to train may do it with its own key (--trainer-key)
+          const crypto::KeyPair* t = auth::trainer_key(); bool allowed = false; if (t) for (auto& e : st.get("master").get("trainers").a) if (e.get("pk").s == crypto::hex(t->pk, 32)) allowed = true;
+          if (t && allowed) { printf("training as a node the owner has allowed to train (key %.16s...)\n", crypto::hex(t->pk, 32).c_str()); goto owner_ok; }
+          if (t) { fprintf(stderr, "this node's key (%.16s...) is not allowed to train this swarm: the owner allows it with `swarmllm ctl trainer allow NODE`\n", crypto::hex(t->pk, 32).c_str()); return 1; }
+          fprintf(stderr, "this swarm has an owner (public key %s...) and training needs the owner's key: give it with --owner-key FILE, $SWARMLLM_OWNER_KEY or ~/.swarmllm/owner.key (or train as a node the owner allowed: --trainer-key)\n", owner.c_str()); return 1; }
         if (k->pk_hex().rfind(owner, 0) != 0) { fprintf(stderr, "the owner key %s is not this swarm's: the swarm's owner has public key %s... (this key: %.16s...)\n", auth::find_owner_key().c_str(), owner.c_str(), k->pk_hex().c_str()); return 1; }
       } }
+    owner_ok:
     const int T = cfg_.ctx;
     if (swarm_data_) { std::string e; if (!load_layout(e)) { fprintf(stderr, "no corpus to train on: %s\n(give --data FILE, or put a corpus into the swarm first: swarmllm data add FILE)\n", e.c_str()); return 1; } }
     const size_t total = swarm_data_ ? layout_.total : data.size();
@@ -113,12 +120,18 @@ class DistTrainer {
               if (sig != corpus_sig) { std::string nd = load_corpus(o_.data); if ((int)nd.size() >= 4 * (T + 1)) { printf("the corpus changed: %zu -> %zu bytes (new batches are drawn from all of it)\n", data.size(), nd.size()); fflush(stdout); data.swap(nd); ntr = data.size() - data.size() / 20; corpus_sig = sig; } }
             }
           }
-          if (standing && o_.grow && ram_ && last_snap_ == step && !g_stop.load() && step - last_grow_ >= o_.grow_every) {   // just published: a good moment to grow
+          { const size_t cap = 2 * (size_t)std::max(10, o_.grow_every); grow_hist_.push_back(loss); while (grow_hist_.size() > cap) grow_hist_.pop_front(); }
+          if (standing && o_.grow && ram_ && last_snap_ == step && !g_stop.load() && step - last_grow_ >= o_.grow_every && grow_plateau()) {   // just published, and more training at this size no longer helps: a good moment to grow
             std::string why; Json stg = status();
             if (grow_wanted(stg, why)) {
-              if (grow_model(step, done)) { cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0; last_grow_ = step; continue_after_grow = true; break; }
+              if (grow_model(step, done)) { cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0; last_grow_ = step; grow_hist_.clear(); continue_after_grow = true; break; }
               last_grow_ = step;   // it did not work: do not try again at once
             } else if (!why.empty() && now() - last_grow_note_ > 300) { last_grow_note_ = now(); printf("not growing: %s\n", why.c_str()); fflush(stdout); }
+          }
+          if (standing && ram_ && last_snap_ == step && !g_stop.load() && o_.repair_every_s > 0 && now() - last_repair_ >= o_.repair_every_s) {   // just published: the leader repairs only while nobody holds the model, so give it a window if it has something to do
+            int pending = 0; try { pending = (int)status().get("life").get("repairs_pending").num(); } catch (std::exception&) {}
+            if (pending > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(2500)); try { pending = (int)status().get("life").get("repairs_pending").num(); } catch (std::exception&) { pending = 0; } }   // (the leader's view of the nodes lags a heartbeat or two behind a publish: what is still pending after that is real)
+            if (pending > 0) { last_repair_ = now(); if (repair_window(step, done, pending)) { cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0; continue_after_grow = true; break; } }
           }
           if (g_stop.load()) { printf("stop requested: ending after step %d with a final snapshot\n", step); fflush(stdout); break; }
         }
@@ -176,7 +189,14 @@ class DistTrainer {
   static inline std::atomic<bool> g_active{false};   // a run is going on (before it starts a stop signal simply ends the process)
   static inline std::atomic<bool> g_stop{false};   // a standing run is ended by SIGINT / SIGTERM: it finishes the step in progress and ends with a final snapshot (a second signal ends it at once)
   int lr_steps() const { return (o_.constant_lr || o_.steps <= 0) ? 0 : o_.steps; }   // what lr_at() gets: 0 = constant after the warm-up
-  double last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0;
+  double last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0; std::deque<double> grow_hist_;   // grow_hist_: the losses of the last steps at this size (twice grow_every of them)
+  // Has the current size had its say? The mean loss of the last grow_every steps against the grow_every before: if it fell by less than grow_gain, more training at this size no longer helps and
+  // capacity (a new block, computing what the model computes now) is what the model lacks. Too few steps at this size to tell: no.
+  bool grow_plateau() const {
+    const size_t W = (size_t)std::max(10, o_.grow_every); if (grow_hist_.size() < 2 * W) return false;
+    double a = 0, b = 0; for (size_t i = 0; i < W; i++) { a += grow_hist_[grow_hist_.size() - 2 * W + i]; b += grow_hist_[grow_hist_.size() - W + i]; }
+    a /= (double)W; b /= (double)W; return (a - b) < o_.grow_gain * std::max(1e-9, a);
+  }
   // Is there room to grow by one block? The swarm's disks must keep grow_free of their quota free once every replica of the new block (live copy plus the previous
   // snapshot, 6x the weights) is stored; needs quotas on every node (an unlimited node says nothing about capacity).
   bool grow_wanted(const Json& st, std::string& why) {
@@ -185,10 +205,34 @@ class DistTrainer {
     if (net.get("disk_quota_unlimited_nodes").b || quota <= 0) { why = "a node has no disk quota, so there is no capacity to measure (give every node --disk)"; return false; }
     const double need = (double)R * 6.0 * (double)shard_bytes(cfg_, "l0"), free_after = (quota - used - need) / quota;
     if (free_after < o_.grow_free) { char b[160]; snprintf(b, sizeof b, "a new block would leave %.0f%% of the disk quota free (wanted at least %.0f%%)", 100 * free_after, 100 * o_.grow_free); why = b; return false; }
+    // The always-on nodes keep a copy of every shard (with one of them: the whole model): the model only grows while THEY have room for the new block too - past that it waits for another always-on node.
+    double aq = 0, au = 0; int nao = 0; for (auto& n : st.get("nodes").a) if (n.get("always_on").b && n.get("state").s == "alive") { nao++; aq += n.get("quota_bytes").num(); au += n.get("used_bytes").num(); }
+    if (nao > 0) {
+      if (aq <= 0) { why = "an always-on node has no disk quota, so there is no capacity to measure (give every node --disk)"; return false; }
+      const double fa = (aq - au - 6.0 * (double)shard_bytes(cfg_, "l0")) / aq;
+      if (fa < o_.grow_free) { char b[200]; snprintf(b, sizeof b, "a new block would leave %.0f%% of the always-on node(s)' disk quota free (wanted at least %.0f%%): the model waits for another always-on node", 100 * fa, 100 * o_.grow_free); why = b; return false; }
+    }
     return true;
   }
   // Grow the model by one block (the swarm's growth is function-preserving: the grown model computes exactly what it did, see Master::grow): publish the final snapshot
   // and leave RAM mode, let the master grow (the model is out of service for those moments), look at the new shape, go back into RAM mode and carry on.
+  // A REPAIR WINDOW. A standing run never ends, and while a run holds the model the leader does not copy shards (a copy would be of a state that changes every step), so a node that joined,
+  // a seed that needs its copy of every shard, a node that came back with outdated shards would wait for ever. So at a publish - when every replica holds the same version - the run lets go for a
+  // moment: it leaves RAM mode, the leader repairs until nothing is pending (or two minutes have passed), and the run takes the model back, now with the new replicas, at the same step.
+  double last_repair_ = 0;
+  bool repair_window(long step, long& done, int pending) {
+    printf("repair window at step %ld: %d shard(s) to copy or drop; training lets go of the model for a moment\n", step, pending); fflush(stdout);
+    try { finish_ram(step); } catch (std::exception& e) { fprintf(stderr, "no repair window: could not publish the model first (%s)\n", e.what()); return false; }
+    const double t0 = now(); int quiet = 0;
+    for (int i = 0; i < 240 && !g_stop.load(); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      try { const Json s = status(); if (s.get("life").get("repairs_pending").num() == 0 && s.get("health").s != "red") { if (++quiet >= 3) break; } else quiet = 0; } catch (std::exception&) {}
+    }
+    std::string err;
+    for (int i = 0; i < 90; i++) { try { read_config(status()); if (locate(done, err)) { take_hold(false); break; } } catch (std::exception& e) { err = e.what(); } std::this_thread::sleep_for(std::chrono::seconds(1)); }
+    last_snap_ = -1; printf("repair window over after %.0f s: training goes on from step %ld\n", now() - t0, done); fflush(stdout);
+    return true;
+  }
   bool grow_model(long step, long& done) {
     printf("growing the model at step %ld: %d -> %d layers\n", step, cfg_.layers, cfg_.layers + 1); fflush(stdout);
     try { finish_ram(step); } catch (std::exception& e) { fprintf(stderr, "not growing: could not publish the model first (%s)\n", e.what()); return false; }
@@ -326,7 +370,7 @@ class DistTrainer {
   }
   double pace_checked_ = 0, reserve_ = 0.25, paced_s_ = 0; bool busy_ = false;
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active) {   // progress for `ctl status` and the dashboard (best effort)
-    char b[320]; snprintf(b, sizeof b, "{\"active\":%s,\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
+    char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
     try { auth::admin_call(o_.master, "/admin/train", b); } catch (...) {}
   }
   void set_maintenance(bool on) {

@@ -17,6 +17,7 @@
 #include "backup.hpp"
 #include "grow.hpp"
 #include "intent.hpp"
+#include "numerics.hpp"
 #include "signals.hpp"
 #include "train.hpp"
 #include "worker.hpp"
@@ -355,7 +356,7 @@ static bool print_hibernation(const std::string& dir) {
   std::string held; for (auto& s : mine) held += (held.empty() ? "" : " ") + s;
   printf("HIBERNATING  no swarm is awake on this network. The model is stored in this machine's directory %s and ready: start a node and it wakes.\n", dir.c_str());
   printf("  swarm %.8s | model d=%d, %d layers, %d heads, context %d (%zu parameters in %d shards) at version %ld%s | replication %d\n", swarm_id.c_str(), c.d, c.layers, c.heads, c.ctx, count_params(c), shards, version, step >= 0 ? (", optimizer step " + std::to_string(step)).c_str() : "", R);
-  printf("  this node keeps %zu of the %d shards (%s: %s)%s\n", mine.size(), shards, hs((double)bytes).c_str(), held.c_str(), (int)mine.size() < shards ? " - the others are on other nodes; the swarm is awake once every shard has a node" : "");
+  printf("  this node keeps %zu of the %d shards (%s: %s)%s\n", mine.size(), shards, hs((double)bytes).c_str(), held.c_str(), (int)mine.size() < shards ? " - the others are on other nodes; the swarm is awake once every shard has a node" : " - the whole model: this node alone can wake the swarm");
   printf("  %s\n", intent ? ("the swarm trains by itself (" + (args.empty() ? std::string("default options") : args) + "): as soon as the model is whole again and a node that holds the owner's key is up, training goes on from the last snapshot").c_str() : "training: off (swarmllm ctl train on makes the swarm train by itself)");
   return true;
 }
@@ -385,6 +386,8 @@ static void print_cluster(const Json& s) {
       printf("MASTER  term %d  api %s  control :%d | up %s | rss %s | load %.1f on %d hw threads | state dir free %s\n", (int)ms.get("term").num(), ms.get("address").s.c_str(), (int)ms.get("control_port").num(), dur(ms.get("uptime_s").num()).c_str(),
              hs(ms.get("rss_bytes").num()).c_str(), ms.get("load1").num(), (int)ms.get("hw_threads").num(), hs(ms.get("state_dir_fs_free_bytes").num()).c_str());
       printf("OWNER   %s\n", ms.get("owner").s.empty() ? "none: an OPEN swarm - anyone who can reach it may train, push to and administer it" : ("key " + ms.get("owner").s + "...: only the owner's signature may train, push, grow or change replication; the model is used by running a node").c_str());
+      { auto& sd = s.get("life").get("always_on"); if (!sd.is_null()) for (auto& e : sd.a) printf("ALWAYS-ON %s is %s and holds %ld of %ld shards%s\n", e.get("label").s.c_str(), e.get("alive").b ? "up" : "down", (long)e.get("shards").num(), (long)e.get("of").num(), e.get("shards").num() >= e.get("of").num() && e.get("of").num() > 0 ? ": the whole model - this node alone can wake the swarm" : ""); }
+      { auto& tl = ms.get("trainers"); if (!tl.is_null() && !tl.a.empty()) { std::string l; for (auto& e : tl.a) l += (l.empty() ? "" : ", ") + e.get("label").s; printf("TRAINERS nodes the owner allowed to train: %s (they sign a training run with their own key and nothing else)\n", l.c_str()); } }
       { auto& lf = s.get("life"); if (!lf.is_null()) {
           const std::string ts = lf.get("training").s, note = lf.get("note").s; const auto& trn = s.get("training");
           printf("LIFE    %s | %s%s%s\n", lf.get("state").s == "awake" ? "awake" : "waking (the model is not complete yet)",
@@ -581,8 +584,9 @@ static int cmd_chat() {
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
+  auth::trainer_key_override() = opt("--trainer-key", "");   // the node key of a node the owner allowed to train (the swarm runs its trainer with it)
   auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)
-  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "version" || A[0] == "grow" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
       "  cluster-init --dir D --layers 8 --d 128 --replication 2 | master --dir D --port 7000 --http 7080\n  data add PATH... [--chunk 4M] | data list | data cat [FILE] | data clear   (the corpus that lives in the swarm; dtrain without --data trains on it)\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
@@ -615,6 +619,7 @@ int main(int argc, char** argv) {
       printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
+    if (A[0] == "version") { printf("swarmllm %s (computes with: %s)\n", SWARMLLM_VERSION, numerics_class().c_str()); return 0; }
     if (A[0] == "leader") {   // where is the leader of the swarm on this network?
       auto v = beacon::discover(3.5, false); if (v.empty()) { fprintf(stderr, "no swarm announced itself on this network\n"); return 1; }
       for (auto& i : v) printf("leader  term %lu  API http://%s:%d  control %s:%d  (swarm %s)\n", i.term, i.http_host.c_str(), i.http_port, i.ctl_host.c_str(), i.ctl_port, i.swarm_id.substr(0, 8).c_str());
@@ -657,7 +662,7 @@ int main(int argc, char** argv) {
       wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
-      wo.eligible = !nomaster;
+      wo.eligible = !nomaster; wo.always_on = has_flag("--always-on");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
       // is none; a swarm that already announces itself makes it an error, because there is only one. Every other node only says what it offers and finds the swarm by
@@ -703,7 +708,7 @@ int main(int argc, char** argv) {
       // (a run is named after its machine and user: running the same command again after a crash is the SAME trainer, it takes over at once; another machine's run waits for the first to be gone)
       o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
       o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);
-      o.snapshot_every = (int)optd("--snapshot-every", 100); o.reattach_s = (int)optd("--reattach", 300); o.rescan_s = (int)optd("--rescan", 60); for (auto& a : A) if (a == "--grow") o.grow = true; o.grow_max_layers = (int)optd("--grow-max-layers", 0); o.grow_every = (int)optd("--grow-every", 500); o.grow_free = optd("--grow-free", 0.35); o.constant_lr = opt("--lr-schedule", "cosine") == "constant"; o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) { if (a == "--no-ram") o.ram = false; else if (a == "--no-chain") o.chain = false; else if (a == "--no-yield") o.yield = false; }
+      o.snapshot_every = (int)optd("--snapshot-every", 100); o.reattach_s = (int)optd("--reattach", 300); o.rescan_s = (int)optd("--rescan", 60); for (auto& a : A) if (a == "--grow") o.grow = true; o.grow_max_layers = (int)optd("--grow-max-layers", 0); o.grow_every = (int)optd("--grow-every", 500); o.grow_free = optd("--grow-free", 0.35); o.grow_gain = optd("--grow-gain", 0.01); o.repair_every_s = (int)optd("--repair-every", 300); o.constant_lr = opt("--lr-schedule", "cosine") == "constant"; o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) { if (a == "--no-ram") o.ram = false; else if (a == "--no-chain") o.chain = false; else if (a == "--no-yield") o.yield = false; }
       return DistTrainer(o).run();
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
@@ -725,6 +730,21 @@ int main(int argc, char** argv) {
         }
         if (!any) { print_cluster(Json::parse(http_call(addr, "GET", "/status"))); return 0; }
         printf("%s\n", auth::admin_call(addr, "/admin/budget", b.dump()).c_str()); return 0;
+      }
+      if (what == "trainer") {   // swarmllm ctl [HOST:HTTP] trainer [list | allow NODE | remove NODE]: which nodes may train besides the owner's (the owner allows a node, e.g. one that runs around the clock)
+        const std::string sub = A.size() > k + 1 ? A[k + 1] : "list";
+        if (sub == "allow" || sub == "remove") {
+          if (A.size() <= k + 2) { fprintf(stderr, "usage: swarmllm ctl trainer allow NODE | remove NODE   (NODE: the node's ID, or the start of it, as ctl status shows it)\n"); return 2; }
+          const std::string who = A[k + 2]; Json r = Json::parse(auth::admin_call(addr, "/admin/trainer", Json::object().set(sub, who).dump()));
+          if (!r.get("ok").b) { fprintf(stderr, "%s\n", r.get("message").s.c_str()); return 1; }
+          if (sub == "allow") printf("node %s may train from now on: the owner's key is not needed on it. It signs training runs with its own key and nothing else (no push, no corpus, no policy); `swarmllm ctl trainer remove %s` takes it back\n", net::disp(r.get("node").s).c_str(), who.c_str());
+          else printf("node %s may not train any more (a run it has started ends at its next lease)\n", net::disp(r.get("node").s).c_str());
+          return 0;
+        }
+        Json st = Json::parse(http_call(addr, "GET", "/status")); const auto& tl = st.get("master").get("trainers").a;
+        if (tl.empty()) printf("no node has been allowed to train: only the owner's key trains (swarmllm ctl trainer allow NODE)\n");
+        else { printf("nodes the owner allowed to train (besides the owner's key):\n"); for (auto& e : tl) printf("  %s  (key %.16s...)\n", e.get("label").s.c_str(), e.get("pk").s.c_str()); }
+        return 0;
       }
       if (what == "train") {   // swarmllm ctl [HOST:HTTP] train [on [OPTIONS] | off | status]: should the swarm train by itself?
         const std::string sub = A.size() > k + 1 ? A[k + 1] : "status";

@@ -1,5 +1,6 @@
 #!/bin/bash
-# A standing run that GROWS the model by itself when the swarm has room (`dtrain --steps 0 --grow`). At a publish, if enough steps have passed since the last growth, the
+# A standing run that GROWS the model by itself when the swarm has room (`dtrain --steps 0 --grow`). At a publish, if enough steps have passed since the last growth, the loss has stopped
+# improving at this size (here: always, --grow-gain 1000; tests/growth_default_demo.sh is about that part), the
 # model is below its maximum and the disks would still keep a wanted share of their quota free, the trainer publishes the model, lets the master grow it by one block (the
 # growth is function-preserving: the grown model computes exactly what it did), goes back into RAM mode with the new shape and trains on. Checked: (1) it grows twice, at the
 # steps it says, and ends cleanly; the final weights are bit-identical to the same operations on ONE machine (train, grow the model and its checkpoint, train on, grow, train on);
@@ -29,7 +30,7 @@ status_layers() { curl -s http://$M/status | python3 -I -c 'import sys,json; d=j
 
 echo "== 1) the run grows the model twice by itself (2 -> 3 -> 4 layers), then ends cleanly"
 start_cluster a || exit 1
-DT --grow --grow-max-layers 4 --grow-every 40 --grow-free 0.5 > $D/a.out 2>&1 & TP=$!
+DT --grow --grow-max-layers 4 --grow-every 20 --grow-gain 1000 --grow-free 0.5 > $D/a.out 2>&1 & TP=$!   # (--grow-gain 1000: the loss always counts as having stopped improving: this test is about ROOM)
 until [ "$(last_step $D/a.out)" -ge 130 ] 2>/dev/null || ! kill -0 $TP 2>/dev/null; do sleep 0.05; done
 kill -TERM $TP; wait $TP; RC=$?; S=$(last_step $D/a.out)
 [ $RC = 0 ] && ok "SIGTERM: clean stop at step $S" || bad "exit code $RC: $(tail -3 $D/a.out | tr '\n' ' ' | cut -c1-240)"
@@ -53,7 +54,7 @@ B=$(curl -s -m 60 localhost:18081/v1/messages -d '{"max_tokens":40,"temperature"
 [ -n "$A" ] && [ "$A" = "$B" ] && ok "the grown swarm answers like the grown single-machine model" || bad "answers differ"
 
 echo; echo "== 2) with too little room it does not grow, and says why"
-DT --grow --grow-max-layers 8 --grow-every 20 --grow-free 0.99999 > $D/b.out 2>&1 & TP=$!
+DT --grow --grow-max-layers 8 --grow-every 20 --grow-gain 1000 --grow-free 0.99999 > $D/b.out 2>&1 & TP=$!
 until [ "$(last_step $D/b.out)" -ge $((S + 50)) ] 2>/dev/null || ! kill -0 $TP 2>/dev/null; do sleep 0.05; done
 kill -TERM $TP; wait $TP
 grep -q "^growing" $D/b.out && bad "it grew although the disks would have been too full" || ok "no growth"

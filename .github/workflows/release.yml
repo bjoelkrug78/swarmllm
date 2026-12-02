@@ -1,0 +1,66 @@
+# Releases (docs/DESIGN.md, "Releases and portable numerics"; README, "Releases").
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# builds the portable binary on GitHub, runs the unit tests, packages it (swarmllm-v0.1.0-linux-x86_64.tar.gz + a .sha256) and attaches both to a DRAFT release: look at it on the repository's
+# Releases page and press "Publish release" when you are happy. "Run workflow" on the Actions page builds the packages without a release (they are kept as an artifact for 90 days).
+# What is built: Linux x86-64 (AVX2 + FMA, glibc 2.27 or later, one file). macOS and Windows are not built yet: the code needs a port first (see the design chapter); the macOS job below is a
+# place to try that port, only run by hand.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      try_macos:
+        description: 'also try the macOS build (not working yet: it is where the port is tried)'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: clang 20 and cmake   # (a release is built with the compiler of the author's own builds: nodes of one swarm must do the same arithmetic, see src/numerics.hpp)
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 20
+          sudo apt-get install -y cmake
+      - name: build, test, package
+        run: CXX=clang++-20 scripts/package-release.sh "${GITHUB_REF_NAME}" linux-x86_64
+      - name: what was built
+        run: |
+          ls -l dist
+          mkdir /tmp/check && tar xzf dist/*.tar.gz -C /tmp/check && /tmp/check/*/swarmllm version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*.tar.gz*
+  macos-arm64:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.try_macos }}
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/package-release.sh "${GITHUB_REF_NAME}" macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*.tar.gz*
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-x86_64]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          draft: true
+          generate_release_notes: true

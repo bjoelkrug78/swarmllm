@@ -11,10 +11,10 @@
 namespace swarm::intent {
 
 inline const std::set<std::string>& valued() {   // options that take a number
-  static const std::set<std::string> s = {"--batch", "--lr", "--seed", "--snapshot-every", "--log-every", "--retries", "--reattach", "--rescan", "--microbatches", "--dp", "--grow-max-layers", "--grow-every", "--grow-free"};
+  static const std::set<std::string> s = {"--batch", "--lr", "--seed", "--snapshot-every", "--log-every", "--retries", "--reattach", "--rescan", "--microbatches", "--dp", "--grow-max-layers", "--grow-every", "--grow-free", "--grow-gain", "--repair-every"};
   return s;
 }
-inline const std::set<std::string>& bare() { static const std::set<std::string> s = {"--grow", "--no-chain", "--no-yield"}; return s; }
+inline const std::set<std::string>& bare() { static const std::set<std::string> s = {"--grow", "--no-grow", "--no-chain", "--no-yield"}; return s; }
 
 inline std::vector<std::string> split(const std::string& args) { std::istringstream is(args); std::vector<std::string> v; std::string t; while (is >> t) v.push_back(t); return v; }
 

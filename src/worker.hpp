@@ -51,6 +51,7 @@
 #include "json.hpp"
 #include "signals.hpp"
 #include "net.hpp"
+#include "numerics.hpp"
 #include "ramtier.hpp"
 #include "shards.hpp"
 
@@ -64,6 +65,7 @@ struct WorkerOpts {
   std::string name, dir, host, advertise, master_host = "127.0.0.1";
   int port = 0, master_port = 7000, threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
+  bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
   bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
   bool lead_now = false; std::string http_hint;   // this node has just CREATED the swarm (worker --new): it starts the master role at once, as the first leader (http_hint: the API port to try)
   std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/swarmllm-<hash of the data directory> (must be RAM)
@@ -138,7 +140,13 @@ class Worker {
   // (`swarmllm master --term N`) that dies with this one. A master that hears of a newer term steps down; workers refuse commands of an older term.
   std::mutex lmu_;
   std::string leader_host_, leader_http_, swarm_id_, voted_for_, owner_pk_; int leader_port_ = 0;   // owner_pk_: the swarm's owner (hex public key) from the replicated state; "" = an open swarm
-  auth::LeaseCache leases_;
+  auth::LeaseCache leases_; std::set<std::string> trainers_;   // trainers_: public keys of the nodes the owner allowed to train (replicated state; guarded by lmu_ like owner_pk_)
+  void read_keys(const std::string& state) {   // owner and trainers from a copy of the replicated state (the caller holds lmu_, or nobody else runs yet)
+    std::istringstream st(state); std::string ln; std::set<std::string> tr; std::string own;
+    while (std::getline(st, ln)) { std::istringstream ls(ln); std::string k; if (!(ls >> k)) continue; if (k == "owner") ls >> own; else if (k == "trainer") { std::string id, pk; if ((ls >> id >> pk) && pk.size() == 64) tr.insert(pk); } }
+    if (tr != trainers_) leases_.clear();   // (a permission was given or taken back: no lease that was checked before may stand)
+    owner_pk_ = own; trainers_ = tr;
+  }
   unsigned long cur_term_ = 0, leader_term_ = 0, seq_ = 0;   // highest term I took part in / term of the leader I follow / version of my copy of the state
   double last_ok_ = 0, elect_wait_ = 0, last_look_ = 0;
   struct Peer { std::string id, host; int port = 0; bool elig = true, alive = true; };
@@ -149,7 +157,8 @@ class Worker {
   void init_election() {
     { std::ifstream f(o_.dir + "/election.txt"); std::string v; if (f >> cur_term_ >> v) voted_for_ = v == "-" ? "" : v; }
     { std::ifstream f(o_.dir + "/swarm.id"); f >> swarm_id_; }
-    { std::ifstream f(state_dir() + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; if (!(ls >> k)) continue; if (k == "seq") ls >> seq_; else if (k == "owner") ls >> owner_pk_; } }
+    { std::ifstream f(state_dir() + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; if (!(ls >> k)) continue; if (k == "seq") ls >> seq_; } }
+    { std::ifstream f(state_dir() + "/master.txt"); std::stringstream ss; ss << f.rdbuf(); read_keys(ss.str()); }
     leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
   }
   void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
@@ -169,7 +178,7 @@ class Worker {
     if (at != std::string::npos && seq > seq_) {   // I am behind: keep the master's durable state, atomically
       fs::create_directories(state_dir()); const std::string f = state_dir() + "/master.txt";
       { std::ofstream o(f + ".tmp"); o << r.payload.substr(at + 3); } fs::rename(f + ".tmp", f); seq_ = seq;
-      { std::istringstream st(r.payload.substr(at + 3)); std::string ln; owner_pk_.clear(); while (std::getline(st, ln)) { std::istringstream ls(ln); std::string k; if ((ls >> k) && k == "owner") ls >> owner_pk_; } }   // who the owner is (empty: an open swarm)
+      read_keys(r.payload.substr(at + 3));   // who the owner is (empty: an open swarm) and which nodes may train
     }
   }
   void rediscover() {   // the leader is silent: maybe a new one announced itself on the network
@@ -274,16 +283,18 @@ class Worker {
       const Json st = Json::parse(net::http_call(http, "GET", "/status"));
       if (st.get("health").s == "red") { why = "the model is not complete yet (some shard has no live copy)"; return false; }
       if (st.get("data").get("shards").num() == 0) { why = "the swarm holds no corpus yet (swarmllm data add FILE)"; return false; }
-      if (st.get("training").get("active").b && st.get("training").get("trainer").s != trainer_id()) { why = "another trainer is running (" + st.get("training").get("trainer").s + ")"; return false; }
-      return true;
+      return true;   // (whether somebody else trains is the leader's to say: it refuses a second trainer while the first one keeps reporting, and this node tries again later)
     } catch (std::exception& e) { why = e.what(); return false; }
   }
   pid_t spawn_trainer(const std::string& args) {
     std::error_code ec; const std::string exe = fs::read_symlink("/proc/self/exe", ec).string(); if (ec) return -1;
     std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; }
-    std::vector<std::string> v = {"swarmllm", "dtrain"}; for (auto& t : intent::split(args)) v.push_back(t);   // (the first occurrence of an option wins: the owner's own come first)
-    for (const char* t : {"--steps", "0", "--master", "", "--owner-key", "", "--trainer-id", "", "--supervised", "--log-every", "50"}) v.push_back(t);
-    for (size_t i = 0; i < v.size(); i++) { if (v[i] == "--master") v[i + 1] = http; else if (v[i] == "--owner-key") v[i + 1] = o_.dir + "/owner.key"; else if (v[i] == "--trainer-id") v[i + 1] = trainer_id(); }
+    std::vector<std::string> v = {"swarmllm", "dtrain"}; bool no_grow = false, has_grow = false;
+    for (auto& t : intent::split(args)) { if (t == "--no-grow") no_grow = true; else { if (t == "--grow") has_grow = true; v.push_back(t); } }   // (the first occurrence of an option wins: the owner's own come first)
+    if (!no_grow && !has_grow) v.push_back("--grow");   // THE SWARM GROWS BY DEFAULT: a block is added when the disks have room and more training at this size no longer helps (`ctl train on --no-grow` for a model of one size)
+    const bool owner = fs::exists(o_.dir + "/owner.key");   // the owner's key if it is here, else this node's own key as an allowed trainer
+    for (const char* t : {"--steps", "0", "--master", "", owner ? "--owner-key" : "--trainer-key", "", "--trainer-id", "", "--supervised", "--log-every", "50"}) v.push_back(t);
+    for (size_t i = 0; i < v.size(); i++) { if (v[i] == "--master") v[i + 1] = http; else if (v[i] == "--owner-key") v[i + 1] = o_.dir + "/owner.key"; else if (v[i] == "--trainer-key") v[i + 1] = o_.dir + "/node.key"; else if (v[i] == "--trainer-id") v[i + 1] = trainer_id(); }
     std::vector<char*> av; for (auto& s : v) av.push_back(const_cast<char*>(s.c_str())); av.push_back(nullptr);
     const std::string logf = o_.dir + "/trainer.log";
     const pid_t pid = fork();
@@ -292,23 +303,29 @@ class Worker {
       execv(exe.c_str(), av.data()); _exit(127); }
     return pid;
   }
+  // May this node run the swarm's trainer? Yes if the owner's key is here, or if the owner has allowed THIS node to train (`ctl trainer allow NODE`: its own node key then signs the run, for training only).
+  int may_train() {   // 0 no, 1 with the owner's key, 2 as an allowed trainer
+    if (fs::exists(o_.dir + "/owner.key")) return 1;
+    std::lock_guard<std::mutex> lk(lmu_); return trainers_.count(crypto::hex(node_key_.pk, 32)) ? 2 : 0;
+  }
   void supervise_trainer() {
-    if (!fs::exists(o_.dir + "/owner.key")) return;   // only a node that holds the owner's key can train
-    trainer_state_ = 1;
-    fprintf(stderr, "[worker %s] this node holds the owner's key: it keeps the swarm's trainer running whenever the model is whole and the swarm has a corpus (swarmllm ctl train off stops that)\n", net::disp(o_.name).c_str()); fflush(stderr);
     std::thread([this] {
-      std::string running; double next_try = 0, backoff = 5, started = 0, last_note = 0; bool told = false;
+      std::string running; double next_try = 0, backoff = 5, started = 0, last_note = 0; bool told = false; int was_able = 0;
       for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::string args; const bool on = read_intent(args); pid_t child; bool down; { std::lock_guard<std::mutex> lk(trmu_); child = trainer_pid_; down = shutting_down_; }
+        const int able = may_train();
+        if (able != was_able) { was_able = able; if (able) { fprintf(stderr, "[worker %s] this node %s: it keeps the swarm's trainer running whenever the model is whole and the swarm has a corpus (swarmllm ctl train off stops that)\n", net::disp(o_.name).c_str(), able == 1 ? "holds the owner's key" : "has been allowed by the owner to train"); fflush(stderr); } else { fprintf(stderr, "[worker %s] this node may not run the swarm's trainer (any more)\n", net::disp(o_.name).c_str()); fflush(stderr); } }
+        std::string args; const bool on = able && read_intent(args); pid_t child; bool down; { std::lock_guard<std::mutex> lk(trmu_); child = trainer_pid_; down = shutting_down_; }
+        trainer_state_ = child > 0 ? 2 : (able ? 1 : 0);   // (told to the leader with every heartbeat)
+        if (!able && child <= 0) continue;
         if (child > 0) {
           int st = 0; const pid_t r = waitpid(child, &st, WNOHANG);
           if (r == child || (r < 0 && errno == ECHILD)) {
-            { std::lock_guard<std::mutex> lk(trmu_); trainer_pid_ = -1; } trainer_state_ = 1; told = false;
+            { std::lock_guard<std::mutex> lk(trmu_); trainer_pid_ = -1; } trainer_state_ = able ? 1 : 0; told = false;
             const int rc = r == child ? (WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st)) : -1;
             backoff = (now_s() - started > 120) ? 5 : std::min(30.0, backoff * 2); next_try = now_s() + (rc == 0 ? 2.0 : backoff);
             fprintf(stderr, "[worker %s] the swarm's trainer has ended (exit %d, log: %s/trainer.log)%s\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str(), on && !down ? "; it will be started again" : ""); fflush(stderr);
-          } else if ((!on || args != running) && !told) { kill(child, SIGTERM); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
+          } else if ((!on || args != running) && !told) { kill(child, SIGTERM); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), !able ? "this node may not train any more" : on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
           continue;
         }
         if (!on || down || now_s() < next_try) continue;
@@ -857,11 +874,11 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load();   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class();   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) on_leader_reply(r);
     static double last_warn = 0; double t = now_s();
-    if (!r.ok && (r.line.rfind("ERR name", 0) == 0 || r.line.rfind("ERR identity", 0) == 0) && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
+    if (!r.ok && (r.line.rfind("ERR name", 0) == 0 || r.line.rfind("ERR identity", 0) == 0 || r.line.rfind("ERR numerics", 0) == 0) && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
   }
 
   // Install a received shard: a plain weights image (push) or a bundle with optimizer state (replication, repair, training).
@@ -1161,8 +1178,15 @@ class Worker {
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
     if (cmd == "PING") return reply("OK " + o_.name);
     if (cmd == "PUT" || (cmd.size() > 1 && cmd[0] == 'T')) {   // training and push change the model: only the owner may. (A swarm without an owner key is open.)
-      std::string pk, why; unsigned long seq; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; }
-      if (pk.empty() ? seq == 0 : !leases_.check(pk, req_lease, why)) return reply("ERR forbidden: " + (pk.empty() ? std::string("this node has not heard from its swarm yet") : why));
+      std::string pk, why; unsigned long seq; std::set<std::string> tr; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; tr = trainers_; }
+      bool trainer_only = false;
+      bool good = pk.empty() ? seq != 0 : leases_.check(pk, tr, req_lease, why, &trainer_only);
+      if (!good && !pk.empty() && req_lease.rfind("L2.", 0) == 0 && why.find("not allowed to train") != std::string::npos) {   // a trainer this node has not heard of YET (the owner allowed it a moment ago: the state reaches the nodes with their heartbeats): ask the leader now, once a second at most
+        static std::atomic<double> last_pull{0}; const double t = now_s(); if (t - last_pull.load() > 1.0) { last_pull = t; hello(); }
+        { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; tr = trainers_; } good = leases_.check(pk, tr, req_lease, why, &trainer_only);
+      }
+      if (!good) return reply("ERR forbidden: " + (pk.empty() ? std::string("this node has not heard from its swarm yet") : why));
+      if (trainer_only && (cmd == "PUT" || cmd == "TDPUT")) return reply("ERR forbidden: a trainer's credential is good for training only: this needs the owner's");   // (a trainer may not push weights over the model, nor change the corpus)
     }
     if (cmd.size() > 1 && cmd[0] == 'T' && cmd != "TVER" && cmd != "TINFO" && cmd != "TSNAPS" && cmd != "TDPUT") { last_train_ = now_s(); trim_needed_ = true; }   // training is going on
     if (cmd == "VOTE") {   // VOTE <term> <candidate> <candidate's state version>
