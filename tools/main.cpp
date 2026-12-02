@@ -581,8 +581,82 @@ static int cmd_chat() {
   return 0;
 }
 
+
+// ---- `swarmllm` with no arguments (or `swarmllm setup`): become a node of the swarm by answering a few questions ---------------------------------------------------------------------------
+// For someone who does not know the command line: the program says what a node is, asks what this machine may give (disk, RAM, CPU threads: always explicit, never more than said), finds the swarm on the
+// network or asks where it is - or offers to create one - writes the answers down (~/.swarmllm/node.conf) and starts the node. Next time `swarmllm` alone starts the same node without asking;
+// `swarmllm setup` asks again.
+static std::string conf_path() { return auth::home_dir() + "/.swarmllm/node.conf"; }
+static std::string trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
+static bool read_conf(std::vector<std::string>& args, std::string& when) {
+  std::ifstream f(conf_path()); if (!f) return false; std::string line; args.clear(); when.clear();
+  while (std::getline(f, line)) { line = trim(line); if (line.empty()) continue; if (line[0] == '#') { if (line.rfind("# made ", 0) == 0) when = line.substr(7); continue; } args.push_back(line); }
+  return !args.empty() && args[0] == "node";
+}
+static bool write_conf(const std::vector<std::string>& args) {
+  std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.swarmllm", ec); std::ofstream f(conf_path()); if (!f) return false;
+  char when[40] = ""; time_t t = time(nullptr); struct tm tmv; if (localtime_r(&t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+  f << "# swarmllm: the settings of this machine's node (made by `swarmllm setup`; `swarmllm` alone starts it, `swarmllm setup` asks again). One argument per line.\n# made " << when << "\n";
+  for (auto& a : args) f << a << "\n"; return (bool)f;
+}
+static std::string line_of(const std::vector<std::string>& args) { std::string s = "swarmllm"; for (auto& a : args) s += " " + (a.find(' ') == std::string::npos ? a : "'" + a + "'"); return s; }
+static size_t mem_total_bytes() { std::ifstream f("/proc/meminfo"); std::string k; size_t v = 0; std::string unit; while (f >> k >> v >> unit) if (k == "MemTotal:") return v * 1024; return 0; }
+// Returns the arguments of `swarmllm node ...` that the person chose (empty: nothing to start). `in` is where the answers come from (a terminal, or a pipe in the tests).
+static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
+  auto ask = [&](const std::string& q, const std::string& def) -> std::string {
+    printf("%s%s%s: ", q.c_str(), def.empty() ? "" : " [", def.empty() ? "" : (def + "]").c_str()); fflush(stdout);
+    std::string l; if (!std::getline(in, l)) { printf("\n(no more answers)\n"); throw std::runtime_error("setup cancelled"); }
+    l = trim(l); if (!tty) printf("%s\n", l.c_str()); return l.empty() ? def : l; };
+  auto yes = [&](const std::string& q, bool def) { for (;;) { const std::string a = ask(q + (def ? " (y/n)" : " (y/n)"), def ? "y" : "n"); if (a[0] == 'y' || a[0] == 'Y') return true; if (a[0] == 'n' || a[0] == 'N') return false; printf("  please answer y or n\n"); } };
+  auto size_ok = [&](const std::string& s, const char* what) -> bool { const size_t v = parse_size(s); if (v == 0) { printf("  '%s' is not a size for the %s: write it like 8G, 500M or 2T\n", s.c_str(), what); return false; } return true; };
+  printf("\nswarmllm - a language model that lives on many computers\n\n"
+         "This computer can become a NODE of the swarm. A node keeps a part of the model on its disk, computes with some of its CPU threads and answers requests. You decide how much of this\n"
+         "machine it may use; it will never use more than you say here, and you can stop it any time (Ctrl-C: it finishes cleanly).\n\n");
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); struct statvfs vf{}; const std::string home = auth::home_dir(); std::error_code ec; std::filesystem::create_directories(home + "/.swarmllm", ec);
+  const size_t freeb = statvfs((home + "/.swarmllm").c_str(), &vf) == 0 ? (size_t)vf.f_bavail * vf.f_frsize : 0;
+  printf("This computer has %u CPU threads, %s of memory and %s free on the disk that holds your home directory.\n\n", hw, hs((double)ram).c_str(), hs((double)freeb).c_str());
+  std::vector<std::string> a = {"node"};
+  const std::string dir = ask("Where may the node keep its data (the model's pieces)?", home + "/.swarmllm/worker"); a.push_back("--dir"); a.push_back(dir);
+  std::string disk; do disk = ask("How much DISK space may it use for its part of the model?", "8G"); while (!size_ok(disk, "disk"));
+  if (parse_size(disk) > freeb && freeb > 0) printf("  note: that is more than the %s that is free now\n", hs((double)freeb).c_str());
+  std::string mem; do mem = ask("How much MEMORY (RAM) may it use?", ram >= (4ull << 30) ? "1G" : "512M"); while (!size_ok(mem, "memory"));
+  if (ram > 0 && parse_size(mem) > ram) printf("  note: that is more than this computer's %s\n", hs((double)ram).c_str());
+  std::string thr; for (;;) { thr = ask("How many CPU THREADS may it use? (this computer has " + std::to_string(hw) + ")", std::to_string(std::min(2u, hw))); if (atoi(thr.c_str()) >= 1) break; printf("  a number of threads, at least 1\n"); }
+  a.push_back("--disk"); a.push_back(disk); a.push_back("--ram"); a.push_back(mem); a.push_back("--threads"); a.push_back(std::to_string(atoi(thr.c_str())));
+  if (parse_size(disk) > 8000000000ull || parse_size(mem) > 1000000000ull) a.push_back("--force-quota");   // (asked for and given: more than the test-phase defaults)
+  if (yes("Does this computer run around the clock (the swarm then keeps a copy of the whole model on it while it is small)?", false)) a.push_back("--always-on");
+  if (!yes("May this node take the coordinator role when the swarm needs one (it must then be reachable and mostly on)?", true)) a.push_back("--no-master");
+  printf("\nLooking for a swarm on this network (a few seconds)...\n"); fflush(stdout);
+  const auto found = beacon::discover(4.0, false);
+  if (found.size() > 1) { printf("More than one swarm announces itself on this network: there must be only one. Stop the others, or give the address of the one to join.\n"); }
+  if (found.size() == 1) {
+    printf("Found the swarm (%.8s), its leader is at %s:%d.\n", found[0].swarm_id.c_str(), found[0].ctl_host.c_str(), found[0].ctl_port);
+    if (!yes("Join it?", true)) { printf("Then give the address of the swarm to join (HOST:PORT of its leader), or leave it empty to cancel.\n"); const std::string ad = ask("Address", ""); if (ad.empty()) return {}; a.push_back("--master"); a.push_back(ad); }
+  } else {
+    printf("%s\n", found.empty() ? "No swarm announces itself on this network." : "");
+    const std::string what = ask("[c] create a NEW swarm here (this computer becomes its first node), [a] give the ADDRESS of a swarm to join, [w] just wait for one to appear on the network", found.empty() ? "c" : "a");
+    if (what[0] == 'a' || what[0] == 'A') { const std::string ad = ask("Address of the swarm (HOST:PORT of its leader)", ""); if (ad.empty()) return {}; a.push_back("--master"); a.push_back(ad); }
+    else if (what[0] == 'c' || what[0] == 'C') {
+      printf("\nThe model starts small and grows by itself as the swarm gets more room. Its shape (it can be left as it is):\n");
+      const std::string d = ask("  width of the model (d)", "128"), layers = ask("  layers", "4"), heads = ask("  attention heads (must divide the width)", "4"), ctx = ask("  context length", "128"), rep = ask("  copies of every piece (replication)", "2");
+      a.push_back("--new"); for (auto& kv : std::vector<std::pair<const char*, std::string>>{{"--d", d}, {"--layers", layers}, {"--heads", heads}, {"--ctx", ctx}, {"--replication", rep}}) { a.push_back(kv.first); a.push_back(kv.second); }
+      printf("\nThe swarm's OWNER KEY will be written to %s/owner.key: whoever holds that file can train, push to and administer the swarm. Keep a copy somewhere safe.\n", dir.c_str());
+    }
+  }
+  printf("\nThis is what will be started (you can run exactly this line yourself any time):\n\n    %s\n\n", line_of(a).c_str());
+  if (!write_conf(a)) printf("(could not save the settings in %s)\n", conf_path().c_str()); else printf("The settings are saved: next time `swarmllm` alone starts this node without asking; `swarmllm setup` asks again.\n");
+  if (!yes("Start the node now?", true)) { printf("Not started. Start it later with: swarmllm\n"); return {}; }
+  return a;
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
+  if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
+    const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
+    if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: swarmllm setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
+    else if (!again && !isatty(0)) { fprintf(stderr, "swarmllm takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: swarmllm node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
+    else { try { A = interactive_setup(std::cin, isatty(0)); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; } if (A.empty()) return 0; }
+  }
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
   auth::trainer_key_override() = opt("--trainer-key", "");   // the node key of a node the owner allowed to train (the swarm runs its trainer with it)
   auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)

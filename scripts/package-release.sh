@@ -18,16 +18,13 @@ swarmllm $VERSION ($PLATFORM)
 This is an early research prototype of a language model that lives on many volunteers' computers. It is a command-line program (there is no installer and no window yet).
 
  1. Open a terminal in this folder.
- 2. See what this build is:        ./swarmllm version
- 3. Start the first node of a swarm on this machine and try it (a tiny model, 2 GB of disk, 1 GB of RAM, 2 threads):
-        ./swarmllm node --new --d 128 --heads 4 --layers 4 --ctx 128 --disk 2G --ram 1G --threads 2 --dir ./swarm1
-    then, in another terminal:      ./swarmllm ask "The swarm " --dir ./swarm1
- 4. To join a swarm that is already running on your network, start a node without --new:
-        ./swarmllm node --disk 8G --ram 1G --threads 2
- 5. README.md explains everything (the "Getting started" chapter is the one to read), docs/DESIGN.md is the design.
+ 2. Run it with nothing after it:        ./swarmllm
+    It explains what a node is, asks how much disk, memory and CPU THREADS this machine may give (it never uses more than you say), finds the swarm on your network - or offers to
+    create one - saves your answers and starts. Next time ./swarmllm alone starts the same node again without asking ("./swarmllm setup" asks again). Stop it with Ctrl-C.
+ 3. Talk to the model through the node:  ./swarmllm ask "The swarm "      (or: ./swarmllm chat)
+ 4. ./swarmllm version  says which build this is: the nodes of one swarm must run the SAME build (the swarm is bit-exact only among builds that do the same arithmetic).
+ 5. README.md explains everything (the "Getting started" chapter is the one to read), docs/DESIGN.md is the design, models/demo is a small trained model to try.
 
-What you give is always explicit: --disk, --ram and --threads are the most this program will ever use of your machine.
-Nodes of one swarm must run the SAME build (./swarmllm version prints which): a swarm is bit-exact only among builds that do the same arithmetic.
 Nodes on other networks cannot find each other yet (no NAT traversal): see README.md, "Running on several machines".
 TXT
 mkdir -p "$HERE/dist"; (cd "$HERE/dist" && tar czf "$NAME.tar.gz" "$NAME" && (sha256sum "$NAME.tar.gz" 2>/dev/null || shasum -a 256 "$NAME.tar.gz") > "$NAME.tar.gz.sha256")
