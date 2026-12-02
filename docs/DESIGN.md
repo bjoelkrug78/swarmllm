@@ -64,8 +64,8 @@ partial gradients are added in group order (`TGRADGET` / `TGRADADD`). That order
 order than plain training, hence different last bits from `--dp 1`). The norm, stage and commit phases run on all workers at once (stage calls must not hold
 a worker's training lock while they send to replicas: two primaries that replicate each other's shards would deadlock). What remains: the trainer is a
 *central coordinator* that holds the data, samples the batch and relays every activation (worker-to-worker transfer would remove that hop), every step ships
-each shard's complete new state - weights plus both Adam moments, 3x the weights - to every replica (shipping the gradient, 1x, and letting replicas run the
-same deterministic update would cut that to a third), and everything has been run with all processes on one machine on models up to 4.9M parameters. Making
+each shard's *gradient* (1x the weights) to every replica, which runs the same deterministic AdamW update itself - it used to ship the complete new state
+(weights plus both moments, 3x), and both the primary and the replicas now call one function, so they cannot differ (`TSTAGEGRAD`) - and everything has been run with all processes on one machine on models up to 4.9M parameters. Making
 the claim stronger still means running it on real machines and a model that does not fit one machine. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
 
 One optimizer step:
@@ -125,8 +125,9 @@ Simulation on one shared 144-core machine; absolute numbers are not representati
   a batch of 8 took ~570 ms (876 tok/s) while every phase visited the workers one after another. Running the update phases (norm, staging with replication,
   commit) on all workers at once: 1,531 tok/s. Micro-batch pipelining on top (4 micro-batches entering each hop in order): ~1,680 tok/s at batch 8 and ~3,300
   tok/s at batch 32, where the fixed update phase (about 90-180 ms) is amortized; forward+backward alone got ~1.5x faster. Data parallelism needs workers beyond
-  what one pipeline already keeps busy: with 4 workers two groups gave +10% at batch 32, with 8 workers they raised ~4,000 to ~5,300 tok/s (1.33x). The update
-  phase, which ships each shard's complete new state (3x the weights) to every replica, is now the largest fixed cost of a step. All results are bit-identical to
+  what one pipeline already keeps busy: with 4 workers two groups gave +10% at batch 32, with 8 workers they raised ~4,000 to ~5,300 tok/s (1.33x). Shipping the
+  gradient (1x) instead of the new state (3x) to the replicas cut the stage phase from about 130 to about 100 ms and lifted two data-parallel groups to ~5,700 vs
+  ~4,000 tok/s (1.42x) with 8 workers; the update phase is still the largest fixed cost of a step. All results are bit-identical to
   single-process training (`tests/microbatch_demo.sh`, `tests/dp_demo.sh`). Single-machine numbers: real machines add network latency and bandwidth.
 - Killing a worker in the middle of a 3,000-token generation gives byte-identical output (one recovery).
 - `push`: the cluster answers exactly like the trained local model, also after killing a worker and after a full restart.
@@ -455,7 +456,7 @@ time that is its share of what the whole swarm can serve. (Called a *budget* her
 Built so far (each with a test): vectorized training kernels, resumable training, distributed training with RAM-resident state, snapshots and a write budget,
 micro-batch pipelining and data parallelism, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
 running swarm. Next, roughly in the order they pay off:
-1. Distributed training that scales further: ship the gradient (1x) instead of the full new state (3x) to replicas, worker-to-worker activation transfer so the trainer is not a relay, a trainer that survives a failover without being restarted, asynchronous variants for slow links.
+1. Distributed training that scales further: worker-to-worker activation transfer so the trainer is not a relay, a trainer that survives a failover without being restarted, asynchronous variants for slow links.
 2. Train and serve at the same time (published epochs, separate replica pools); then the fair-use budget per node with its training reserve.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
 4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.

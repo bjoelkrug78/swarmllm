@@ -726,36 +726,59 @@ class Worker {
 
   // Stage the AdamW update of one shard (this node is its primary for the step): the new weights + optimizer state go to *.next
   // files here and, as one bundle, to every replica. Nothing becomes visible until TCOMMIT. `failed` lists replicas that did not take it.
+  // The AdamW update of one shard from a gradient: the new weights image and optimizer state. `grad_of(tensor, n)` returns that tensor's gradient (nullptr if
+  // there is none). ONE function for the primary and for every replica, so they cannot differ: AdamW is deterministic, so the same old state and the same
+  // gradient give the same new state, bit for bit. Callers hold tmu_ and mu_.
+  std::string update_shard(const Config& cf, const std::string& shard, long step, const AdamHyper& h, const std::function<const float*(const std::string&, size_t)>& grad_of, std::string& wimg, std::string& oimg) {
+    auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
+    const size_t nf = shard_numel(cf, shard);
+    WeightStore ws; try { ws.load(path(shard, ".bin")); } catch (std::exception& e) { return e.what(); }
+    std::vector<float> m(nf, 0.f), v(nf, 0.f);
+    if (fs::exists(path(shard, ".opt"))) {
+      long t0 = 0; if (!parse_opt(read_nocache(path(shard, ".opt")), nf, t0, m, v)) return "corrupt optimizer state";
+      if (t0 != step - 1) return "optimizer state is at step " + std::to_string(t0) + ", expected " + std::to_string(step - 1);
+    }
+    size_t off = 0;
+    for (auto& sp : specs) { const size_t n = spec_numel(sp); const float* g = grad_of(sp.name, n); if (!g) return "no gradient for " + sp.name; adamw_tensor(ws.data(sp.name), g, &m[off], &v[off], n, h, adamw_decays(sp.name)); off += n; }
+    wimg.assign((const char*)ws.image(), ws.image_size()); oimg = make_opt(step, m, v); return "";
+  }
+  bool in_ram(const std::string& s) { std::lock_guard<std::mutex> lk(rmu_); return ramset_.count(s) > 0; }
+  std::string stage_files(const std::string& shard, long want_ver, long step, const std::string& wimg, const std::string& oimg) {   // next to the live files; nothing is visible until TCOMMIT
+    if (!in_ram(shard) && o_.disk_quota && used() + wimg.size() + oimg.size() > o_.disk_quota) return "quota exceeded (staging needs room for the new version next to the old)";
+    std::string err; if (!(err = write_atomic(path(shard, ".bin.next"), wimg)).empty() || !(err = write_atomic(path(shard, ".opt.next"), oimg)).empty()) return err;
+    std::ofstream(path(shard, ".stg.next")) << want_ver << " " << step << "\n"; return "";
+  }
+  // Stage the AdamW update of one shard (this node is its primary for the step). The replicas get the GRADIENT (1x the weights) instead of the new state (3x:
+  // weights and both moments) and compute the same update themselves (TSTAGEGRAD); the sends start before the local update, so the two overlap. Nothing becomes
+  // visible until TCOMMIT. `failed` lists replicas that did not take it (they are repaired afterwards).
   std::string stage_update(const Config& cf, const std::string& shard, long want_ver, long step, const AdamHyper& h, const std::vector<std::pair<std::string, int>>& reps, std::string& failed) {
-    std::unique_lock<std::mutex> tl(tmu_);   // held for the local part only: sending to the replicas below must not hold it, or two primaries that are replicas of each other's shards would wait for one another
+    std::unique_lock<std::mutex> tl(tmu_);   // held for the local part only: waiting for the replicas below must not hold it, or two primaries that are replicas of each other's shards would wait for one another
     std::string err = check_versions({{shard, want_ver}}); if (!err.empty()) return err;
     auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
-    const size_t nf = shard_numel(cf, shard); std::string bundle;
-    { std::lock_guard<std::mutex> lk(mu_);
-      WeightStore ws; try { ws.load(path(shard, ".bin")); } catch (std::exception& e) { return e.what(); }
-      std::vector<float> m(nf, 0.f), v(nf, 0.f);
-      if (fs::exists(path(shard, ".opt"))) {
-        long t0 = 0; if (!parse_opt(read_nocache(path(shard, ".opt")), nf, t0, m, v)) return "corrupt optimizer state";
-        if (t0 != step - 1) return "optimizer state is at step " + std::to_string(t0) + ", expected " + std::to_string(step - 1);
-      }
-      size_t off = 0;
-      for (auto& sp : specs) {
-        size_t n = spec_numel(sp); auto it = tgrad_.find(sp.name);
-        if (it == tgrad_.end() || it->second.size() != n) return "no gradient for " + sp.name;
-        adamw_tensor(ws.data(sp.name), it->second.data(), &m[off], &v[off], n, h, adamw_decays(sp.name)); off += n;
-      }
-      std::string wimg((const char*)ws.image(), ws.image_size()), oimg = make_opt(step, m, v);
-      bundle = make_bundle(wimg, oimg);
-      if (o_.disk_quota && used() + bundle.size() > o_.disk_quota) return "quota exceeded (staging needs room for the new version next to the old)";
-      if (!(err = write_atomic(path(shard, ".bin.next"), wimg)).empty() || !(err = write_atomic(path(shard, ".opt.next"), oimg)).empty()) return err;
-      std::ofstream(path(shard, ".stg.next")) << want_ver << " " << step << "\n";
-    }
+    std::string gpay; gpay.reserve(shard_numel(cf, shard) * 4);
+    for (auto& sp : specs) { auto it = tgrad_.find(sp.name); if (it == tgrad_.end() || it->second.size() != spec_numel(sp)) return "no gradient for " + sp.name; gpay.append((const char*)it->second.data(), it->second.size() * 4); }
+    unsigned b[5]; { const float f[5] = {h.lr, h.wd, h.b1, h.b2, h.clip_scale}; memcpy(b, f, 20); }
+    const std::string line = "TSTAGEGRAD " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " + std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " +
+                             shard + "@" + std::to_string(want_ver) + " " + std::to_string(step) + " " + std::to_string(b[0]) + " " + std::to_string(b[1]) + " " + std::to_string(b[2]) + " " + std::to_string(b[3]) + " " + std::to_string(b[4]);
+    std::vector<std::string> res(reps.size()); std::vector<std::thread> th;
+    for (size_t i = 0; i < reps.size(); i++) th.emplace_back([&, i] { auto r = net::rpc(reps[i].first, reps[i].second, line, &gpay, 2000, 120000); if (!r.ok) res[i] = reps[i].first + ":" + std::to_string(reps[i].second) + "(" + r.line + ")"; });
+    { std::lock_guard<std::mutex> lk(mu_); std::string wimg, oimg;
+      err = update_shard(cf, shard, step, h, [&](const std::string& name, size_t n) -> const float* { auto it = tgrad_.find(name); return it != tgrad_.end() && it->second.size() == n ? it->second.data() : nullptr; }, wimg, oimg);
+      if (err.empty()) err = stage_files(shard, want_ver, step, wimg, oimg); }
     tl.unlock();
-    for (auto& [host, port] : reps) {
-      auto r = net::rpc(host, port, "TSTAGEPUT " + shard + " " + std::to_string(want_ver) + " " + std::to_string(step), &bundle, 2000, 120000);
-      if (!r.ok) failed += (failed.empty() ? "" : " ") + host + ":" + std::to_string(port) + "(" + r.line + ")";
-    }
-    return "";
+    for (auto& t : th) t.join();
+    for (auto& r : res) if (!r.empty()) failed += (failed.empty() ? "" : " ") + r;
+    return err;
+  }
+  std::string stage_from_gradient(const Config& cf, const std::string& shard, long base, long step, const AdamHyper& h, const std::string& gpay) {   // the replica's side of stage_update
+    std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_);
+    std::string err = check_versions({{shard, base}}); if (!err.empty()) return err;
+    auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
+    if (gpay.size() != shard_numel(cf, shard) * 4) return "the gradient has the wrong size";
+    std::map<std::string, size_t> off; size_t o = 0; for (auto& sp : specs) { off[sp.name] = o; o += spec_numel(sp); }
+    std::string wimg, oimg;
+    err = update_shard(cf, shard, step, h, [&](const std::string& name, size_t) -> const float* { return (const float*)gpay.data() + off.at(name); }, wimg, oimg);
+    return err.empty() ? stage_files(shard, base, step, wimg, oimg) : err;
   }
   std::string stage_receive(const std::string& shard, long base, long step, const std::string& bundle) {   // replica side of stage_update
     std::lock_guard<std::mutex> tl(tmu_);
@@ -926,6 +949,14 @@ class Worker {
       auto at = spec.find('@'); std::string sh_ = spec.substr(0, at), failed, err;
       try { err = stage_update(cf, sh_, atol(spec.c_str() + at + 1), step, h, reps, failed); } catch (std::exception& e) { err = e.what(); }
       return err.empty() ? reply("OK", failed) : reply("ERR " + err);   // payload = replicas that could not take the staged update
+    }
+    if (cmd == "TSTAGEGRAD") {   // TSTAGEGRAD <cfg..> <shard@ver> <step> <lr> <wd> <b1> <b2> <clip (float bits)> + the shard's gradient as payload: a replica computes the same update as the primary
+      Config cf; cf.vocab = atoi(shard.c_str()); std::string spec; long step = 0; unsigned b[5] = {0, 0, 0, 0, 0};
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> spec >> step >> b[0] >> b[1] >> b[2] >> b[3] >> b[4];
+      float f[5]; memcpy(f, b, 20); AdamHyper h{f[0], f[1], f[2], f[3], f[4], (int)step};
+      const auto at = spec.find('@'); std::string err;
+      try { err = stage_from_gradient(cf, spec.substr(0, at), atol(spec.c_str() + at + 1), step, h, payload); } catch (std::exception& e) { err = e.what(); }
+      return err.empty() ? reply("OK") : reply("ERR " + err);
     }
     if (cmd == "TSTAGEPUT") { long base = 0, step = 0; is >> base >> step; std::string err = stage_receive(shard, base, step, payload); return err.empty() ? reply("OK") : reply("ERR " + err); }
     if (cmd == "TCOMMIT") { std::string list; is >> list; return reply("OK", commit_staged(atol(shard.c_str()), list)); }   // payload = shards committed here
