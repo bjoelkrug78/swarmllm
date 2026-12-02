@@ -9,8 +9,10 @@
 #include "master.hpp"
 #include "server.hpp"
 #include <iostream>
+#include "auth.hpp"
 #include "checkpoint.hpp"
 #include "client.hpp"
+#include "crypto.hpp"
 #include "dtrain.hpp"
 #include "gateway.hpp"
 #include "grow.hpp"
@@ -44,7 +46,7 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
   for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string a = n.get("address").s; auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
   long newv = 0; for (auto& s : st.get("shards").a) newv = std::max<long>(newv, (long)s.get("version").num()); newv++;
   printf("pushing %s (%zu params) as version %ld to %zu alive nodes\n", local_dir.c_str(), count_params(c), newv, addr.size());
-  http_call(master_http, "POST", "/admin/maintenance", "{\"on\":true}");
+  auth::admin_call(master_http, "/admin/maintenance", "{\"on\":true}");
   size_t bytes = 0; int copies = 0;
   for (auto& s : st.get("shards").a) {
     std::string shard = s.get("name").s;
@@ -52,14 +54,14 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
     int ok = 0;
     for (auto& cp : s.get("copies").a) {   // stale copies too; copies on dead nodes are refreshed by the master when those nodes return
       auto it = addr.find(cp.get("node").s); if (it == addr.end()) continue;
-      auto r = net::rpc(it->second.first, it->second.second, "PUT " + shard + " " + std::to_string(newv), &img, 2000, 120000);
+      auto r = net::rpc(it->second.first, it->second.second, auth::lease_prefix() + "PUT " + shard + " " + std::to_string(newv), &img, 2000, 120000);
       if (!r.ok) throw std::runtime_error("PUT " + shard + " to " + cp.get("node").s + " failed: " + r.line + " (model left in maintenance mode)");
       ok++; copies++; bytes += img.size();
     }
     if (!ok) throw std::runtime_error("shard " + shard + " has no live holder (model left in maintenance mode)");
     printf("  %-5s %9s -> %d node(s)\n", shard.c_str(), hs((double)img.size()).c_str(), ok); fflush(stdout);
   }
-  Json r = Json::parse(http_call(master_http, "POST", "/admin/maintenance", "{\"on\":false}"));
+  Json r = Json::parse(auth::admin_call(master_http, "/admin/maintenance", "{\"on\":false}"));
   if (!r.get("ok").b) throw std::runtime_error("master refuses to resume serving: " + r.get("message").s + " (model left in maintenance mode)");
   printf("done: %d shard copies written (%s); %s; back in service\n", copies, hs((double)bytes).c_str(), r.get("message").s.c_str());
   return 0;
@@ -118,6 +120,7 @@ static void print_cluster(const Json& s) {
     if (!ms.is_null() && !nt.is_null()) {
       printf("MASTER  '%s'  term %d  api %s  control :%d | up %s | rss %s | load %.1f on %d hw threads | state dir free %s\n", ms.get("name").s.c_str(), (int)ms.get("term").num(), ms.get("address").s.c_str(), (int)ms.get("control_port").num(), dur(ms.get("uptime_s").num()).c_str(),
              hs(ms.get("rss_bytes").num()).c_str(), ms.get("load1").num(), (int)ms.get("hw_threads").num(), hs(ms.get("state_dir_fs_free_bytes").num()).c_str());
+      printf("OWNER   %s\n", ms.get("owner").s.empty() ? "none: an OPEN swarm - anyone who can reach it may train, push to and administer it" : ("key " + ms.get("owner").s + "...: only the owner's signature may train, push, grow or change replication; anyone may use the model").c_str());
       printf("NETWORK %d/%d nodes alive on %d machine(s) | %d compute threads in use of %d hw threads | disk quota %s (used %s) | RAM quota %s (in use %s) | machine disks: %s free of %s\n",
              (int)nt.get("nodes_alive").num(), (int)nt.get("nodes_total").num(), (int)nt.get("machines").num(), (int)nt.get("threads_configured").num(), (int)nt.get("hw_threads_total").num(),
              nt.get("disk_quota_unlimited_nodes").b ? "unlimited+" : hs(nt.get("disk_quota_bytes").num()).c_str(), hs(nt.get("disk_used_bytes").num()).c_str(), hs(nt.get("ram_quota_bytes").num()).c_str(), hs(nt.get("ram_in_use_bytes").num()).c_str(),
@@ -137,6 +140,13 @@ static void print_cluster(const Json& s) {
   }
   { auto& tr = s.get("training"); if (!tr.is_null() && tr.get("step").num() > 0)
       { const int ts = (int)tr.get("steps").num(); printf("TRAINING %s: step %d%s | loss %.3f | gnorm %.2f | lr %.5f | %.0f tok/s\n", tr.get("active").b ? "running" : "last run", (int)tr.get("step").num(), ts > 0 ? ("/" + std::to_string(ts)).c_str() : " (no end)", tr.get("loss").num(), tr.get("gnorm").num(), tr.get("lr").num(), tr.get("tok_s").num()); } }
+  { auto& b = s.get("budget"); if (!b.is_null() && b.get("capacity").num() > 0) {   // fair use: what the swarm can serve and what each node may use of it
+      const double ssum = b.get("sum_of_budgets").num(), serve = b.get("serve_capacity").num();
+      printf("BUDGET  the swarm can serve %.0f tokens/s%s; %.0f%% is reserved for training, leaving %.0f tokens/s to share: guest pool %.1f + nodes %.1f (sum %.1f <= %.1f) | load %.0f%%\n", b.get("capacity").num(), b.get("capacity_estimated").b ? " (an estimate; the owner can set it: ctl budget capacity N)" : "",
+             100 * b.get("train_reserve").num(), serve, b.get("guest_pool").num(), ssum - b.get("guest_pool").num(), ssum, serve, serve > 0 ? 100 * b.get("load").num() / serve : 0.0);
+      for (auto& x : b.get("nodes").a) printf("  %-9s %6.1f tokens/s (bucket %6.0f of %-6.0f) | used %7.0f | served %ld, refused %ld\n", lab(x, "node").c_str(), x.get("rate").num(), x.get("bucket").num(), x.get("cap").num(), x.get("spent").num(), (long)x.get("admitted").num(), (long)x.get("rejected").num());
+      auto& pb = b.get("public"); printf("  %-9s %6.1f tokens/s (bucket %6.0f)                  | used %7.0f | served %ld, refused %ld   (anyone who is not a node)\n", "guests", pb.get("rate").num(), pb.get("bucket").num(), pb.get("spent").num(), (long)pb.get("admitted").num(), (long)pb.get("rejected").num());
+  } }
   { auto& rq = s.get("requests"); if (!rq.is_null()) {
       size_t na = rq.get("active").a.size(); printf("REQUESTS %zu running", na);
       for (auto& x : rq.get("active").a) printf(" | %s: %d tok in %.1fs", x.get("id").s.c_str(), (int)x.get("new_tokens").num(), x.get("seconds").num());
@@ -219,6 +229,17 @@ static bool other_leader_alive(const std::string& mdir, const std::string& swarm
   return false;
 }
 
+static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
+// A new swarm gets an owner: a key pair whose PUBLIC half goes into the swarm's state; the private half is written to `path` (mode 0600) and is never sent anywhere.
+// Returns the public key (hex). Whoever holds the file can train, push to and administer the swarm.
+static std::string make_owner_key(const std::string& path) {
+  crypto::KeyPair k = crypto::KeyPair::generate();
+  if (!auth::save_key(path, k)) throw std::runtime_error("cannot write the owner key to " + path);
+  fprintf(stderr, "owner key written to %s (public key %.16s...). Whoever holds this file can train, push to and administer this swarm: keep it safe, back it up, and give it to nobody.\n"
+                  "Commands that change the swarm (dtrain, push, ctl grow ...) find it there, or use --owner-key FILE / $SWARMLLM_OWNER_KEY.\n", path.c_str(), k.pk_hex().c_str());
+  return k.pk_hex();
+}
+
 // ---- using the model from the command line ---------------------------------------------------------------------------------------------------------------------
 // Where is the model? An explicit --node / --master, else the node on this machine (it remembers the port of its dashboard / API gateway in its data directory), else
 // the swarm's leader announced on this network. Every node serves the API: there is nothing special about the one you ask.
@@ -236,6 +257,10 @@ static int api_error(int code, const std::string& body) {
   return 1;
 }
 // One streamed request; the text is handed to `piece` as it arrives. chat: /v1/messages (the text is framed as "User: ... Assistant:"), else /v1/completions (continued as is).
+static std::string token_header() {   // --token T / $SWARMLLM_TOKEN: a node token (swarmllm token); without one a request from this machine is its node's operator's
+  std::string t = opt("--token", ""); if (t.empty()) if (const char* e = getenv("SWARMLLM_TOKEN")) t = e;
+  return t.empty() ? "" : "Authorization: Bearer " + t + "\r\n";
+}
 static int stream_text(const std::string& addr, bool chat, const Json& messages_or_prompt, int max_tokens, double temp, const std::function<void(const std::string&)>& piece) {
   Json body = Json::object(); if (chat) body.set("messages", messages_or_prompt); else body.set("prompt", messages_or_prompt);
   body.set("max_tokens", max_tokens).set("temperature", temp); body.set("stream", Json::parse("true"));
@@ -244,7 +269,7 @@ static int stream_text(const std::string& addr, bool chat, const Json& messages_
     Json j; try { j = Json::parse(d); } catch (...) { return true; }
     if (chat) { if (j.get("type").s == "content_block_delta") piece(j.get("delta").get("text").s); }
     else if (!j.get("choices").a.empty()) piece(j.get("choices").a[0].get("text").s);
-    return true; }, &err);
+    return true; }, &err, token_header());
   return code == 200 ? 0 : api_error(code, err);
 }
 // swarmllm ask "TEXT" [--chat] [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]    (no TEXT: it is read from standard input)
@@ -282,16 +307,38 @@ static int cmd_chat() {
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
-  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway" || A[0] == "chat" || A[0] == "ask"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+  auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)
+  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
       "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
+    if (A[0] == "crypto" && A.size() >= 3) {   // developer tool, used by tests/crypto_demo.sh to cross-check src/crypto.hpp against Python: crypto pub SEEDHEX | sign SEEDHEX FILE | verify PKHEX SIGHEX FILE | sha512 FILE
+      auto slurp = [](const std::string& f) { std::ifstream in(f, std::ios::binary); return std::string((std::istreambuf_iterator<char>(in)), {}); };
+      uint8_t seed[32], pk[32], sg[64];
+      if (A[1] == "sha512") { printf("%s\n", crypto::sha512_hex(slurp(A[2])).c_str()); return 0; }
+      if (A[1] == "pub" || A[1] == "sign") { if (!crypto::unhex(A[2], seed, 32)) return 2; crypto::ed25519_pubkey(seed, pk); if (A[1] == "pub") { printf("%s\n", crypto::hex(pk, 32).c_str()); return 0; }
+        const std::string m = slurp(A.size() > 3 ? A[3] : ""); crypto::ed25519_sign(seed, pk, (const uint8_t*)m.data(), m.size(), sg); printf("%s\n", crypto::hex(sg, 64).c_str()); return 0; }
+      if (A[1] == "verify" && A.size() > 4) { const std::string m = slurp(A[4]); printf("%d\n", crypto::verify_hex(A[2], m, A[3]) ? 1 : 0); return 0; }
+      return 2;
+    }
+    if (A[0] == "owner") {   // swarmllm owner show | init [--out FILE]
+      if (A.size() > 1 && A[1] == "init") { const std::string out = opt("--out", auth::home_dir() + "/.swarmllm/owner.key"); std::filesystem::create_directories(std::filesystem::path(out).parent_path()); const std::string pk = make_owner_key(out); printf("public key: %s\n", pk.c_str()); return 0; }
+      const std::string f = auth::find_owner_key(); crypto::KeyPair k; if (f.empty() || !auth::load_key(f, k)) { fprintf(stderr, "no owner key found (looked at --owner-key, $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)\n"); return 1; }
+      printf("owner key: %s\npublic key: %s\n", f.c_str(), k.pk_hex().c_str()); return 0;
+    }
+    if (A[0] == "token") {   // swarmllm token [--days 30] [--dir NODE_DIR]: a bearer token for THIS node (use it as ANTHROPIC_AUTH_TOKEN / --token): requests carrying it are charged to this node's budget
+      const std::string dir = opt("--dir", auth::home_dir() + "/.swarmllm/worker"); crypto::KeyPair k; std::string id; { std::ifstream f(dir + "/worker.id"); f >> id; }
+      if (!auth::load_key(dir + "/node.key", k) || id.empty()) { fprintf(stderr, "no node here: %s has no worker.id / node.key (start a node first, or give --dir)\n", dir.c_str()); return 1; }
+      printf("%s\n", auth::make_node_token(k, id, (long)(optd("--days", 30) * 86400)).c_str()); return 0;
+    }
     if (A[0] == "ask" || A[0] == "complete") return cmd_ask();
     if (A[0] == "chat") return cmd_chat();
     if (A[0] == "cluster-init") {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
-      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), opt("--cluster-name", "swarm"));
-      printf("master state created in %s: %zu params, %zu shards, R=%d\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2)); return 0;
+      std::string owner_pk; std::filesystem::create_directories(opt("--dir", ""));
+      if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", opt("--dir", "") + "/owner.key"));
+      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), opt("--cluster-name", "swarm"), owner_pk);
+      printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
     if (A[0] == "gateway") {   // swarmllm gateway [--master HOST:HTTP] [--swarm NAME] [--host 127.0.0.1] [--port 8080] [--allow-admin]: a stable address for the model
@@ -317,6 +364,7 @@ int main(int argc, char** argv) {
       const std::string mdir = opt("--dir", ""); bool child = false; for (auto& a : A) if (a == "--child") child = true;
       Master m(mdir); DistBackend be(m); std::string host = opt("--host", "127.0.0.1"), name = opt("--name", "swarmllm-0"); int http = (int)optd("--http", 7080);
       for (auto& a : A) if (a == "--batch") m.set_batching(true);
+      m.set_host_node(opt("--node-id", ""));   // set when a node runs this master: requests from this machine are that node's operator's
       unsigned long term = (unsigned long)optd("--term", 0);
       if (child) prctl(PR_SET_PDEATHSIG, SIGKILL);   // the master role ends with the worker that runs it
       else {
@@ -365,10 +413,12 @@ int main(int argc, char** argv) {
             wo.master_host = "127.0.0.1"; wo.master_port = 7000; fprintf(stderr, "no swarm announces itself, but this node holds the state of one: it will lead it again\n"); break; }
           if (!newname.empty()) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create one.)
             static std::mt19937 rng{std::random_device{}()}; std::this_thread::sleep_for(std::chrono::milliseconds(std::uniform_int_distribution<int>(0, 2000)(rng)));
-            if (!beacon::discover(2.5).empty()) continue;
+            { bool there = false; for (auto& i : beacon::discover(2.5)) if (i.name == newname) there = true; if (there) continue; }   // (a swarm of that name appeared meanwhile: join it; one with another name is none of our business)
             Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
             const int R = (int)optd("--replication", 2);
-            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), newname);
+            std::string owner_pk; std::filesystem::create_directories(wo.dir);
+            if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", wo.dir + "/owner.key"));
+            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), newname, owner_pk);
             wo.lead_now = true; wo.http_hint = opt("--http-port", "7080"); wo.master_host = "127.0.0.1"; wo.master_port = 7000;
             fprintf(stderr, "no swarm found: creating '%s' (%zu parameters, %zu shards, replication %d); this node leads it and is a worker like any other\n", newname.c_str(), count_params(c), shard_names(c).size(), R);
             break; }
@@ -390,10 +440,21 @@ int main(int argc, char** argv) {
     if (A[0] == "ctl") {  // swarmllm ctl HOST:HTTPPORT status | health | replication N
       const bool has_addr = A[1].find(':') != std::string::npos; const size_t k = has_addr ? 2 : 1;   // "ctl status" finds the leader on the network by itself
       std::string what = A.size() > k ? A[k] : "status"; const std::string addr = resolve_http(has_addr ? A[1] : "");
-      if (what == "replication") { printf("%s\n", http_call(addr, "POST", "/admin/replication", "{\"replication\":" + A[k + 1] + "}").c_str()); return 0; }
+      if (what == "replication") { printf("%s\n", auth::admin_call(addr, "/admin/replication", "{\"replication\":" + A[k + 1] + "}").c_str()); return 0; }
+      if (what == "budget") {   // swarmllm ctl [HOST:HTTP] budget [capacity N|auto] [train-reserve F] [guest-reserve F] [burst S] [ramp S] [prompt-cost F]: the fair-use policy (the owner's)
+        Json b = Json::object(); bool any = false;
+        for (size_t i = k + 1; i + 1 < A.size(); i += 2) {
+          const std::string key = A[i], v = A[i + 1]; const double num = v == "auto" ? 0 : atof(v.c_str()); any = true;
+          if (key == "capacity") b.set("capacity", num); else if (key == "train-reserve") b.set("train_reserve", num); else if (key == "guest-reserve") b.set("guest_reserve", num);
+          else if (key == "burst") b.set("burst_s", num); else if (key == "ramp") b.set("ramp_s", num); else if (key == "prompt-cost") b.set("prompt_cost", num); else { fprintf(stderr, "unknown budget setting '%s'\n", key.c_str()); return 2; }
+        }
+        if (!any) { print_cluster(Json::parse(http_call(addr, "GET", "/status"))); return 0; }
+        printf("%s\n", auth::admin_call(addr, "/admin/budget", b.dump()).c_str()); return 0;
+      }
+      if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // swarmllm ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
         const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
-        Json r = Json::parse(http_call(addr, "POST", "/admin/grow", body)); puts(r.get("message").s.c_str()); return r.get("ok").b ? 0 : 1;
+        Json r = Json::parse(auth::admin_call(addr, "/admin/grow", body)); puts(r.get("message").s.c_str()); return r.get("ok").b ? 0 : 1;
       }
       if (what == "watch") {   // live view: refresh every second (Ctrl-C to quit)
         for (;;) { Json w; try { w = Json::parse(http_call(addr, "GET", "/status")); } catch (std::exception& e) { printf("\033[H\033[2Jcannot reach %s: %s\n", addr.c_str(), e.what()); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }

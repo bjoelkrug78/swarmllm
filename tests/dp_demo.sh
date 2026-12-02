@@ -10,7 +10,7 @@ rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $PIDS 2>/dev/null; wipe_ram' EX
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
 cluster() {  # name replication dims... : NW workers (default 4)
   local n=$1 r=$2; shift 2; kill $PIDS 2>/dev/null; sleep 1.2; PIDS=""; wipe_ram
-  $T cluster-init --dir $D/$n/master "$@" --replication $r --seed 1 > /dev/null
+  $T cluster-init --dir $D/$n/master "$@" --replication $r --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$n/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
   $T master --dir $D/$n/master --port 7000 --http 7080 > $D/$n.master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
   for i in $(seq 1 ${NW:-4}); do $T worker --name w0$i --dir $D/$n/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 4 > $D/$n.w0$i.log 2>&1 & PIDS="$PIDS $!"; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1

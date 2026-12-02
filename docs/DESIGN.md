@@ -8,11 +8,12 @@ inference both distributed**, the model able to grow by adding nodes. It does no
 nodes coming and going, and be able to train itself.
 
 ## Architecture
-- **Master** (one per cluster): registry, shard placement, self-healing, pipeline routing, public HTTP API, dashboard. It holds
-  no weights. Its state is one small file (`master.txt`: model config, replication factor, seed, which shards exist, cluster
-  name); node membership is rebuilt from heartbeats.
-- **Workers** (many, joinable/removable): own a directory standing in for their disk, with a disk quota and a RAM quota. They
-  heartbeat their shard inventory and tier statistics once a second, copy shards peer to peer, and execute layers.
+- **Node**: the one kind of machine in a swarm (joinable and removable while it runs). It owns a directory standing in for its disk, with a disk quota and a RAM quota, a random ID and a key pair
+  of its own. It heartbeats its shard inventory and tier statistics once a second, copies shards peer to peer, executes layers, shows the dashboard and answers the API (a gateway to the
+  current leader), and can take the master role. (`swarmllm worker` is the same program as `swarmllm node`; a dedicated `swarmllm master` runs the master role alone.)
+- **Master** (the leader: a *role*, one at a time, taken by a node - see "Without a central master"): registry, shard placement, self-healing, pipeline routing, public HTTP API, dashboard,
+  fair-use accounting. It holds no weights. Its state is one small file (`master.txt`: model config, replication factor, seed, which shards exist, swarm name, the owner's public key, the budget
+  policy, which key each node ID is bound to), a copy of which every node keeps; node membership is rebuilt from heartbeats.
 - **Shard** = unit of storage, replication and compute: one transformer layer (`l<i>`), the embeddings (`emb`) or the output head
   (`head`). On disk a shard is one self-describing file (header, tensor table, page-aligned fp32 tensors) plus a version.
 - **Replication** (RAID-1 style, R=2 default, changeable on a live cluster): the master keeps R *fresh* copies of every shard on
@@ -26,10 +27,13 @@ nodes coming and going, and be able to train itself.
 - **Versions and weight updates**: every shard has a version. `push` writes a new version to every node holding a copy while the
   master keeps the model out of service (HTTP 503). It resumes only when every shard has a live copy and ALL shards are at one
   version, judged on heartbeats received *after* the update (a stale view would make the check meaningless). A training run that keeps its
-  state in RAM needs no such gate: the model is served at published versions meanwhile (see "Training and serving at the same time").
+  state in RAM needs no such gate: the model is served at published versions meanwhile (see "Training and serving at the same time"). The repository ships a small pre-trained model, `models/demo`, to try `push` with.
 - **Numerics contract**: every matrix element is one sequential fma chain over k, independent of the kernel, the thread count and the
   batching. So cached == recomputed == pipelined == batched, bit for bit (all tested).
-- **Observability**: `ctl status|watch`, `/status` JSON, browser dashboard `/ui`, per-request log.
+- **Privileges and fair use**: a swarm has an owner key (its public half is in the replicated state). Using the model is open; changing it - training, `push`, growth, replication, the budget
+  policy - needs the owner's signature (HTTP) or lease (worker commands). Every node has a token budget that follows what it contributes and that adds up to less than the swarm's compute.
+  See "Privileges and identities" and "Fair use".
+- **Observability**: `ctl status|watch`, `/status` JSON, browser dashboard `/ui` (on every node), per-request log, per-node token budgets.
 
 ## Compute hierarchy
 1. *Cores in a CPU*: one persistent thread pool per process, AVX-512 kernels (packed 8x32 register-tiled GEMM for prefill/training,
@@ -94,15 +98,17 @@ One optimizer step (steps 2-4 as the trainer-driven relay does them, `--no-chain
    (the failure has to travel up the whole chain) costs one retried step, the right worker is blamed, and the final weights are identical.
 5. **Gradient norm**: every worker reports the sum of squares of each of its gradient tensors (`TNORM`); the trainer adds them in
    tensor-name order and derives the clipping scale.
-6. **Update**: each shard's primary computes the AdamW update and *stages* it (`TSTAGE`) as `*.next` files on itself and, as one bundle
-   (weights + optimizer state), on every replica (`TSTAGEPUT`). When everybody has it, all nodes *commit* (`TCOMMIT`): a rename and a version
-   bump. Nothing is visible before the commit.
+6. **Update**: each shard's primary computes the AdamW update and *stages* it (`TSTAGE`) as `*.next` files on itself and ships the shard's *gradient* (1x the weights) to every replica
+   (`TSTAGEGRAD`), which runs the same deterministic update function and stages the same bytes. (An earlier version shipped the complete new bundle, weights plus both moments: 3x.)
+   When everybody has it, all nodes *commit* (`TCOMMIT`): a rename and a version bump. Nothing is visible before the commit.
 
 Safety rules:
 - Every training call names the shard versions it expects; a stale replica refuses instead of computing with old weights.
 - A node never installs an older or equal version over what it has, and a staged update is only committed on top of the version it was
   based on. (Without these, the master's repair `FETCH` of a replica it believed stale overwrote newer weights, found by the first test run.)
 - While a weight update (training or `push`) runs, the master does not repair existing shards: the updater owns the versions.
+- Only the owner may change weights: `PUT` and every `T*` command must carry the owner's lease (`~lease` in front of the command), which every hop of a chained step and every
+  primary's gradient shipment to its replicas passes on; a worker refuses without it (see "Privileges and identities").
 - The optimizer state (AdamW moments and the step number) is stored next to each shard and travels with it, so replicas, repairs and
   failover keep it. Its step number is what a restarted trainer resumes from.
 - Failure before the commit: abort everywhere (`TABORT`), re-plan on other replicas, redo the step with the same data. Failure during the
@@ -119,8 +125,9 @@ one bit, and single-machine and distributed training drifted apart after step 47
 Limits: forward passes are computed twice (recompute); every hop holds its input for the micro-batch in flight (with `--no-chain` the trainer holds all of
 them); data parallelism needs as many replicas as groups (otherwise the replicas are just for redundancy); the model is out of service while training only
 for a run that cannot keep its state in RAM (see "Training and serving at the same time"); a replica costs about
-3x the weights on disk (weights + AdamW state) plus a staged copy in flight; the toy model trains at ~1,600 tokens/s across the swarm versus
-~15,000 on one machine because each step crosses the network several times; all workers are assumed to run the same build.
+3x the weights on disk (weights + AdamW state) plus a staged copy in flight; the toy model first trained at ~1,600 tokens/s across the swarm against
+~15,000 on one machine because every step crossed the network several times - chained steps, micro-batches, parallel update phases and data parallelism have won a good part of
+that back (see "Measured": 876 to ~5,700 tok/s for the 4.9M model on 8 workers, against 10,800 on one machine with 16 threads); all workers are assumed to run the same build.
 
 Measured (4 workers, replication 2, 183k-parameter model, 200 steps, batch 4 x 32): all 200 loss/gradient-norm/learning-rate lines and the
 final weights are identical to single-machine training; every replica holds identical weights and optimizer state; the trained swarm
@@ -178,7 +185,9 @@ not change**, so they can be served, and the trainer publishes new versions by w
   its content, so a training step does not throw the served model out of the cache (the training state has its own key, `shard#t`).
 - **Publish.** A snapshot (every `--snapshot-every` steps, and the final one) *is* the publication: each replica writes its own set, so every replica of
   every shard can serve it and nothing has to be copied. The master computes the **served epoch**: the newest version for which every shard has a live
-  node that can serve it. New sessions start there; the first one is the version the run started from, so the model never stops answering.
+  node that can serve it. New sessions start there; the first one is the version the run started from, so the model never stops answering. Each snapshot is also **promoted**
+  (`TPROMOTE`): its files are hard-linked over the live copy on every node (nothing is written), so the version that a worker that restarts - or a leader that has just been
+  elected - sees is the latest published one, never the version the run started from.
 - **Pinning.** A session is pinned to the epoch it started on: its route consists of nodes that can serve that version, the epoch is sent with every
   `RUN`/`RUNB` (sessions on different epochs are never batched together) and the worker refuses a step at another epoch than its KV caches belong to.
   A long generation therefore finishes on the version it began with while new requests already get the next one. If its version vanishes (a node
@@ -189,9 +198,9 @@ not change**, so they can be served, and the trainer publishes new versions by w
   around it (it is not a failure of the node).
 - **Switch back.** At the end of the run the final snapshot is restored as the live copy (`TRESTORE`), then the master leaves training mode (it waits
   for a heartbeat from every node and checks that all shards are at one version, like leaving maintenance) and only then are the sets deleted.
-- **What the master does meanwhile.** Repair (copying replicas, dropping surplus ones) is paused: a copy would read a worker's RAM state. Growing is
-  refused. If the trainer stops reporting for 10 minutes (it died) the master leaves training mode by itself and serves the disk copies - the version the
-  run started from - until a new run starts or the workers settle their RAM state to disk.
+- **What the master does meanwhile.** Repair (copying replicas, dropping surplus ones) is paused: a copy would read a worker's RAM state. `ctl grow` is
+  refused (a standing run grows the model itself, at a publish: see "Growing the model"). If the trainer stops reporting for 10 minutes (it died) the master leaves training mode by itself
+  and serves the disk copies - which are the last *published* version, since every snapshot was promoted - until a new run starts or the workers settle their RAM state to disk.
 - **Visible.** `/status` has a `serving` block (`mode`: live, training or maintenance, and the `version` being served; the dashboard shows it), each node
   lists its `snapshot_sets`, the recent requests show the version they were computed with, and every non-streaming API response carries
   `"swarm": {"version": V, "moved": n}` (n > 0: the request had to be moved to another version while it ran).
@@ -200,16 +209,16 @@ not change**, so they can be served, and the trainer publishes new versions by w
   machine this shows correctness, not a speed benefit. A node that holds neither the live copy nor a set of the epoch is not used for it, so while a
   node is down its shards have one replica fewer for new epochs.
 
-What it costs in disk space per replica during a run: the live copy (3W: weights and optimizer state) plus up to two sets (3W each; more when snapshots come
-faster than every 30 s) = 9W, instead of the 6W of an ordinary RAM-resident run; in RAM the training state (3W) as before.
+What it costs in disk space per replica during a run: two snapshot sets (3W each: weights and optimizer state) = 6W - the newest set *is* the live copy, a hard link - and a third set (9W) for
+up to 30 s after a snapshot, or longer when snapshots come faster than that; in RAM the training state (3W) as before.
 
 **Tested** (`tests/servetrain_demo.sh`, all on one machine): three request streams and a stream of 400-token requests run against a 4-worker swarm for a
 whole 200-step run with a snapshot every 25 steps. No request fails or gets a 503; the master is never in maintenance mode; **every answer is bit-identical
 to the answer of a single-process model trained for exactly as many steps as the version that served it** (1,600+ answers checked); long requests finish
 on the version they started on, also when a newer one is already served; the served version never goes back; the final weights are identical to
 single-process training; the snapshot sets are cleaned up. Second scenario: the trainer is killed (`kill -9`) in the middle - the swarm keeps serving the
-last published version, then falls back to the disk copies after the silence timeout, a restarted trainer completes the run and the weights are again
-identical; no request fails on the way.
+last published version, then after the silence timeout leaves training mode and serves the disk copies, which are that same published version (every snapshot was promoted); a restarted trainer completes
+the run and the weights are again identical; no request fails on the way.
 
 **The fuller idea (not built): separate pools.** Part of the swarm trains while the rest serves a frozen snapshot, and finished results are published to
 the serving part. It would use two replica roles per shard: a *serve* replica holds weights only (W) and never changes within an epoch; a *train*
@@ -230,9 +239,10 @@ and that is all. The master has every knob and tells the worker the rest when it
 heartbeat rate).
 
 - **Identity is a random 128-bit ID**, generated on the first start and stored in the worker's data directory (a restart keeps the identity and
-  therefore its shards). There is no name to choose; the dashboard shows a short prefix, and the master can attach a label to an ID. Later the ID
-  can be the hash of a public key the worker generates on first start: the worker signs its hello, so the same value is also its login and nobody
-  can impersonate it.
+  therefore its shards). There is no name to choose; the dashboard shows a short prefix, and the master can attach a label to an ID. **Built since**: the worker also makes a key pair
+  of its own on its first start (`node.key`) and reports the public key in its HELLO; the leader binds it to the ID the first time it sees the ID (first use wins; another key under that ID
+  is refused until the owner releases it with `ctl unbind`), so requests that the node vouches for - and tokens it signs - are attributed to it and to nobody else (see "Privileges and
+  identities"). Making the ID itself the hash of the key would remove the first-use window (somebody who announces an unused ID first owns it) and the need to unbind.
 - **Automatic**: data directory (`~/.swarmllm/<id prefix>`), listen port (the OS picks, the worker advertises it), advertised address (the one the
   OS used to reach the master), reconnect with backoff, resuming with the shards already on disk, low CPU priority so a volunteer's machine stays
   responsive, a free-space floor so the quota can never fill the disk, and a clear refusal when a quota is too small to be useful. The master
@@ -240,21 +250,24 @@ heartbeat rate).
 - **Built** (`tests/join_demo.sh`): `swarmllm worker --master HOST --disk .. --ram .. --threads ..` is the whole interface. The worker makes a random
   128-bit ID on first start and keeps it in its data directory (`~/.swarmllm/worker` by default; a restart is the same node), picks a free port,
   advertises the address its OS uses towards the master, runs at low priority (`--nice 10`), and refuses to share a data directory with another
-  worker. Tables show the first 8 characters of the ID. The master prints the exact join command and the dashboard URL when it starts.
-  `--name` still exists as an optional readable label for simulations. **Not yet**: the master pushing settings to the worker when it
+  worker. Tables show the first 8 characters of the ID. The master prints the exact join command and the dashboard URL when it starts (`swarmllm node` is the same program: see
+  "One executable, one kind of node"). `--name` still exists as an optional readable label for simulations. **Not yet**: the master pushing settings to the worker when it
   connects (the cache policy and the 8 GB / 1 GB test-phase caps are still worker flags), a free-space floor so a quota can never fill the
-  disk, the ID as a public-key hash, outbound-only connections.
+  disk, the ID as a public-key hash (the key is bound to the random ID at first use instead), outbound-only connections.
 - **The real obstacle is reachability.** Today the master dials the workers (and workers dial each other for replication and pipeline hops), so a
   worker must be reachable. That works on a LAN and fails behind a home router. The fix is *outbound-only workers*: the worker keeps one
   outgoing connection to the master and all requests to it ride that connection; worker-to-worker copies go direct when both ends are
   reachable and through a relay (a reachable worker, or the master) otherwise; the master classifies nodes with a connect-back probe. This is
   the next big step, and needs a real multi-machine test.
-- **Also needed for volunteers** (shelved, in this order): admission (a join token inside one "join link", so it is still one argument),
+- **Also needed for volunteers** (shelved, in this order): admission (a join token inside one "join link", so it is still one argument; today anyone who can reach the leader may join),
   placement that accounts for uptime (volunteers disappear every day: R = 2 is too thin, erasure coding for cold shards), auto-update and
   running as a service, and verifying results from machines nobody controls (redundant compute).
 
-## Without a central master - options (design, not built)
-What the master does today: (1) membership, learned from heartbeats; (2) placement and repair (the reconciler); (3) routing of requests through
+## Without a central master
+**Status**: built - option A (an elected master), option B (gateways), the LAN beacon of option E and the trainer part of option F (commands fenced by term; a trainer that outlives a failover);
+not built - C, D, the rest of E and asynchronous training. The options table is kept as the analysis the choice was made from.
+
+What the master does: (1) membership, learned from heartbeats; (2) placement and repair (the reconciler); (3) routing of requests through
 the pipeline; (4) the public API and dashboard; (5) the model's few durable facts (config, replication factor, seed, which shards exist) and the
 version gate while weights are written. Two things make removing it cheaper than it looks: its durable state is one tiny file and everything
 else is *soft state re-learned from heartbeats within seconds*, so a replacement can take over quickly; and **only writes need agreement** -
@@ -297,7 +310,10 @@ seeing a higher term, and no two leaders may ever both accept a write (fencing b
 - **Built since**: trainer commands carry the term (a trainer that outlived a failover is refused and stops with a message; running it again resumes), and
   **gateways** (option B): `swarmllm gateway` and `worker --api-port` forward every connection to the current leader at the TCP level (streaming works, `/admin/`
   is refused by default), so clients keep one address across failovers (`tests/election_demo.sh`).
-- **Not yet**: a trainer that survives a failover without being restarted (it would have to find the new leader and refresh its term); a majority of the electable workers must be alive for an election; no authentication (anyone on the network may join);
+- **Also built**: a trainer that survives a failover without being restarted (a worker answering with a newer term makes it ask the workers `WHO` leads now, wait for the new leader and go on from the shards' own
+  state: `tests/failover_train_demo.sh`), and the **owner key** (see "Privileges and identities"): who may change the model does not depend on who leads.
+- **Not yet**: a majority of the electable workers must be alive for an election; no admission (anyone who can reach the leader's control port may join) and no proof that a leader is the leader - a node that wins an election is believed about the term and
+  the owner key (leader certificates signed by the owner would close that, see "Privileges and identities");
   the beacon stays in one network segment (internet: join link, seeds, relays are option E's other half); the durable state's `seq` increments
   on every save, including version bumps while training, which is more replication traffic than needed (versions are soft state and could be
   left out of it).
@@ -314,7 +330,7 @@ the master role, it shows the dashboard and it answers the API, so every node ca
   everything was stopped, any one node brings the swarm back and the others rejoin (`tests/node_demo.sh`).
 - **Every node shows the dashboard and answers the API**: a gateway to the current leader on every node (on a free port the node remembers in its data directory, listening where the node
   listens: on this machine only when the swarm is local, on the network otherwise); the dashboard lists each node's own address. It is the same page everywhere and survives a failover.
-  The one open question is policy, not mechanism: an API open on every node needs rate limits and, for training and administration, credentials (see "Fair use" and the roadmap).
+  The policy for an API that is open on every node is built: every request is charged to a node's token budget or to the guest pool, and training and administration need the owner's key (see "Privileges and identities" and "Fair use").
 - **Every node can use the model from the command line**: `swarmllm ask TEXT` (a raw continuation, streamed; `--chat` for a conversation turn) and `swarmllm chat`; they find a node on
   the machine or the swarm on the network. `/v1/completions` is the raw OpenAI-style endpoint a base model wants.
 
@@ -330,9 +346,9 @@ Still the goal: download one file, run it, and it adds itself to the swarm as a 
    with a fixed tree, or accept last-bit differences for inference and require one instruction set within a training pool.
 3. Static linking so one file runs on any Linux distribution (macOS / Windows would need ports of the POSIX parts: mmap, flock, /proc).
 4. Running as a service, restart after a crash, signed auto-update.
-5. The identity (and later the key pair) is already created on first start; nothing to configure.
+5. The identity (a random ID and the node's key pair) is already created on first start, and the swarm's owner key with the first node; nothing to configure.
 
-## Write endurance: keep the working state of training in RAM (built; the daily write budget is not)
+## Write endurance: keep the working state of training in RAM (built, with a daily write budget)
 Overwriting weights over and over wears SSDs, so the working state of training belongs in RAM and the disk should only receive snapshots.
 - **Measured** on the enwik8 run (10.9M parameters, 44 MB of weights, weights memory-mapped): the OS wrote the weights back about every 14
   seconds, **~3 MB/s = ~270 GB/day** for a model that fits in a few MB of changes per step. The write volume is "model size / flush interval"
@@ -355,12 +371,12 @@ Overwriting weights over and over wears SSDs, so the working state of training b
     bit-identical. If the survivors still cover every shard it simply continues from their RAM and heals the rebooted replicas.
   - A worker that sees no training for `--ram-idle` seconds (600) writes its RAM state to disk and goes back to ordinary files, so a worker that missed the
     end of a run cannot keep a stale RAM state.
-  - Measured (demo model, 100 steps, 4 workers, R = 2): **459 MB written with per-step commits, 22 MB with the state in RAM and a snapshot every 25 steps:
-    20x less.** The write volume is now (steps / snapshot interval) x 3W per replica instead of steps x 3W. Reboot of every worker and reboot of three
+  - Measured (demo model, 100 steps, 4 workers, R = 2): **459 MB written with per-step commits, 18-22 MB with the state in RAM and a snapshot every 25 steps:
+    20x less or better.** The write volume is now (steps / snapshot interval) x 3W per replica instead of steps x 3W. Reboot of every worker and reboot of three
     of four workers (kill -9 and delete the RAM directory) both end with weights bit-identical to single-process training.
   - Costs and limits: the working set in RAM is about 6W per shard replica (live plus the staged update), so the trainable model size is bounded by the
-    training nodes' RAM (at most 60% of a worker's `--ram` quota is used for it); while snapshotting the disk needs room for the baseline and two sets
-    (about 9W); a total loss of RAM costs up to one snapshot interval of recomputation; Linux (tmpfs) only. **Also built**: the write budget below.
+    training nodes' RAM (at most 60% of a worker's `--ram` quota is used for it); the disk needs room for two snapshot sets (about 6W: the newest set is also the live copy, a hard link)
+    and, for up to 30 s after a snapshot, a third (9W); a total loss of RAM costs up to one snapshot interval of recomputation; Linux (tmpfs) only. **Also built**: the write budget below.
 - **Design: disk for resting state, RAM for working state.**
   1. A *train* replica keeps weights, gradients, Adam state and activations in RAM; a step commit is an in-memory version change.
   2. Durability comes from **RAM replication** (R_train >= 2 on different machines) plus **periodic consistent snapshots**: after a committed
@@ -385,7 +401,10 @@ Overwriting weights over and over wears SSDs, so the working state of training b
 - Never written to disk, today or later: activations, gradients, KV caches. Other levers: larger batches (fewer optimizer steps per token),
   8-bit or bf16 optimizer moments, adapter-only fine-tuning (only megabytes change).
 
-## Growing the model as resources arrive (design, not built)
+## Growing the model as resources arrive
+**Status**: built for depth and MLP width - on a model directory, on a training checkpoint, on a running swarm (`ctl grow`) and automatically by a standing run (`dtrain --steps 0 --grow`); design for the
+rest (heads, experts, `d_model`, context, blocks in the middle).
+
 The aim is a live model that starts small, trains from scratch inside the swarm, improves continuously and gets bigger as nodes join. (Loading a
 model trained elsewhere with `push` stays as built but is no longer a goal; the swarm builds its own.) The size does **not** have to be fixed:
 a transformer can be grown with *function-preserving operators*: the bigger model computes exactly what the smaller one did, and training then
@@ -419,8 +438,15 @@ repairs a worker that was away. The master's configuration and the grown-block f
 continues correctly. Workers refuse to compute with a shard whose shape does not match the model (a replica that has not been repaired yet). The
 test trains 10 steps on live workers, grows the swarm, and checks that it answers exactly as before, that every shard has its replicas again, and that
 after 5 more steps the weights are **bit-identical** to the same operations on one machine (train, grow model and checkpoint, train on). Limits: blocks
-can only be appended on top (shard names encode the position; inserting in the middle would need renamed shards), growth needs a finished training run (the
-RAM state must have been settled), and a leader change or a worker crash in the middle of the commit phase needs the command run again.
+can only be appended on top (shard names encode the position; inserting in the middle would need renamed shards), a manual `ctl grow` needs the training state settled (it is refused while a run is going;
+a standing run does it itself at a publish, below), and a leader change or a worker crash in the middle of the commit phase needs the command run again.
+
+**Built (automatic growth, `tests/autogrow_demo.sh`)**: a standing run `dtrain --steps 0 --grow --grow-max-layers N --grow-every S --grow-free F` decides at a publish (every `--snapshot-every` steps):
+if at least S steps have passed since the last growth, the model has fewer than N layers, and the disks would still keep a share F of their quota free after a new block (the block's weights and Adam
+state on every replica, in the live copy and the previous snapshot), the trainer publishes the model, asks the master to grow it by one block - function-preserving, so the grown model computes exactly what it
+did - and re-enters RAM mode with the new shape. A swarm that gains machines gains free quota and so, step by step, layers. The test grows twice and the final weights are bit-identical to the same operations on one
+machine (train, grow the model and its checkpoint, train on, grow, train on). What the policy does not do: choose *what* to grow (it adds depth; a wider MLP or more heads would be other policies), grow in the
+middle of the stack, or weigh the extra compute per token against the capacity it adds.
 
 Properties that make this fit the swarm:
 - Depth, MLP and head growth are function-preserving **per layer**, so an old and a new version of a layer give identical outputs and growth can
@@ -450,47 +476,87 @@ Growing from scratch also needs **data that arrives continuously**: the corpus h
 (a data shard is just another shard), and every training worker has to sample from it deterministically (the batch is already a pure function of
 seed and step).
 
-## Fair use: a usage budget per node (design, not built)
-Anyone who connects a node should be able to use the swarm's model for their own purposes, and **how much** should follow from **how much the node
-gives**. Because the network's capacity is measurable, it can be divided: each node gets a budget of LLM tokens (prompt + generated) per unit of
-time that is its share of what the whole swarm can serve. (Called a *budget* here, not "token bucket", to keep it apart from LLM tokens.)
+## Privileges and identities
+**Status**: built, version 1; what is not done is listed at the end of this section.
 
-- **Capacity C** = what the serving side can sustain, in tokens per second at the current model size and an acceptable latency. The master already
-  records tokens per second over time, hops per second and the worker compute per hop, and each heartbeat reports threads, cores and load; what is
-  missing is a short benchmark when a node joins (GFLOP/s, memory bandwidth), and the observed peak throughput to calibrate the estimate. With train/serve
-  pools, C counts the serving pool only. A bigger model costs more per token, so C in tokens shrinks when the model grows (unless compute grows with it).
-- **A part of the swarm's compute is reserved for training, so the budgets must add up to *less* than what the swarm can do.** Let K be the compute of
-  the whole swarm and `f_train` the fraction reserved for training (a knob on the leader: high while the model is young, lower later, and bounded so
-  that serving always keeps a floor). The serving capacity is then `C = (1 - f_train) * K`, and everything below - shares, welcome budgets, the guest
-  reserve - is carved out of C, never out of K. Seen from one node it is a tax: a fraction `f_train` of what it contributes goes into training the
-  shared model that everybody then uses, and the rest becomes its entitlement. Both sides are work-conserving: idle serving capacity flows to
-  training (training is elastic and yields at a step boundary when requests arrive), and a pause in training lets the best-effort class use
-  its share. With the train/serve pool split the reserve is simply a set of nodes (assigned until their verified compute adds up to about
-  `f_train * K`); on a pool that both trains and serves it is a scheduling weight for training steps.
-- **Contribution w_i** = the node's *verified* work, averaged over a window (a decaying average, in the spirit of BOINC's recent average credit): compute
-  actually delivered, plus weights for storage held (per replica, since the model has to live somewhere), RAM and bandwidth. The weights are knobs on
-  the leader. A storage-only volunteer with a big disk and a weak CPU still earns a share.
-- **Share and budget**: `share_i = w_i / sum(w)`; entitlement `r_i = share_i * C * (1 - guest reserve)` tokens per second, as a budget that refills at
-  `r_i` and may accumulate up to a cap (say a day's worth) so a node can burst. A small part of C (the guest reserve) belongs to guests and new nodes.
-- **Guaranteed share, not a hard wall.** While the swarm is not saturated, a node may use more than its entitlement at low priority (idle capacity is
-  wasted otherwise); when it is contended, requests are admitted by weighted fair queueing with the budgets as weights. A node over budget gets
-  `429` with `retry-after` and rate-limit headers, which Claude Code and the SDKs already know how to back off on.
-- **New nodes**: a small welcome budget so the node can try the model at once; its share then grows with verified contribution. This is also the
-  answer to cheap identities: a random ID costs nothing, so an ID's share must come from verified work, never from the ID itself.
-- **Verification is cheap here.** The numerics contract makes a hop's result bit-identical on every honest node of the same instruction set, so the
-  leader can re-run a sample of hops on a second replica and compare bits: a node that claims work it did not do, or computes wrongly, is caught
-  by a mismatch. Audits are the basis for crediting work from machines nobody controls.
-- **Where it is enforced**: at the entry (the leader today, any gateway later), which needs to know *who* is asking: the node's identity, hence
-  authenticated requests (the ID as a public-key hash, the key signs; see the security items). Gateways would hold short leases of a node's budget
-  so the leader is not asked per request. Balances are slow state, replicated to the followers every few seconds; after a leader change a few seconds
-  of usage may be forgiven or counted twice, which is fine. Who may *train* is a separate, privileged question (see the next section of the design
-  on privileges): using the current model is open to every contributing node.
-- **Visible**: `/status` and the dashboard would show per node its share, entitlement, used and remaining; responses carry the remaining budget.
-- **Alternatives** considered: a credit ledger (earn by serving, spend by using, saved over time) is more flexible but needs a trusted, replicated
-  ledger and invites inflation tricks, so start with shares; a flat limit per node is simpler but ignores contribution, which is the point.
-- **Open choices**: tokens or compute units as the currency (prompt tokens are cheaper to compute than generated ones; a cost per token that
-  depends on the model size and context keeps it honest), the averaging window, the size of the welcome budget and of the guest reserve, the
-  weights for storage versus compute, and per-subnet limits against many cheap nodes.
+The principle (the user's): *using* the model in its current state is open to every contributing node; *changing* it - training, pushing weights, growing, changing replication or the budget policy - needs an elevated credential. Anyone may contribute
+a node and use the model; only the owner decides what the model becomes. Everything is checked by the receiver against the owner's **public** key, which is part of the swarm's replicated state, so nothing depends on the network or on which node leads.
+
+- **Crypto without dependencies** (`src/crypto.hpp`): SHA-512 and Ed25519 (RFC 8032), written from the RFC in the style of TweetNaCl: about 1 ms to sign and 2 ms to verify. Checked against the FIPS 180-4 and RFC 8032 vectors
+  (`tests/test_crypto.cpp`) and, bit for bit on random inputs, against Python's `hashlib` and an independent pure-Python implementation (`tests/crypto_demo.sh`: the same public keys and signatures, each side accepts what the other signed
+  and rejects every tampering). It has not been audited, and side channels were not a goal.
+- **The owner key** is made with the swarm (`node --new`, `cluster-init`): the private seed (64 hex characters) goes to `<dir>/owner.key`, mode 600, the public key into the swarm's state (`master.txt`, copied to every node). The tools look for the
+  key in `--owner-key`, `$SWARMLLM_OWNER_KEY`, `~/.swarmllm/owner.key`, `~/.swarmllm/worker/owner.key`. A swarm made with `--no-owner` has none and checks nothing (an open swarm, for experiments); a swarm that has one fails closed: a worker
+  that has not yet heard the state refuses the commands that change the model.
+- **Two forms of the owner's credential.** (1) An **admin request**, for everything under `/admin/`: `X-Swarm-Owner: <expiry>.<nonce>.<signature>`, the signature over `swarmllm-admin-v1`, method, path, SHA-512 of the body, expiry and nonce -
+  bound to one request, valid for a minute, accepted once (the leader remembers the nonces). (2) A **lease**, for the trainer's and `push`'s commands to workers: `L1.<expiry>.<signature>` over `swarmllm-lease-v1` and the expiry, valid for ten minutes
+  and renewed by the tool as it runs; a bearer credential placed in front of the command (`[@term ][~lease ]command`). A worker requires a lease for `PUT` and for every `T*` command (training, its snapshots, restore, promotion), verifies it once and
+  remembers it (a verification costs ~2 ms). A chained step passes the lease on to the next hop and a primary passes it on with the gradient to its replicas, so a whole run is covered by one lease without the trainer touching every call.
+- **What is protected, and by what:**
+
+  | | protected by |
+  |---|---|
+  | `/admin/*` on the leader (training mode, maintenance, growth, replication, budget, unbind, progress reports) | the owner's signature |
+  | `PUT` and every `T*` command on a worker | the owner's lease |
+  | the master's repair and growth commands to workers (`INIT FETCH DROP GROW*`) | the leader's term only: fencing against *stale* leaders, not authentication |
+  | a node's heartbeat to the leader | nothing: its key is bound to its ID, but the message is not signed |
+  | reading: the API, `/status`, `/ui`, `pull` | nothing, by design |
+- **Node identity.** Every node makes a key pair of its own (`<dir>/node.key`) next to its random ID and reports the public key with its heartbeat. The leader **binds** the key to the ID the first time it sees the ID (trust on first use; the binding is
+  part of the replicated state, so it survives a change of leader) and refuses the same ID with another key (`ERR identity`); the owner can release an ID (`ctl unbind`). The binding buys attribution: only the holder of the key can speak for the node,
+  which is what lets a request be charged to a node and to nobody else:
+  - a **node token** `N1.<id>.<expiry>.<signature>` (`swarmllm token`, valid for 30 days unless `--days` says otherwise): a bearer the operator puts where the client keeps its API key (`ANTHROPIC_AUTH_TOKEN`, `x-api-key`, `ask --token`); the leader checks it with
+    the bound key and remembers the verdict;
+  - the node's own **gateway** vouches for a request that reaches it from the machine it runs on with `X-Swarm-Node: <id>.<time>.<signature>`, where the signature covers the *address of the gateway's connection to the leader*: the assertion is good for that one
+    connection and for a minute, and the gateway deletes any such header a client sent;
+  - a request over loopback straight to the leader is the operator's: charged to the node that runs the leader (to nobody - unlimited - on a dedicated master).
+  Anything else is anonymous and shares the guest pool. A swarmllm token that does not verify is refused (401); any other bearer (a dummy `ANTHROPIC_AUTH_TOKEN=x`) is ignored.
+- **Tests**: `tests/privileges_demo.sh` (HTTP admin refused without a credential, with garbage, with another swarm's key, replayed, with a swapped body; workers refuse `TZERO`, `PUT`, `TSNAPGC` over raw TCP without a lease or with a made-up one, and accept a valid one made by the Python
+  reference; `dtrain` and `push` stop at once without the key or with the wrong one, and with it a distributed run is bit-identical to single-process training - the lease travels through chained steps and replica updates), `tests/fairuse_demo.sh` for the node side.
+- **Not done, and why it matters**:
+  - *Transport encryption.* The two bearer credentials - a lease (ten minutes) and a node token (30 days) - can be replayed by anyone who can read the network; prompts and answers are in the clear. TLS, or a Noise-style handshake with the node keys, is the item.
+  - *An authenticated control plane.* Anyone who can reach the leader's control port may join, and heartbeats and the master's commands are not signed, so a malicious member can lie about what it holds and about its speed (and so claim a bigger budget share).
+    Admission by join token, signed heartbeats and verification of volunteers' work (redundant compute on a sample of hops, signed model versions) are the items.
+  - *Leader certificates.* A worker takes the owner's public key from the leader it follows, so a node that wins an election - or an attacker who can answer a node's heartbeats - could present another key. The owner would sign a certificate naming each leader's key and term;
+    workers would then check it.
+  - *Key management.* A lost or stolen owner key cannot be replaced or revoked, there is one owner, and delegating "may train" to other keys is not possible yet. A node's key cannot be revoked either (the owner can only release the ID so that a new key may bind).
+
+## Fair use
+**Status**: built, version 1 - a token budget for every node; what it does not do yet is listed at the end of this section.
+
+Anyone who connects a node may use the swarm's model for their own purposes, and **how much** follows from **how much the node gives**. Because the swarm's capacity is measurable it can be divided: each node gets a budget of tokens (prompt and generated) per
+second, its share of what the whole swarm can serve. (A *budget* here, so as not to confuse it with the LLM's tokens; a token is a byte in this model.) `src/budget.hpp` is the arithmetic, `tests/test_budget.cpp` and `tests/fairuse_demo.sh` check it.
+
+**The arithmetic as built.**
+- **Capacity K** (tokens per second the whole swarm could serve if all its compute served): set by the owner (`ctl budget capacity N`) or *estimated* as the larger of a guess from the nodes (for each, threads x min(200, max(0.5, 5% of one thread's measured flops / 2 flops per
+  parameter)) tokens per second) and the best throughput seen while the swarm was busy, divided by `1 - f_train`. The speed of a thread is a short benchmark every node runs in the background after it starts (`SWARMLLM_BENCH_GFLOPS` overrides it). The estimate follows the best throughput seen
+  with a half-life of about seven hours; when the model grows, so that a token costs more, it adapts slowly, so after a growth step the owner may want to set `capacity`.
+- **A part of the swarm's compute is reserved for training, so the budgets add up to *less* than what the swarm can do.** `f_train` (`train-reserve`, default 0.25) of K is never given to requests: the serving capacity is `C = (1 - f_train) K`, and everything below - the guest pool,
+  every node's share - is carved out of C. Seen from one node it is a tax: a fraction of what it contributes goes into training the shared model that everybody then uses. The tests include random policies and node sets and check that the sum never exceeds `(1 - f_train) K`.
+- **The guest pool**: `guest-reserve` (default 0.10) of C belongs to anyone who is not a node, and to the first moments of a new one. One address may use a quarter of it.
+- **A node's entitlement**: `r_i = (C - guest pool) x w_i / sum(w)` with `w_i = threads x speed x availability x ramp-up`. Availability is a six-hour moving average of "was there" (so a laptop that sleeps at night earns less than a machine that does not), and the ramp-up lets a new node's weight grow from a quarter to
+  its full value over an hour (`ramp`, default 3600 s), which is the first answer to cheap identities (below). The leader recomputes it about once a second from the nodes that are alive; a node that leaves gives its share to the rest.
+- **A token bucket per node** that refills at `r_i` and holds `burst` seconds of it (default 120). A request costs its `max_tokens` plus a quarter token per prompt token (`prompt-cost`: reading a prompt is parallel and cheap), reserved when it is admitted and refunded for what was not generated when it ends - however it ends:
+  the reservation is released by a guard object, also when the client disconnects. Anonymous callers need two buckets to allow: their address's and the guest pool's.
+- **A guarantee, not a wall (work-conserving).** The leader measures the load it has admitted (a decaying sum, about ten seconds); while it is below 80% of C a node may spend beyond its bucket and go into debt (bounded: four buckets), which its refill pays off before it may borrow again. When the swarm is busy, a node whose bucket
+  cannot cover the request gets **429** with `Retry-After` (the time its refill needs) and the `x-ratelimit-rate-tokens-per-second` and `x-ratelimit-remaining-tokens` headers; a node's own successful requests carry the headers too. Claude Code and the SDKs already back off on exactly this answer.
+  The owner's lease and the operator of a dedicated master are not limited (they count towards the load). At most 256 generations run at once whoever asks (429).
+- **Training is not scheduled against serving yet.** The reserve keeps the *admitted* serving load below C; it does not make the workers prefer a training step over a request. So the reserve means what it says only while K is right (set `capacity` when you know it); a hard guarantee would need workers that give training
+  steps priority and yield at a step boundary when requests arrive - the elasticity argument for work-conserving both ways.
+
+**Who is charged** is the question of identity (see "Privileges and identities"): the node whose gateway the request came through, the node whose token it carries, the operator on the machine of the leader, else the guest pool. **Visible**: `/status` has a `budget` block (capacity and whether it is estimated, serving capacity,
+guest pool, load, the sum of all budgets, and per node its rate, bucket, spending, admissions and refusals), `ctl status` prints it as the BUDGET section, the dashboard has a "Token budgets" table and a serving-capacity card. The policy is the owner's (`ctl budget capacity|train-reserve|guest-reserve|burst|ramp|prompt-cost`),
+kept in the swarm's state; availability and first-seen times are saved with it every two minutes.
+
+**Besides budgets, limits that need no identity** (so that a flood cannot take the leader down): 512 connections at once and 64 per address (four times that from this machine), a request must arrive within 15 s (a client that dribbles it is cut off), a body is at most 4 MB (413), a gateway carries at most 512 connections (503).
+
+**What it does not do yet.**
+- **Contribution is declared, not verified.** `w_i` uses a node's own thread count and benchmark and the leader's availability measure; a node can lie. The numerics contract makes verification cheap - a hop's result is bit-identical on every honest node of the same instruction set, so the leader can re-run a sample of hops on
+  a second replica and compare bits - but audits are not built. The target metric is *verified work* (compute delivered, plus weights for storage held per replica, RAM and bandwidth, averaged over a window like BOINC's recent average credit); v1 pays for declared compute only, so a storage-only volunteer with a big disk and a weak CPU earns little.
+- **Cheap identities.** A random ID costs nothing. The ramp-up and the fixed pool (a new node dilutes everybody, including the other new nodes, instead of adding to the total) limit what an ID can take at once, but one person can still run many IDs on one machine, each declaring its threads. Per-machine and per-subnet limits, or verified work, are needed.
+- Balances are in the leader's memory: after a change of leader every bucket starts full (at worst one extra bucket per node), and gateways do not hold leases of a node's budget (the leader is asked per request, which is one map lookup). A gateway does not forward the client's address, so anonymous callers behind one node's gateway share that
+  address's allowance.
+- The currency is the token (a quarter token per prompt token); a cost that depends on the model size and the context ("compute units") is not modelled, and there is no explicit welcome budget beyond the first bucket and the ramp-up.
+- **Alternatives** considered: a credit ledger (earn by serving, spend by using, saved over time) is more flexible but needs a trusted, replicated ledger and invites inflation tricks, so shares first; a flat limit per node is simpler but ignores contribution, which is the point.
 
 ## What breaks at scale (thousands of nodes, TB disks) - not built
 1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
@@ -502,20 +568,24 @@ time that is its share of what the whole swarm can serve. (Called a *budget* her
    data-dependent routing per layer, a frequency-aware cache policy (`scan` assumes every shard is used every token), per-shard
    replication by popularity, erasure coding for cold shards.
 4. **Wide area**: latency per hop (pipelined micro-batches or asynchronous training), NAT traversal, bandwidth heterogeneity.
-5. **Trust**: authentication/TLS, nodes you do not control (verify by redundant compute).
-6. **Training** at scale: built for the small model (see above). It writes 3W per shard and replica on every step (see "Write endurance"). Missing: data parallelism across replicas, asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
+5. **Trust**: built - the owner key and leases, node keys, token budgets, limits (see "Privileges and identities"). Missing: encryption (TLS), admission of nodes, signed heartbeats and leader certificates, and verification of nodes you do not control (redundant compute on a sample, signed content-addressed model versions).
+6. **Training** at scale: built for the small model (see above); with the working state in RAM it writes 3W per replica per snapshot instead of per step (see "Write endurance"). Missing: asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
 
 ## Roadmap
 Built so far (each with a test): vectorized training kernels, resumable training, distributed training with RAM-resident state, snapshots and a write budget,
 serving the model at published versions while it trains, micro-batch pipelining, data parallelism and worker-to-worker activations, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
-running swarm, **one kind of node** (any node creates, joins or leads a swarm, shows the dashboard and answers the API; `ask` / `chat`), and the pieces of a swarm that trains itself: a trainer that survives
-a change of leader, every published snapshot also made the live copy (hard links), standing runs (`--steps 0`: constant learning rate, a corpus directory, patience, clean stop). Next, roughly in the order they pay off:
+running swarm, **one kind of node** (any node creates, joins or leads a swarm, shows the dashboard and answers the API; `ask` / `chat`), the pieces of a swarm that trains itself: a trainer that survives
+a change of leader, every published snapshot also made the live copy (hard links), standing runs (`--steps 0`: constant learning rate, a corpus directory, patience, clean stop), and **privileges and fair use**
+(version 1: an owner key with signed requests and leases, node keys bound to IDs, node tokens, token budgets that add up to less than the compute, 429 with `Retry-After`, connection and body limits). Next, roughly in the order they pay off:
 0. **Autopilot** is complete as a mechanism: a standing run (`dtrain --steps 0 --grow`) trains for ever, survives a change of leader and the reboot of most workers, publishes every snapshot as the live version, picks up new corpus files and grows the model by a block whenever the disks have room (`tests/autogrow_demo.sh`). What it does not do yet: choose *what* to grow (depth only; a wider MLP or more heads are other policies), grow in the middle of the stack, or weigh the compute cost of a deeper model against the capacity it adds.
 1. Distributed training that scales further: the data (not only the activations) fetched by the first hop instead of sent by the trainer, asynchronous variants for slow links.
-2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); the fair-use budget per node with its training reserve.
+2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); fair use, version 2: contribution measured by *verified* work and storage instead of declared threads, audits, per-machine and per-subnet limits, a training reserve the workers enforce
+   by giving training steps priority, replicated balances.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
 4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.
 5. Growth beyond depth and MLP width: blocks inserted in the middle (shard names must stop encoding position), then sparse (MoE) models and sub-layer sharding for capacity-only growth.
-6. Privileges (using the model open to all contributing nodes; training, pushing and administration need an owner credential), security and WAN transport; dedicated-hardware workers.
+6. Security, step two (version 1 of privileges is built): transport security (TLS or a Noise-style handshake with the node keys for the API, control and worker connections), an authenticated control plane (admission of nodes by join token, signed
+   heartbeats, leader certificates signed by the owner), key management (owner key rotation and recovery, delegated trainer keys, revoking a node's key and tokens), verification of volunteers' work (redundant compute, signed model versions), and WAN transport (NAT, relays);
+   dedicated-hardware workers.
 
 The file signature inside weight files still reads "TINYLLM1" (the project's original name) so existing files stay readable.

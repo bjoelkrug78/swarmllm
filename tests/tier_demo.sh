@@ -15,7 +15,7 @@ start_workers() {  # ram policy extra-flags
   done
 }
 wait_ready() { for i in $(seq 1 ${1:-180}); do s=$(curl -s $M/status 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["health"], d["nodes_alive"], d["pipeline"]["available"])' 2>/dev/null); [ "$s" = "green 4 True" ] && return 0; sleep 1; done; echo "NOT READY: $s"; return 1; }
-$T cluster-init --dir $D/master --d 768 --heads 12 --layers 16 --ctx 128 --replication 2 --seed 1
+$T cluster-init --dir $D/master --d 768 --heads 12 --layers 16 --ctx 128 --replication 2 --seed 1   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 &
 sleep 0.5
 start_workers 1G scan ""

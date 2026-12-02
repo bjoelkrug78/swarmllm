@@ -12,7 +12,7 @@ ask() {  # port prompt max_tokens
 }
 $T init $D/ref --nodes 1 $DIMS --seed 1 > /dev/null
 $T serve $D/ref --port 18081 > $D/ref.log 2>&1 &
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 &
 sleep 0.5
 for i in $(seq 1 10); do

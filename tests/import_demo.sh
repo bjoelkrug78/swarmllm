@@ -24,7 +24,7 @@ $T train $D/local --data $D/corpus.txt --steps 300 --batch 8 --lr 3e-3 2>&1 | gr
 $T serve $D/local --port 18081 > $D/local.log 2>&1 & PIDS="$PIDS $!"
 
 echo; echo "== 2) cluster with seed-initialised (untrained) weights, same dimensions"
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 start_cluster; wait_green || exit 1; sleep 1
 P1="The "; a=$(ask 7080 "$P1" 100); b=$(ask 18081 "$P1" 100)
 [ "$a" != "$b" ] && echo "  cluster (untrained) differs from the trained local model: yes (as expected)" || echo "  UNEXPECTED: identical before push"

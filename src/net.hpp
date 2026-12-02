@@ -114,14 +114,20 @@ inline Reply rpc(const std::string& host, int port, const std::string& line, con
 }
 
 // One blocking HTTP/1.1 request to "host:port"; returns the response body. Throws if the server cannot be reached.
-inline std::string http_call(const std::string& hostport, const std::string& method, const std::string& path, const std::string& body = "") {
+inline std::string http_call(const std::string& hostport, const std::string& method, const std::string& path, const std::string& body = "", const std::string& extra_headers = "") {
   auto c = hostport.find(':'); if (c == std::string::npos) throw std::runtime_error("expected HOST:PORT, got '" + hostport + "'");
   int fd = dial(hostport.substr(0, c), atoi(hostport.c_str() + c + 1), 1500);
   if (fd < 0) throw std::runtime_error("cannot connect to " + hostport);
   Conn cn(fd); set_timeout(fd, 60000);
-  cn.write(method + " " + path + " HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+  cn.write(method + " " + path + " HTTP/1.1\r\nHost: x\r\n" + extra_headers + "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
   while (cn.fill()) {}
-  auto p = cn.buf.find("\r\n\r\n"); return p == std::string::npos ? cn.buf : cn.buf.substr(p + 4);
+  auto p = cn.buf.find("\r\n\r\n"); std::string out = p == std::string::npos ? cn.buf : cn.buf.substr(p + 4);
+  const size_t sp = cn.buf.find(' '); const int code = sp == std::string::npos ? 0 : atoi(cn.buf.c_str() + sp + 1);
+  if (code == 401 || code == 403 || code == 429) {   // refused: say why (other error statuses carry a JSON body that callers read themselves)
+    std::string msg = out; const size_t m = out.find("\"message\":\""); if (m != std::string::npos) { const size_t e = out.find('"', m + 11); msg = out.substr(m + 11, e == std::string::npos ? std::string::npos : e - m - 11); }
+    throw std::runtime_error("HTTP " + std::to_string(code) + ": " + msg);
+  }
+  return out;
 }
 
 }  // namespace swarm::net

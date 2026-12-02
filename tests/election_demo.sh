@@ -18,7 +18,7 @@ ask_at() { curl -s -m 60 "http://$1/v1/messages" -d '{"max_tokens":24,"temperatu
 ask() { ask_at "$(api)"; }
 worker() { local x=""; [ "$1" = 1 ] && x="--api-port 0"; $T worker --dir "$D/w$1" --disk 1G --ram 256M --threads 2 $x > "$D/w$1.log" 2>&1 & echo $!; }   # no --master: found on the network
 
-$T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 --cluster-name election-test > /dev/null
+$T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 --cluster-name election-test > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
 for i in 1 2 3 4; do eval "WP$i=$(worker $i)"; eval "PIDS=\"\$PIDS \$WP$i\""; done
 wait_green 60 && ok "4 workers started with no --master found the swarm on the network: green" || { bad "cluster not green"; tail -3 "$D/w1.log"; }

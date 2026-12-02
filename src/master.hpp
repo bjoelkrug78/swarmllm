@@ -25,6 +25,10 @@
 #include "json.hpp"
 #include "beacon.hpp"
 #include "net.hpp"
+#include <strings.h>
+#include "auth.hpp"
+#include "budget.hpp"
+#include "crypto.hpp"
 #include "shards.hpp"
 
 namespace swarm {
@@ -32,15 +36,16 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
-              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; };  // tiers: reported by heartbeat (api_port: where this node serves the dashboard)
+              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; std::string pk; double bench = 1, avail = 1; long first_wall = 0; };  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
   explicit Master(const std::string& dir) : dir_(dir) { load(); started_ = now(); }
-  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& name = "swarm") {
+  // owner_pk_hex: the public key of the swarm's owner (see auth.hpp); "" = an open swarm that has no owner (anyone who can reach it may train, push, administer).
+  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& name = "swarm", const std::string& owner_pk_hex = "") {
     std::filesystem::create_directories(dir);
-    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.name_ = name; m.swarm_id_ = net::random_id();
+    Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.name_ = name; m.swarm_id_ = net::random_id(); m.owner_pk_ = owner_pk_hex;
     for (auto& s : shard_names(c)) m.sh[s];
     m.save();
   }
@@ -52,6 +57,9 @@ class Master {
   void set_term(unsigned long t) { term_ = t; }
   unsigned long term() const { return term_; }
   const std::string& swarm_id() const { return swarm_id_; }
+  const std::string& owner_pk() const { return owner_pk_; }
+  void set_host_node(const std::string& id) { host_node_ = id; }   // requests from this machine to a master that a node runs are that node's operator's
+  auth::NonceCache& nonces() { return nonces_; }
   void set_announce_file(const std::string& f) { announce_file_ = f; }   // where to write "<control port> <http port>" once listening (a worker that started us reads it)
   void run(const std::string& host, int port) {
     port_ = port; if (host_.empty()) host_ = host; started_ = now();
@@ -77,6 +85,7 @@ class Master {
  private:
   Master() = default;
   std::string dir_, name_ = "swarm", host_; int R = 2, port_ = 0, http_port_ = 0; uint64_t seed = 1; double started_ = 0;
+  std::string owner_pk_;   // hex public key of the swarm's owner; "" = open swarm. Part of the replicated state: every node can check the owner's signatures.
   std::string swarm_id_, ctl_adv_, http_adv_, announce_file_, state_blob_; unsigned long term_ = 0, seq_ = 0; bool quorum_ = true;
   std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
   // ---- continuous batching state (see infer_step_batched) ----
@@ -95,6 +104,12 @@ class Master {
   std::mutex trmu_; TrainInfo train_;
   // ---- tokens/s history (one sample per second, so the dashboard has a curve from its very first paint) ----
   std::mutex tpmu_; std::deque<double> tput_;
+  auth::NonceCache nonces_;
+  // ---- identities and budgets (src/budget.hpp, docs/DESIGN.md "Fair use") ----
+  std::map<std::string, std::string> bound_pk_;                 // node id -> the public key it is bound to (first heartbeat wins; in the replicated state: nobody can take over an ID)
+  std::map<std::string, std::pair<long, double>> known_;        // node id -> (first seen, availability) from the replicated state, so a new leader does not forget how long nodes have been around
+  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_;   // host_node_: the node whose child process this master is ("" = a dedicated master)
+  auth::LeaseCache leases_; std::mutex tokmu_; std::unordered_map<std::string, long> tok_ok_;   // verified node tokens (a signature check costs ~2 ms)
   std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
   // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
   // disk copies alone and publishes snapshot sets; the model is then served at an EPOCH = a version every shard can be read at (live copy or set).
@@ -116,8 +131,10 @@ class Master {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
       f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\nname " << name_ << "\n";
-      f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n";
-      for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << "\n";   // who to ask after a restart
+      f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
+      for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
+      for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
+      f << "budget " << policy_.line() << "\n";
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
     std::filesystem::rename(tmp, dir_ + "/master.txt");
@@ -129,8 +146,10 @@ class Master {
     while (f >> k) {
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
       else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") f >> name_;
-      else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
-      else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; }
+      else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
+      else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; std::string rest; std::getline(f, rest); std::istringstream rs(rest); long fw = 0; double av = 1; if (rs >> fw >> av) known_[a] = {fw, av}; }
+      else if (k == "bind") { std::string a, b; f >> a >> b; bound_pk_[a] = b; }
+      else if (k == "budget") { std::string rest; std::getline(f, rest); BudgetPolicy q; if (q.parse(rest)) { q.clamp(); policy_ = q; } }
       else if (k == "grown") { std::string n; uint64_t gs = 0; long os = -1; f >> n >> gs >> os; Sh& g = sh[n]; g.zero = true; g.gseed = gs; g.ostep = os; }
       else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
     }
@@ -141,8 +160,8 @@ class Master {
   void handle_ctl(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 3000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
-    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport;
+    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk; long bench10 = 10;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10;
     if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
       if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
       net::send_msg(c, "OK ignored"); return;
@@ -159,7 +178,12 @@ class Master {
         static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", net::disp(name).c_str(), host.c_str(), port, who.c_str()); last = now(); }
         net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
       }
-      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.shards.clear(); n.sets.clear();
+      if (!pk.empty()) {   // a node ID is spoken for by ONE key: the first heartbeat binds it, anyone else claiming that ID is refused
+        auto b = bound_pk_.find(name);
+        if (b != bound_pk_.end() && b->second != pk) { static double lw = 0; if (now() - lw > 10) { log("refused a node claiming the identity '%s' with another key (an owner can reset it: ctl unbind)", net::disp(name).c_str()); lw = now(); } net::send_msg(c, "ERR identity: node '" + name + "' is bound to another key"); return; }
+        if (b == bound_pk_.end()) { bound_pk_[name] = pk; dirty_ = true; }
+      }
+      Node& n = nodes[name]; n.name = name; n.pk = pk; n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.shards.clear(); n.sets.clear();
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -184,7 +208,7 @@ class Master {
     std::vector<Act> acts; Config c; uint64_t sd;
     if (training_ && now() - training_beat_.load() > trainer_silence_s()) { training_ = false; log("TRAINING mode off: the trainer has been silent for %d s (the disk copies are the served model again)", trainer_silence_s()); }   // a trainer that died must not leave the swarm in training mode
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
-      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; }
+      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) / 21600.0; }   // availability: a six-hour moving average of "was there"
       update_epoch_locked();
       std::map<std::string, int> planned;
       auto free_frac = [&](const Node& n) { return n.quota ? ((double)n.quota - n.used - n.pending) / n.quota : 1.0; };
@@ -235,7 +259,18 @@ class Master {
       else { long v = atol(r.line.c_str() + 2); nodes[a.target].shards[a.shard] = v; if (a.kind == "INIT") { sh[a.shard].created = true; sh[a.shard].zero = false; dirty_ = true; }
              log("%s %s -> %s%s%s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), a.source.empty() ? "" : " from ", a.source.c_str()); }
     }
-    std::lock_guard<std::mutex> lk(mu_); if (dirty_) { save(); dirty_ = false; }
+    std::lock_guard<std::mutex> lk(mu_); update_budget_locked(); if (now() - save_t_ > 120) { save_t_ = now(); dirty_ = true; }   // (the state is also saved every couple of minutes: it carries how long each node has been around)
+    if (dirty_) { save(); dirty_ = false; }
+  }
+  // Once a second: who is there, what they contribute, what the swarm can serve - and from it every node's entitlement (src/budget.hpp). Caller holds mu_.
+  void update_budget_locked() {
+    const double t = now(); if (t - rates_t_ < 1.0) return; rates_t_ = t;
+    std::vector<NodeFacts> v; const long wall = auth::unix_now();
+    for (auto& [id, n] : nodes) if (alive(n)) v.push_back({id, (double)std::max(1, n.threads), n.bench, n.avail, (double)(wall - n.first_wall)});
+    double m10 = 0; { std::lock_guard<std::mutex> lk(tpmu_); const size_t k = std::min<size_t>(10, tput_.size()); for (size_t i = tput_.size() - k; i < tput_.size(); i++) m10 += tput_[i]; if (k) m10 /= (double)k; }
+    if (active_.load() >= 2 && m10 > peak_) peak_ = m10;   // the best throughput seen while the swarm was busy: a lower bound of what it can serve
+    peak_ *= 1.0 - 1.0 / 36000;
+    rates_ = compute_rates(policy_, v, (double)count_params(cfg), peak_); ledger_.set_rates(rates_, policy_, t);
   }
 
   // Tie-break between equal replicas. With batching ON, pack sessions onto the same replica (up to 16) so they share
@@ -433,6 +468,63 @@ class Master {
   void release_route_locked(Session& s) { for (auto& sg : s.route) { auto it = nodes.find(sg.node); if (it != nodes.end()) it->second.sessions--; } s.route.clear(); s.route_ok = false; }
 
  public:
+  // ---- who is asking, and may they? ----
+  struct Asker { Who kind = Who::Anonymous; std::string key; bool bad = false; std::string why; };
+  Asker identify(const Headers& h) {
+    auto get = [&](const char* k) -> std::string { auto it = h.find(k); return it == h.end() ? std::string() : it->second; };
+    std::string bearer = get("x-api-key"); { const std::string a = get("authorization"); if (a.size() > 7 && strncasecmp(a.c_str(), "Bearer ", 7) == 0) bearer = a.substr(7); }
+    const std::string peer = get(":peer"), conn = peer + ":" + get(":peerport"); const bool loop = peer.rfind("127.", 0) == 0;
+    Asker a; a.key = peer;
+    if (bearer.rfind("L1.", 0) == 0) {   // the owner's lease: the owner is not limited by a budget
+      std::string why; if (!owner_pk_.empty() && leases_.check(owner_pk_, bearer, why)) { a.kind = Who::Unlimited; a.key = "owner"; return a; }
+      a.bad = true; a.why = owner_pk_.empty() ? "this swarm has no owner" : why; return a;
+    }
+    if (bearer.rfind("N1.", 0) == 0) {   // a node's token
+      std::string id, sig; long exp = 0; if (!auth::parse_node_token(bearer, id, exp, sig)) { a.bad = true; a.why = "malformed node token"; return a; }
+      if (exp < auth::unix_now()) { a.bad = true; a.why = "this node token has expired (make a new one with: swarmllm token)"; return a; }
+      std::string pk; { std::lock_guard<std::mutex> lk(mu_); auto it = bound_pk_.find(id); if (it != bound_pk_.end()) pk = it->second; }
+      if (pk.empty()) { a.bad = true; a.why = "this swarm does not know the node '" + id.substr(0, 8) + "'"; return a; }
+      { std::lock_guard<std::mutex> lk(tokmu_); if (tok_ok_.count(bearer)) { a.kind = Who::Node; a.key = id; return a; } }
+      if (!crypto::verify_hex(pk, auth::node_token_message(id, exp), sig)) { a.bad = true; a.why = "this node token was not signed by the node's key"; return a; }
+      { std::lock_guard<std::mutex> lk(tokmu_); if (tok_ok_.size() > 1024) tok_ok_.clear(); tok_ok_[bearer] = exp; }
+      a.kind = Who::Node; a.key = id; return a;
+    }
+    const std::string asr = get("x-swarm-node");   // a node vouches for a request from its own machine, bound to the connection it came over
+    if (!asr.empty()) {
+      std::string id, sig; long ts = 0; std::string pk;
+      if (auth::parse_assertion(asr, id, ts, sig)) { std::lock_guard<std::mutex> lk(mu_); auto it = bound_pk_.find(id); if (it != bound_pk_.end()) pk = it->second; }
+      if (!pk.empty() && std::labs(auth::unix_now() - ts) <= 60 && crypto::verify_hex(pk, auth::assertion_message(id, ts, conn), sig)) { a.kind = Who::Node; a.key = id; return a; }
+    }
+    if (loop) { if (host_node_.empty()) { a.kind = Who::Unlimited; a.key = "local"; } else { a.kind = Who::Node; a.key = host_node_; } return a; }   // this machine's own operator
+    return a;   // anonymous: the guest pool, by address
+  }
+  static constexpr int kMaxActive = 256;   // sessions in flight before the leader says "later"
+  Admission admit_request(const Headers& h, int prompt_tokens, int max_tokens) {
+    Admission ad; Asker w = identify(h);
+    if (w.bad) { ad.ok = false; ad.code = 401; ad.message = w.why; return ad; }
+    double pc; { std::lock_guard<std::mutex> lk(mu_); pc = policy_.prompt_cost; }
+    if (active_.load() >= kMaxActive) { ad.ok = false; ad.code = 429; ad.message = "the swarm is serving as many requests as it can: try again in a moment"; ad.retry_after = 2; return ad; }
+    ad.cost = std::max(1, max_tokens) + pc * prompt_tokens; ad.who = (int)w.kind; ad.key = w.key;
+    const Decision d = ledger_.admit(w.kind, w.key, ad.cost, now());
+    if (w.kind == Who::Node || !d.ok) { char b[200]; snprintf(b, sizeof b, "x-ratelimit-rate-tokens-per-second: %.2f\r\nx-ratelimit-remaining-tokens: %.0f\r\n", d.rate, d.remaining); ad.headers = b; }
+    if (!d.ok) { ad.ok = false; ad.code = 429; ad.retry_after = (long)std::ceil(d.retry_after); ad.message = d.why + "; this request needs " + std::to_string((long)ad.cost) + " tokens, the budget refills at " + std::to_string((long)d.rate) + " per second: try again in " + std::to_string(ad.retry_after) + " s"; }
+    return ad;
+  }
+  void settle_request(const Admission& ad, int prompt_tokens, int new_tokens) {
+    double pc; { std::lock_guard<std::mutex> lk(mu_); pc = policy_.prompt_cost; }
+    ledger_.settle((Who)ad.who, ad.key, ad.cost, new_tokens + pc * prompt_tokens, now());
+  }
+  // The owner changes the policy: POST /admin/budget {"capacity":N,"train_reserve":f,"guest_reserve":g,"burst_s":s,"ramp_s":r,"prompt_cost":c}
+  Json set_budget(const Json& b) {
+    std::lock_guard<std::mutex> lk(mu_); BudgetPolicy q = policy_;
+    if (!b.get("capacity").is_null()) q.capacity = b.get("capacity").num(); if (!b.get("train_reserve").is_null()) q.train_reserve = b.get("train_reserve").num();
+    if (!b.get("guest_reserve").is_null()) q.guest_reserve = b.get("guest_reserve").num(); if (!b.get("burst_s").is_null()) q.burst_s = b.get("burst_s").num();
+    if (!b.get("ramp_s").is_null()) q.ramp_s = b.get("ramp_s").num(); if (!b.get("prompt_cost").is_null()) q.prompt_cost = b.get("prompt_cost").num();
+    q.clamp(); policy_ = q; dirty_ = true; rates_t_ = 0; update_budget_locked(); log("BUDGET policy: %s", policy_.line().c_str());
+    return Json::object().set("capacity", policy_.capacity).set("train_reserve", policy_.train_reserve).set("guest_reserve", policy_.guest_reserve).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost);
+  }
+  bool unbind(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); const bool had = bound_pk_.erase(id) > 0; if (had) { dirty_ = true; log("node %s was unbound from its key by the owner", net::disp(id).c_str()); } return had; }
+
   Session begin_session() {
     static std::atomic<uint64_t> ctr{0}; static const uint64_t base = ((uint64_t)std::random_device{}() << 32) ^ std::random_device{}();
     Session s; s.id = (base + 0x9E3779B97F4A7C15ull * (++ctr)) | 1; active_++; return s;
@@ -612,7 +704,7 @@ class Master {
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
     Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
-      mj.set("name", name_).set("role", "master").set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
+      mj.set("name", name_).set("role", "master").set("owner", owner_pk_.substr(0, 16)).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
         .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
@@ -625,8 +717,15 @@ class Master {
     { std::lock_guard<std::mutex> lk2(trmu_); bool act = train_.active && now() - train_.updated < 60; Json h = Json::array(); for (double v : train_.hist) h.push(v);
       tr.set("active", act).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
     { std::lock_guard<std::mutex> lk2(tpmu_); Json th = Json::array(); for (double v : tput_) th.push(v); perf.set("tok_s_history", th).set("tok_s_now", tput_.empty() ? 0.0 : tput_.back()); }
+    Json bj = Json::object();   // the fair-use budget: what the swarm can serve, what is reserved for training, and every node's entitlement and bucket
+    { Ledger::Bucket pb; const auto snap = ledger_.snapshot(&pb, now()); Json nl = Json::array();
+      for (auto& [id, rate] : rates_.node) { Json x = Json::object(); x.set("node", id).set("label", net::disp(id)).set("weight", rates_.weight.count(id) ? rates_.weight.at(id) : 0.0).set("rate", rate);
+        auto it = snap.find(id); if (it != snap.end()) x.set("bucket", it->second.tokens).set("cap", it->second.cap).set("admitted", (long)it->second.admitted).set("rejected", (long)it->second.rejected).set("spent", it->second.spent); nl.push(x); }
+      bj.set("capacity", rates_.total).set("capacity_estimated", rates_.estimated).set("train_reserve", policy_.train_reserve).set("serve_capacity", rates_.serve).set("guest_reserve", policy_.guest_reserve).set("guest_pool", rates_.pub)
+        .set("sum_of_budgets", rates_.sum()).set("load", ledger_.load_rate_now(now())).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("nodes", nl)
+        .set("public", Json::object().set("rate", rates_.pub).set("bucket", pb.tokens).set("admitted", (long)pb.admitted).set("rejected", (long)pb.rejected).set("spent", pb.spent)); }
     Json out = Json::object();
-    out.set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("budget", bj).set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -657,13 +756,28 @@ class DistBackend : public Backend {
     g_served.version = ses.version; g_served.moved = ses.moves;
   }
   Json status() override { return m_.status(); }
+  Admission admit(const Headers& h, int prompt_tokens, int max_tokens) override { return m_.admit_request(h, prompt_tokens, max_tokens); }
+  void settle(const Admission& a, int prompt_tokens, int new_tokens) override { m_.settle_request(a, prompt_tokens, new_tokens); }
   std::string ui() override { return dashboard_html(m_.status().dump()); }
   std::string describe() override { char b[160]; snprintf(b, sizeof b, "(distributed master, %zu params)", count_params(m_.cfg)); return b; }
-  bool admin(const std::string& method, const std::string& path, const std::string& body, std::string& out, int& code) override {
+  bool admin(const std::string& method, const std::string& path, const std::string& body, const Headers& headers, std::string& out, int& code) override {
+    if (path.rfind("/admin/", 0) == 0 && !m_.owner_pk().empty()) {   // every change to the swarm is the owner's: a signed request, once
+      std::string why; const auto h = headers.find("x-swarm-owner");
+      if (!auth::verify_admin(m_.owner_pk(), h == headers.end() ? "" : h->second, method, path, body, m_.nonces(), why)) {
+        code = 401; out = Json::object().set("type", "error").set("error", Json::object().set("type", "authentication_error").set("message", why)).dump(); return true; }
+    }
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/maintenance") {
       try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_maintenance(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
+      return true;
+    }
+    if (method == "POST" && path == "/admin/budget") {   // the owner sets the fair-use policy (capacity, training reserve, guest pool ...)
+      try { out = m_.set_budget(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
+      return true;
+    }
+    if (method == "POST" && path == "/admin/unbind") {   // the owner frees a node ID from the key it is bound to (a node that lost its key file)
+      try { const std::string id = Json::parse(body).get("node").s; const bool had = m_.unbind(id); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
     if (method == "POST" && path == "/admin/training") {

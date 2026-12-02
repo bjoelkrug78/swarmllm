@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <thread>
 #include "backend.hpp"
@@ -72,20 +73,37 @@ class Server {
     { socklen_t l = sizeof a; getsockname(s, (sockaddr*)&a, &l); port = ntohs(a.sin_port); port_ = port; }
     printf("swarmllm API on http://%s:%d  model '%s'  %s\n", host.c_str(), port, name_.c_str(), be_.describe().c_str());
     fflush(stdout);
-    for (;;) { int c = accept(s, nullptr, nullptr); if (c >= 0) net::nodelay(c); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "req error: %s\n", e.what()); } close(c); }).detach(); }
+    for (;;) {
+      sockaddr_in pa{}; socklen_t pl = sizeof pa; int c = accept(s, (sockaddr*)&pa, &pl); if (c < 0) continue; net::nodelay(c);
+      char ipb[INET_ADDRSTRLEN] = ""; inet_ntop(AF_INET, &pa.sin_addr, ipb, sizeof ipb); const std::string ip = ipb;
+      // Rate limits that do not need a budget: a flood of connections must not exhaust the leader's threads and memory. A whole server at most kMaxConns, one address at most
+      // kPerIp (this machine more: it is the operator's own tools). The excess is told to come back in a second.
+      const bool local = ip.rfind("127.", 0) == 0; bool admit = conns_.load() < kMaxConns;
+      if (admit) { std::lock_guard<std::mutex> lk(ipmu_); int& n = per_ip_[ip]; if (n >= (local ? 4 * kPerIp : kPerIp)) admit = false; else n++; }
+      if (!admit) { send_all(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); close(c); continue; }
+      conns_++;
+      std::thread([this, c, ip] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "req error: %s\n", e.what()); } close(c); conns_--; { std::lock_guard<std::mutex> lk(ipmu_); if (--per_ip_[ip] <= 0) per_ip_.erase(ip); } }).detach();
+    }
   }
 
  private:
-  Backend& be_; std::string name_; std::atomic<unsigned> counter_{0}; std::atomic<int> port_{0};
+  static constexpr int kMaxConns = 512, kPerIp = 64; static constexpr size_t kMaxBody = 4u << 20;   // connections at once; per address; the largest request body
+  Backend& be_; std::string name_; std::atomic<unsigned> counter_{0}; std::atomic<int> port_{0}, conns_{0}; std::mutex ipmu_; std::map<std::string, int> per_ip_;
 
   static void send_all(int fd, const std::string& s) {
     for (size_t o = 0; o < s.size();) { ssize_t n = send(fd, s.data() + o, s.size() - o, MSG_NOSIGNAL); if (n <= 0) throw std::runtime_error("client gone"); o += n; }
   }
-  static void respond(int fd, int code, const std::string& body, const char* ctype = "application/json") {
-    const char* msg = code == 200 ? "OK" : code == 404 ? "Not Found" : code == 500 ? "Internal Server Error" : code == 503 ? "Service Unavailable" : "Bad Request";
-    send_all(fd, "HTTP/1.1 " + std::to_string(code) + " " + msg + "\r\nContent-Type: " + ctype +
-                     "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+  static void respond(int fd, int code, const std::string& body, const char* ctype = "application/json", const std::string& extra = "") {
+    const char* msg = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : code == 500 ? "Internal Server Error" : code == 503 ? "Service Unavailable" : "Bad Request";
+    send_all(fd, "HTTP/1.1 " + std::to_string(code) + " " + msg + "\r\nContent-Type: " + ctype + "\r\n" + extra +
+                     "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
   }
+  // A refused request: 401 (a credential that does not check out) or 429 (the budget is used up and the swarm is busy) in the shape the Anthropic and OpenAI clients expect.
+  static void refuse(int fd, const Admission& a) {
+    Json e = Json::object(); e.set("type", "error").set("error", Json::object().set("type", a.code == 429 ? "rate_limit_error" : a.code == 401 ? "authentication_error" : "api_error").set("message", a.message));
+    respond(fd, a.code, e.dump(), "application/json", a.headers + (a.retry_after > 0 ? "Retry-After: " + std::to_string(a.retry_after) + "\r\n" : std::string()));
+  }
+  struct Ticket { Backend& be; Admission ad; int prompt; int used = 0; ~Ticket() { be.settle(ad, prompt, used); } };   // charges what the request really used, whatever way it ends
   static void error(int fd, int code, const std::string& m) {
     Json e = Json::object(); e.set("type", "error").set("error", Json::object().set("type", "invalid_request_error").set("message", m));
     respond(fd, code, e.dump());
@@ -152,6 +170,7 @@ class Server {
     }
   }
   void handle_inner(int fd, bool& streaming) {
+    net::set_timeout(fd, 15000);   // a client that dribbles its request in too slowly is cut off (slowloris); the generation itself may take long
     std::string buf; char tmp[8192]; size_t hend;
     while ((hend = buf.find("\r\n\r\n")) == std::string::npos) { ssize_t n = recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; buf.append(tmp, n); if (buf.size() > (1 << 20)) return; }
     std::string head = buf.substr(0, hend), body = buf.substr(hend + 4);
@@ -160,9 +179,17 @@ class Server {
     if (auto q = path.find('?'); q != std::string::npos) path.resize(q);
     size_t clen = 0; std::string lower = head; for (auto& ch : lower) ch = tolower(ch);
     if (auto p = lower.find("content-length:"); p != std::string::npos) clen = strtoul(lower.c_str() + p + 15, nullptr, 10);
+    if (clen > kMaxBody) return error(fd, 413, "the request body is larger than " + std::to_string(kMaxBody >> 20) + " MB");
     while (body.size() < clen) { ssize_t n = recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; body.append(tmp, n); }
+    net::set_timeout(fd, 900000);
 
-    { std::string out; int code = 200; if (be_.admin(method, path, body, out, code)) return respond(fd, code, out); }
+    Headers hdr;   // names lower-cased, values as sent; ":peer" is where the connection came from
+    { size_t pos = head.find('\n'); while (pos != std::string::npos) { const size_t e = head.find('\n', pos + 1); std::string ln = head.substr(pos + 1, (e == std::string::npos ? head.size() : e) - pos - 1);
+        while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back(); const size_t c = ln.find(':');
+        if (c != std::string::npos) { std::string k = ln.substr(0, c), v = ln.substr(c + 1); for (auto& ch : k) ch = (char)tolower((unsigned char)ch); while (!v.empty() && v[0] == ' ') v.erase(0, 1); hdr[k] = v; }
+        pos = e; }
+      sockaddr_in pa{}; socklen_t pl = sizeof pa; char ip[INET_ADDRSTRLEN] = ""; if (getpeername(fd, (sockaddr*)&pa, &pl) == 0) inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); hdr[":peer"] = ip; hdr[":peerport"] = std::to_string(ntohs(pa.sin_port)); }
+    { std::string out; int code = 200; if (be_.admin(method, path, body, hdr, out, code)) return respond(fd, code, out); }
     if (method == "GET" && (path == "/ui" || path == "/")) { std::string h = be_.ui(); if (!h.empty()) return respond(fd, 200, h, "text/html; charset=utf-8"); }
     if (method == "GET" && (path == "/status" || path == "/health")) return respond(fd, 200, be_.status().dump());
     if (method == "GET" && path == "/v1/models") {
@@ -179,18 +206,19 @@ class Server {
 
     if (path == "/v1/messages") {  // Anthropic Messages API
       std::string prompt = build_prompt(req); Gen g = gen_params(req);
+      Admission ad = be_.admit(hdr, (int)prompt.size(), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, (int)prompt.size()};
       if (!stream) {
-        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; });
+        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; }); tk.used = n;
         Json c = Json::array(); c.push(Json::object().set("type", "text").set("text", text));
         Json r = Json::object();
         r.set("id", id).set("type", "message").set("role", "assistant").set("model", name_).set("content", c)
             .set("stop_reason", stopped ? "end_turn" : "max_tokens").set("stop_sequence", Json())
             .set("usage", Json::object().set("input_tokens", prompt.size()).set("output_tokens", n));
         if (g_served.version >= 0) r.set("swarm", Json::object().set("version", g_served.version).set("moved", g_served.moved));   // which version of the model answered
-        return respond(fd, 200, r.dump());
+        return respond(fd, 200, r.dump(), "application/json", ad.headers);
       }
       streaming = true;
-      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" + ad.headers + "Connection: close\r\n\r\n");
       auto sse = [&](const char* ev, const Json& j) { send_all(fd, std::string("event: ") + ev + "\ndata: " + j.dump() + "\n\n"); };
       Json msg = Json::object();
       msg.set("id", id).set("type", "message").set("role", "assistant").set("model", name_).set("content", Json::array())
@@ -201,7 +229,7 @@ class Server {
       auto [n, stopped] = generate(prompt, g, [&](const std::string& s) {
         sse("content_block_delta", Json::object().set("type", "content_block_delta").set("index", 0).set("delta", Json::object().set("type", "text_delta").set("text", s)));
       });
-      sse("content_block_stop", Json::object().set("type", "content_block_stop").set("index", 0));
+      tk.used = n; sse("content_block_stop", Json::object().set("type", "content_block_stop").set("index", 0));
       sse("message_delta", Json::object().set("type", "message_delta")
           .set("delta", Json::object().set("stop_reason", stopped ? "end_turn" : "max_tokens").set("stop_sequence", Json()))
           .set("usage", Json::object().set("output_tokens", n)));
@@ -211,44 +239,46 @@ class Server {
 
     if (path == "/v1/chat/completions") {  // OpenAI-compatible
       std::string prompt = build_prompt(req); Gen g = gen_params(req);
+      Admission ad = be_.admit(hdr, (int)prompt.size(), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, (int)prompt.size()};
       long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
       auto chunk = [&](const Json& delta, const Json& fin) {
         Json ch = Json::array(); ch.push(Json::object().set("index", 0).set("delta", delta).set("finish_reason", fin));
         return Json::object().set("id", id).set("object", "chat.completion.chunk").set("created", now).set("model", name_).set("choices", ch);
       };
       if (!stream) {
-        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; });
+        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; }); tk.used = n;
         Json ch = Json::array();
         ch.push(Json::object().set("index", 0).set("message", Json::object().set("role", "assistant").set("content", text)).set("finish_reason", stopped ? "stop" : "length"));
         return respond(fd, 200, Json::object().set("id", id).set("object", "chat.completion").set("created", now).set("model", name_).set("choices", ch)
-            .set("usage", Json::object().set("prompt_tokens", prompt.size()).set("completion_tokens", n).set("total_tokens", prompt.size() + n)).dump());
+            .set("usage", Json::object().set("prompt_tokens", prompt.size()).set("completion_tokens", n).set("total_tokens", prompt.size() + n)).dump(), "application/json", ad.headers);
       }
       streaming = true;
-      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" + ad.headers + "Connection: close\r\n\r\n");
       auto data = [&](const std::string& s) { send_all(fd, "data: " + s + "\n\n"); };
       data(chunk(Json::object().set("role", "assistant").set("content", ""), Json()).dump());
-      auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { data(chunk(Json::object().set("content", s), Json()).dump()); });
+      auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { data(chunk(Json::object().set("content", s), Json()).dump()); }); tk.used = n;
       data(chunk(Json::object(), stopped ? "stop" : "length").dump()); data("[DONE]");
       return;
     }
     if (path == "/v1/completions") {   // OpenAI-style raw completion: the prompt is continued exactly as given (this is what a BASE model is for; /v1/messages wraps the text as "User: ... Assistant:")
       const std::string prompt = req.get("prompt").str(); Gen g = gen_params(req); g.stops.erase(g.stops.begin());   // no chat framing: only the stops the client asked for
+      Admission ad = be_.admit(hdr, (int)prompt.size(), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, (int)prompt.size()};
       long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
       auto chunk = [&](const std::string& text, const Json& fin) {
         Json ch = Json::array(); ch.push(Json::object().set("text", text).set("index", 0).set("finish_reason", fin));
         return Json::object().set("id", id).set("object", "text_completion").set("created", now).set("model", name_).set("choices", ch);
       };
       if (!stream) {
-        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; });
+        std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; }); tk.used = n;
         Json r = chunk(text, stopped ? "stop" : "length");
         r.set("usage", Json::object().set("prompt_tokens", prompt.size()).set("completion_tokens", n).set("total_tokens", prompt.size() + n));
         if (g_served.version >= 0) r.set("swarm", Json::object().set("version", g_served.version).set("moved", g_served.moved));
-        return respond(fd, 200, r.dump());
+        return respond(fd, 200, r.dump(), "application/json", ad.headers);
       }
       streaming = true;
-      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" + ad.headers + "Connection: close\r\n\r\n");
       auto data = [&](const std::string& s) { send_all(fd, "data: " + s + "\n\n"); };
-      auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { data(chunk(s, Json()).dump()); });
+      auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { data(chunk(s, Json()).dump()); }); tk.used = n;
       data(chunk("", stopped ? "stop" : "length").dump()); data("[DONE]");
       return;
     }

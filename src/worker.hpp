@@ -40,6 +40,9 @@
 #include <sstream>
 #include <thread>
 #include "beacon.hpp"
+#include "auth.hpp"
+#include "crypto.hpp"
+#include "gemm.hpp"
 #include "gateway.hpp"
 #include "grow.hpp"
 #include "net.hpp"
@@ -74,7 +77,7 @@ class Worker {
 
   void run() {
     fs::create_directories(o_.dir + "/shards");
-    lock_dir(); identity();
+    lock_dir(); identity(); node_identity();
     if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
     ram_rebuild(); last_train_ = now_s();
@@ -87,11 +90,11 @@ class Worker {
     int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
     o_.port = net::bound_port(ls);
-    init_election(); init_write_budget();
+    init_election(); init_write_budget(); measure_speed();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
-      gw_ = std::make_unique<Gateway>([this](bool) { std::lock_guard<std::mutex> lk(lmu_); return leader_http_; }, o_.api_admin);
+      gw_ = std::make_unique<Gateway>([this](bool) { std::lock_guard<std::mutex> lk(lmu_); return leader_http_; }, o_.api_admin, [this](const std::string& conn) { return node_assertion(conn); });
       const std::string api_host = o_.api_host.empty() ? listen_host : o_.api_host;   // reachable where the worker is: on the network when it listens there, on this machine otherwise
       int want = o_.api_port; if (want == 0) { std::ifstream pf(o_.dir + "/api.port"); int p = 0; if (pf >> p && p > 0 && p < 65536) want = p; }   // the port of last time, if it is free: bookmarks keep working
       std::thread([this, api_host, want] { if (gw_->run(api_host, want)) return; if (want == 0 || !gw_->run(api_host, 0)) fprintf(stderr, "[worker] cannot open the API gateway on %s\n", api_host.c_str()); }).detach();
@@ -122,7 +125,8 @@ class Worker {
   // term, a majority wins, a candidate whose copy of the state is behind cannot win. The winner starts the master role as a child process
   // (`swarmllm master --term N`) that dies with this one. A master that hears of a newer term steps down; workers refuse commands of an older term.
   std::mutex lmu_;
-  std::string leader_host_, leader_http_, swarm_id_, voted_for_; int leader_port_ = 0;
+  std::string leader_host_, leader_http_, swarm_id_, voted_for_, owner_pk_; int leader_port_ = 0;   // owner_pk_: the swarm's owner (hex public key) from the replicated state; "" = an open swarm
+  auth::LeaseCache leases_;
   unsigned long cur_term_ = 0, leader_term_ = 0, seq_ = 0;   // highest term I took part in / term of the leader I follow / version of my copy of the state
   double last_ok_ = 0, elect_wait_ = 0, last_look_ = 0;
   struct Peer { std::string id, host; int port = 0; bool elig = true, alive = true; };
@@ -133,7 +137,7 @@ class Worker {
   void init_election() {
     { std::ifstream f(o_.dir + "/election.txt"); std::string v; if (f >> cur_term_ >> v) voted_for_ = v == "-" ? "" : v; }
     { std::ifstream f(o_.dir + "/swarm.id"); f >> swarm_id_; }
-    { std::ifstream f(state_dir() + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; if (ls >> k && k == "seq") ls >> seq_; } }
+    { std::ifstream f(state_dir() + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; if (!(ls >> k)) continue; if (k == "seq") ls >> seq_; else if (k == "owner") ls >> owner_pk_; } }
     leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
   }
   void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
@@ -151,6 +155,7 @@ class Worker {
     if (at != std::string::npos && seq > seq_) {   // I am behind: keep the master's durable state, atomically
       fs::create_directories(state_dir()); const std::string f = state_dir() + "/master.txt";
       { std::ofstream o(f + ".tmp"); o << r.payload.substr(at + 3); } fs::rename(f + ".tmp", f); seq_ = seq;
+      { std::istringstream st(r.payload.substr(at + 3)); std::string ln; owner_pk_.clear(); while (std::getline(st, ln)) { std::istringstream ls(ln); std::string k; if ((ls >> k) && k == "owner") ls >> owner_pk_; } }   // who the owner is (empty: an open swarm)
     }
   }
   void rediscover() {   // the leader is silent: maybe a new one announced itself on the network
@@ -198,7 +203,7 @@ class Worker {
     if (http_hint == "0" && !o_.http_hint.empty()) http_hint = o_.http_hint;   // a swarm created here has no API port yet: the conventional one
     const pid_t pid = fork();
     if (pid < 0) { perror("fork"); return; }
-    if (pid == 0) { execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--announce", af.c_str(), (char*)nullptr); _exit(127); }
+    if (pid == 0) { execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--node-id", o_.name.c_str(), "--announce", af.c_str(), (char*)nullptr); _exit(127); }
     int ctl = 0, http = 0;
     for (int i = 0; i < 100; i++) { std::ifstream f(af); if (f >> ctl >> http) break; ctl = 0; if (waitpid(pid, nullptr, WNOHANG) == pid) { fprintf(stderr, "[worker] the master role could not start\n"); return; } usleep(100000); }
     if (!ctl) { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); fprintf(stderr, "[worker] the master role did not come up in time\n"); return; }
@@ -211,6 +216,27 @@ class Worker {
   }
 
   int lock_fd_ = -1; std::atomic<int> api_bound_{0}; std::unique_ptr<Gateway> gw_;
+  crypto::KeyPair node_key_; std::atomic<double> bench_{1.0};   // this node's own key pair (its identity towards the leader) and the speed of one thread of this machine (GFLOP/s)
+  void node_identity() {   // a key pair of its own, made once and kept next to the ID
+    const std::string p = o_.dir + "/node.key";
+    if (!auth::load_key(p, node_key_)) { node_key_ = crypto::KeyPair::generate(); auth::save_key(p, node_key_); }
+    if (const char* e = getenv("SWARMLLM_BENCH_GFLOPS")) bench_ = std::max(0.01, atof(e));   // (a test or an operator can fix it)
+  }
+  // How fast is one thread of this machine? Measured in the background once the node is up and listening (a node must not make the swarm wait for it: a node that has just
+  // been restarted has to answer at once): the best of three short runs, reported with the heartbeats (until then the leader assumes an average machine).
+  void measure_speed() {
+    if (getenv("SWARMLLM_BENCH_GFLOPS")) return;
+    std::thread([this] {
+      const int n = 192; std::vector<float> a((size_t)n * n, 0.5f), b((size_t)n * n, 0.25f), c((size_t)n * n); ThreadPool tp(1); double best = 0;
+      for (int round = 0; round < 3; round++) {
+        const auto t0 = std::chrono::steady_clock::now(); long reps = 0; double el = 0;
+        do { sgemm_with(tp, a.data(), b.data(), c.data(), n, n, n); reps++; el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } while (el < 0.03);
+        best = std::max(best, 2.0 * n * n * n * reps / el / 1e9); bench_ = std::max(0.1, best);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      }
+    }).detach();
+  }
+  std::string node_assertion(const std::string& conn) { return auth::make_assertion(node_key_, o_.name, conn); }   // X-Swarm-Node value for a request from this machine
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
     lock_fd_ = ::open((o_.dir + "/worker.lock").c_str(), O_CREAT | O_RDWR, 0644);
     if (lock_fd_ >= 0 && flock(lock_fd_, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
@@ -665,11 +691,11 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_;   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10);   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) on_leader_reply(r);
     static double last_warn = 0; double t = now_s();
-    if (!r.ok && r.line.rfind("ERR name", 0) == 0 && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
+    if (!r.ok && (r.line.rfind("ERR name", 0) == 0 || r.line.rfind("ERR identity", 0) == 0) && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
   }
 
   // Install a received shard: a plain weights image (push) or a bundle with optimizer state (replication, repair, training).
@@ -786,7 +812,7 @@ class Worker {
   } turns_;
   // `rest`: the hops after this one, "name|host|port|specs;name|host|port|specs;..." ("-": this is the last hop). Errors are returned as "@node: reason" so the
   // trainer knows which worker to blame, however deep in the chain it happened.
-  std::string chain_hop(const Config& cf, long rid, int g, int h, int m, int S, int T, unsigned scale_bits, unsigned long term, const std::string& specs, const std::string& rest, const std::string& in, std::string& out) {
+  std::string chain_hop(const Config& cf, long rid, int g, int h, int m, int S, int T, unsigned scale_bits, unsigned long term, const std::string& lease, const std::string& specs, const std::string& rest, const std::string& in, std::string& out) {
     auto sp = parse_specs(specs); if (sp.empty()) return "no shards";
     if (S < 1 || T < 1 || T > cf.ctx) return "bad batch shape";
     const size_t rows = (size_t)S * T, d = cf.d; const bool has_emb = sp.front().first == "emb", last = rest == "-";
@@ -804,7 +830,7 @@ class Worker {
     const size_t semi = rest.find(';'); const std::string next = rest.substr(0, semi), after = semi == std::string::npos ? "-" : rest.substr(semi + 1);
     std::string f[4]; { size_t a = 0; for (int i = 0; i < 4; i++) { const size_t b = i < 3 ? next.find('|', a) : std::string::npos; f[i] = next.substr(a, b == std::string::npos ? std::string::npos : b - a); a = b == std::string::npos ? next.size() : b + 1; } }
     if (f[0].empty() || f[3].empty()) return "bad chain description";
-    const std::string line = (term ? "@" + std::to_string(term) + " " : "") + "TCHAIN " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " +
+    const std::string line = (term ? "@" + std::to_string(term) + " " : "") + (lease.empty() ? "" : "~" + lease + " ") + "TCHAIN " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " +
                              std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " + std::to_string(rid) + " " + std::to_string(g) + " " + std::to_string(h + 1) + " " + std::to_string(m) + " " + std::to_string(S) + " " +
                              std::to_string(T) + " " + std::to_string(scale_bits) + " " + f[3] + " " + after;
     const std::string pl = act + tgt;
@@ -898,14 +924,14 @@ class Worker {
   // Stage the AdamW update of one shard (this node is its primary for the step). The replicas get the GRADIENT (1x the weights) instead of the new state (3x:
   // weights and both moments) and compute the same update themselves (TSTAGEGRAD); the sends start before the local update, so the two overlap. Nothing becomes
   // visible until TCOMMIT. `failed` lists replicas that did not take it (they are repaired afterwards).
-  std::string stage_update(const Config& cf, const std::string& shard, long want_ver, long step, const AdamHyper& h, const std::vector<std::pair<std::string, int>>& reps, std::string& failed) {
+  std::string stage_update(const Config& cf, const std::string& shard, long want_ver, long step, const AdamHyper& h, const std::vector<std::pair<std::string, int>>& reps, std::string& failed, const std::string& lease) {
     std::unique_lock<std::mutex> tl(tmu_);   // held for the local part only: waiting for the replicas below must not hold it, or two primaries that are replicas of each other's shards would wait for one another
     std::string err = check_versions({{shard, want_ver}}); if (!err.empty()) return err;
     auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard";
     std::string gpay; gpay.reserve(shard_numel(cf, shard) * 4);
     for (auto& sp : specs) { auto it = tgrad_.find(sp.name); if (it == tgrad_.end() || it->second.size() != spec_numel(sp)) return "no gradient for " + sp.name; gpay.append((const char*)it->second.data(), it->second.size() * 4); }
     unsigned b[5]; { const float f[5] = {h.lr, h.wd, h.b1, h.b2, h.clip_scale}; memcpy(b, f, 20); }
-    const std::string line = "TSTAGEGRAD " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " + std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " +
+    const std::string line = (lease.empty() ? "" : "~" + lease + " ") + "TSTAGEGRAD " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " + std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " +
                              shard + "@" + std::to_string(want_ver) + " " + std::to_string(step) + " " + std::to_string(b[0]) + " " + std::to_string(b[1]) + " " + std::to_string(b[2]) + " " + std::to_string(b[3]) + " " + std::to_string(b[4]);
     std::vector<std::string> res(reps.size()); std::vector<std::thread> th;
     for (size_t i = 0; i < reps.size(); i++) th.emplace_back([&, i] { auto r = net::rpc(reps[i].first, reps[i].second, line, &gpay, 2000, 120000); if (!r.ok) res[i] = reps[i].first + ":" + std::to_string(reps[i].second) + "(" + r.line + ")"; });
@@ -955,7 +981,7 @@ class Worker {
   void handle(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 30000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
-    unsigned long req_term = 0;   // the leader term the command carried (a chained training step passes it on to the next worker)
+    unsigned long req_term = 0; std::string req_lease;   // the leader term and the owner's lease the command carried (a chained training step passes both on to the next worker)
     if (!line.empty() && line[0] == '@') {   // a command from a master: "@<term> <command ...>". A deposed leader's commands are refused.
       const size_t sp = line.find(' '); const unsigned long t = strtoul(line.c_str() + 1, nullptr, 10); req_term = t;
       line = sp == std::string::npos ? "" : line.substr(sp + 1);
@@ -963,10 +989,17 @@ class Worker {
       if (t < leader_term_) { net::send_msg(c, "ERR stale-term " + std::to_string(leader_term_)); return; }
       if (t > leader_term_) { leader_term_ = t; if (t > cur_term_) { cur_term_ = t; voted_for_.clear(); persist_election(); } }
     }
+    if (!line.empty() && line[0] == '~') {   // "~<lease> <command ...>": the owner's credential, for the commands that change the model
+      const size_t sp = line.find(' '); req_lease = line.substr(1, sp == std::string::npos ? std::string::npos : sp - 1); line = sp == std::string::npos ? "" : line.substr(sp + 1);
+    }
     std::istringstream is(line); std::string cmd, shard; is >> cmd >> shard;
     auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
     if (cmd == "PING") return reply("OK " + o_.name);
+    if (cmd == "PUT" || (cmd.size() > 1 && cmd[0] == 'T')) {   // training and push change the model: only the owner may. (A swarm without an owner key is open.)
+      std::string pk, why; unsigned long seq; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; }
+      if (pk.empty() ? seq == 0 : !leases_.check(pk, req_lease, why)) return reply("ERR forbidden: " + (pk.empty() ? std::string("this node has not heard from its swarm yet") : why));
+    }
     if (cmd.size() > 1 && cmd[0] == 'T' && cmd != "TVER" && cmd != "TINFO" && cmd != "TSNAPS") last_train_ = now_s();   // training is going on
     if (cmd == "VOTE") {   // VOTE <term> <candidate> <candidate's state version>
       const unsigned long t = strtoul(shard.c_str(), nullptr, 10); std::string cand; unsigned long cseq = 0; is >> cand >> cseq;
@@ -1040,7 +1073,7 @@ class Worker {
     if (cmd == "TCHAIN") {   // TCHAIN <vocab d layers heads ctx ff> <attempt> <group> <hop> <micro-batch> <S> <T> <scale bits> <this hop's shards@versions> <the hops after it | ->
       Config cf; cf.vocab = atoi(shard.c_str()); long rid = 0; int g = 0, h = 0, m = 0, S = 0, T = 0; unsigned sb = 0; std::string specs, rest;
       is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
-      std::string out, err; try { err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, specs, rest, payload, out); } catch (std::exception& e) { err = e.what(); }
+      std::string out, err; try { err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, req_lease, specs, rest, payload, out); } catch (std::exception& e) { err = e.what(); }
       if (!err.empty() && err[0] != '@') err = "@" + o_.name + ": " + err;
       return err.empty() ? reply("OK", out) : reply("ERR " + err);
     }
@@ -1111,7 +1144,7 @@ class Worker {
       float f[5]; memcpy(f, b, 20); AdamHyper h{f[0], f[1], f[2], f[3], f[4], (int)step};
       std::vector<std::pair<std::string, int>> reps; std::string r; while (is >> r) { auto c = r.rfind(':'); if (c != std::string::npos) reps.emplace_back(r.substr(0, c), atoi(r.c_str() + c + 1)); }
       auto at = spec.find('@'); std::string sh_ = spec.substr(0, at), failed, err;
-      try { err = stage_update(cf, sh_, atol(spec.c_str() + at + 1), step, h, reps, failed); } catch (std::exception& e) { err = e.what(); }
+      try { err = stage_update(cf, sh_, atol(spec.c_str() + at + 1), step, h, reps, failed, req_lease); } catch (std::exception& e) { err = e.what(); }
       return err.empty() ? reply("OK", failed) : reply("ERR " + err);   // payload = replicas that could not take the staged update
     }
     if (cmd == "TSTAGEGRAD") {   // TSTAGEGRAD <cfg..> <shard@ver> <step> <lr> <wd> <b1> <b2> <clip (float bits)> + the shard's gradient as payload: a replica computes the same update as the primary

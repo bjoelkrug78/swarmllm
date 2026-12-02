@@ -17,13 +17,14 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 | monitoring: terminal view, browser dashboard, JSON | works |
 | API compatible with Anthropic Messages / OpenAI chat and completions (e.g. for Claude Code); `swarmllm ask` / `chat` on the command line | works |
 | one kind of node: any node creates, joins or leads a swarm, shows the dashboard and answers the API; no node is special | works |
-| distributed training: the model is split across the workers, which run forward and backward on the layers they hold and keep the gradients and replicated optimizer state | works on the small model, tested with all processes on one machine. Bit-identical to single-machine training; survives a killed worker and a killed trainer. It spreads the *model*, it is **not faster** (see [what "distributed" means here](#training)) |
-| sparse/giant models (mixture of experts), thousands of nodes, data-parallel training, authentication/encryption | not yet |
+| distributed training: the model is split across the workers, which run forward and backward on the layers they hold and keep the gradients and replicated optimizer state; workers hand activations to each other, micro-batches keep them all busy, `--dp` adds data parallelism | works on the small model, tested with all processes on one machine. Bit-identical to single-machine training; survives a killed worker, a killed trainer and a change of leader. The model keeps answering while it trains (every published snapshot goes live); a *standing run* never ends and grows the model when the disks have room. It spreads the *model* so it can be larger than one machine; it is **not faster** than one machine (see [what "distributed" means here](#training)) |
+| privileges and fair use: the swarm has an **owner key**; only the owner may train, push or administer; everyone may use the model, within a token budget per node that follows what the node contributes (and adds up to less than the swarm's compute); node identities are keys; rate and connection limits | works, tested on one machine (see [Owner key and fair use](#owner-key-and-fair-use)). **No encryption yet, and nothing checks that a volunteer computes honestly** (see [Security](#security)) |
+| mixture of experts, thousands of nodes, nodes behind NAT, encrypted transport across the internet, a portable CPU build, admission of nodes | not yet |
 
 ## Contents
-[Build](#build) | [Quick start](#quick-start-a-swarm-on-one-machine) | [Several machines](#running-on-several-machines) |
-[Adding and removing workers](#adding-and-removing-workers) | [Training](#training) |
-[Using the API](#using-the-api) | [Monitoring](#monitoring) | [Screenshots](#screenshots) | [Command reference](#command-reference) | [Quotas](#quotas) |
+[Build](#build) | [Quick start](#quick-start-a-swarm-on-one-machine) | [**Getting started**](#getting-started-from-nothing-to-a-model-you-can-talk-to) | [Several machines](#running-on-several-machines) |
+[Adding and removing workers](#adding-and-removing-workers) | [No fixed master](#no-fixed-master) | [Training](#training) | [Growing a model](#growing-a-model) | [Loading a pre-trained model](#loading-a-pre-trained-model) |
+[Using the API](#using-the-api) | [Owner key and fair use](#owner-key-and-fair-use) | [Monitoring](#monitoring) | [Screenshots](#screenshots) | [Command reference](#command-reference) | [Quotas](#quotas) | [Gateways](#a-stable-address-for-the-model-gateways) |
 [Tests](#tests) | [Troubleshooting](#troubleshooting) | [Security](#security) | [Layout](#project-layout)
 
 ## Build
@@ -43,25 +44,31 @@ There is **one kind of node**. Every node stores shards, computes, can take over
 *creates* the swarm; every other node only says what it offers and finds the swarm by itself:
 
     # the first node creates the swarm (model size, replication, a name) and leads it until another node takes over
-    ./build/swarmllm node --new demo --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
+    ./build/swarmllm node --new demo --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
     # every other node: its quotas, nothing else - it finds the swarm on the network. (Several nodes on ONE machine each need their own --dir.)
     ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2
     ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n3
     # look at it - through ANY node. A node prints its address when it starts ("API gateway on http://127.0.0.1:PORT") and keeps that port across restarts.
     ./build/swarmllm ctl 127.0.0.1:PORT status          # or open http://127.0.0.1:PORT/ui in a browser
-    # use the model from the command line (it finds a node on this machine, or the swarm on the network)
-    ./build/swarmllm ask "The history of the "
+    # a fresh swarm holds random weights. Load the small pre-trained model that ships with the repository (it has exactly this shape; the owner key made by the first node signs the push) ...
+    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/swarmllm push models/demo
+    # ... and use it from the command line (it finds a node on this machine, or the swarm on the network)
+    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7
     ./build/swarmllm chat
 
-`worker` is the same command as `node`. A fresh swarm holds randomly initialised weights, so its answers are gibberish until it is trained; see
-[Training](#training). On other machines the commands are the same: nodes find the swarm on the local network (UDP announcement), or you give `--master HOST:PORT`.
-Stop everything and start one node again, any node, and it resumes the swarm from the state it holds.
+`worker` is the same command as `node`. A fresh swarm holds randomly initialised weights, so its answers are gibberish until it is trained or a trained model is loaded (`push`; the model must have the swarm's shape: [Loading a pre-trained model](#loading-a-pre-trained-model)); see
+[Training](#training), or follow [Getting started](#getting-started-from-nothing-to-a-model-you-can-talk-to) for the whole way from here to a model that answers. On other machines the commands are the same: nodes find the swarm on the local network
+(UDP announcement), or you give `--master HOST:PORT`. Stop everything and start one node again, any node, and it resumes the swarm from the state it holds.
+
+The first node also makes the swarm's **owner key**, `<dir>/owner.key` (here `/tmp/swarm/n1/owner.key`, mode 600), and says so when it starts. Using the model is open to every node; **training, `push`, `ctl grow` and the other things that
+change the swarm need that key** (`export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key`, or leave it as `~/.swarmllm/owner.key`; see [Owner key and fair use](#owner-key-and-fair-use)). Back it up: it cannot be recovered.
 
 `scripts/local-cluster.sh up 4` does the same with a *dedicated* master (a process that coordinates and stores nothing) and four workers; that is the older way to start a
 swarm and is still supported:
 
-    # 1. define the cluster once (model size, replication, a name). Creates the master's state directory.
-    ./build/swarmllm cluster-init --dir /tmp/swarm/master --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --cluster-name demo
+    # 1. define the cluster once (model size, replication, a name). Creates the master's state directory and the owner key (/tmp/swarm/master/owner.key).
+    ./build/swarmllm cluster-init --dir /tmp/swarm/master --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --cluster-name demo
     # 2. start the master (leave it running)
     ./build/swarmllm master --dir /tmp/swarm/master --port 7000 --http 7080
     # 3. start workers (leave them running): the master's address and what this machine offers, nothing else.
@@ -74,48 +81,193 @@ What happens: each node registers with the leader under its ID and starts sendin
 master asks it to create the model's shards and then copies every shard to a second worker (replication 2). When the health line
 says `GREEN`, every shard exists on 2 different workers and requests are served.
 
+## Getting started: from nothing to a model you can talk to
+This walks through the whole thing once, on one machine, with real commands: build, start a swarm of three nodes, ask the untrained model, train it across the swarm, ask it again, check what was trained, load a pre-trained model, stop everything and bring it back.
+Plan on about ten minutes (the training run itself takes about three). Everything listens on `127.0.0.1`: nothing leaves your machine. Run the commands from the repository directory. The text the model learns from and the pre-trained model are in the repository
+(`models/demo`), and training is deterministic, so you should see **the same numbers and the same words as below**, except for random things (node IDs, ports, times) and sampled text (temperature above 0).
+A build that rounds differently (another compiler, say) may differ in the later digits; the checks in steps 7 and 8 - the swarm equals one machine - hold regardless.
+*Short on time?* Do steps 1, 3 and 8: the swarm then answers like a trained model one minute after it starts.
+
+**1. Build** (once; see [Build](#build)) and run the quick self-checks:
+
+    CXX=clang++ cmake -S . -B build && cmake --build build -j
+    ./build/test_basic && ./build/test_model
+
+**2. Something to learn from.** The model reads raw bytes, so any text file will do - at least a few kilobytes, more is better. The repository ships one, the text of this project (633,167 bytes), so that every run is the same: `models/demo/corpus.txt`.
+(With your own text, replace the path in steps 5 and 7; the numbers will of course differ.)
+
+**3. Start a swarm of three nodes.** Use three terminals (or add `> /tmp/swarm/n1.log 2>&1 &` to each command; the directory must exist: `mkdir -p /tmp/swarm`). In every terminal, first:
+
+    export SWARMLLM_BEACON_PORT=47400     # a private announcement port, so this swarm never mixes with another swarm on your network
+
+Terminal 1 creates the swarm - a small model (4 layers, d = 128, 869,504 parameters, the shape of the pre-trained demo model), every piece stored on 2 nodes - and leads it. Terminals 2 and 3 only say what they offer, and find the swarm by themselves
+(a node that says `no swarm has announced itself on this network yet - waiting` just needs a few seconds):
+
+    ./build/swarmllm node --new demo --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
+    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2
+    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n3
+
+Node 1 says that it wrote the **owner key** (`/tmp/swarm/n1/owner.key`; you need it in steps 5 and 8), that it is creating the swarm and leading it, and, like every node, where its own dashboard and API are:
+
+    owner key written to /tmp/swarm/n1/owner.key (public key 4e123bc1620cd52d...). Whoever holds this file can train, push to and administer this swarm: ...
+    no swarm found: creating 'demo' (869504 parameters, 6 shards, replication 2); this node leads it and is a worker like any other
+    [master] to add a worker (any machine that can reach 127.0.0.1:38947):   swarmllm worker --master 127.0.0.1:38947 --disk 8G --ram 1G --threads 2
+    [worker 65b0774e] API gateway on http://127.0.0.1:35933 (dashboard at /ui; follows the swarm's leader)
+
+Nodes 2 and 3 print `found swarm 'demo' (...), leader at ...` and a line about their new identity. Leave all three running. In a fourth terminal (again with the `export`):
+
+    ./build/swarmllm ctl status          # `ctl watch` keeps refreshing; `ctl health` prints just green, yellow or red
+    ./build/swarmllm leader              # which swarm announces itself here, and where
+
+After about fifteen seconds the first line of `ctl status` says `GREEN` (every piece of the model has two copies), and the view lists the three nodes, which shards each holds and the owner:
+
+    cluster GREEN | replication R=2 | nodes 3/3 alive | model 3.5 MB (x2 = 7.1 MB stored) | usable capacity 3.0 GB
+    pipeline: 3 hops: 5a632b85[emb,l0] -> 9c087a35[l1,l2] -> 65b0774e[l3,head]
+    OWNER   key 4e123bc1620cd52d...: only the owner's signature may train, push, grow or change replication; anyone may use the model
+    NODE     STATE ADDRESS         DISK used/quota   ...   SHARDS
+    5a632b85 alive 127.0.0.1:40825 2.6 MB/2.0 GB     ...   emb,l0,l2,l3
+
+The same view is a web page on every node: open `http://127.0.0.1:PORT/ui` with the port from that node's `API gateway on ...` line (it is also in `/tmp/swarm/n1/api.port`).
+
+**4. Ask the untrained model.** This is the baseline. The weights are random, so after your prompt comes noise - random bytes, which a terminal shows as junk:
+
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0
+
+`ask` continues the text you give it (the model is a *base* model: it does not follow instructions, it continues text) and streams the answer. It finds the swarm by itself; `--node HOST:PORT` talks to a particular node.
+
+**5. Train it across the swarm.** Training changes the model, so it needs the swarm's owner key, the file node 1 wrote:
+
+    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/swarmllm dtrain --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 50 --snapshot-every 100
+
+`dtrain` finds the leader the same way and prints a line every 50 steps:
+
+    distributed training on 3 hops: 633167 bytes of data, 869504 parameters, batch 8 x ctx 128, steps 1..1500
+    working state kept in the workers' RAM, snapshot to disk every 100 steps and at the end; the model stays in service (served at its last snapshot)
+    step     1  loss 5.564  gnorm 3.89  lr 0.00006  5105 tok/s
+    step    50  loss 2.965  gnorm 0.80  lr 0.00299  6762 tok/s
+    step   500  loss 2.670  gnorm 0.74  lr 0.00233  7890 tok/s
+    step  1000  loss 2.268  gnorm 2.65  lr 0.00097  8032 tok/s
+    step  1500  loss 1.670  gnorm 1.95  lr 0.00030  7869 tok/s
+    trainer network traffic: 17999073 bytes sent, 2255758 bytes received (workers pass the activations on themselves)
+
+The **loss** is the model's average surprise per byte in nats: 5.56 (about ln 256) means it knows nothing and guesses among all 256 bytes, 1.67 is about 2.4 bits per byte. The speeds (about 8,000 tokens per second) are those of the machine this was written on. While it runs, in another terminal,
+`ctl status` shows `TRAINING running: step 182/1500 | loss 2.835 ...` and `serving: the model keeps answering while it trains - requests get version 100`: every 100 steps a snapshot is published and becomes the version that new requests get, so you can ask again and again
+and watch the answer change (the same `ask` as in step 4; at version 100 it is `static void t the t the the the the ...`). The dashboard draws the loss curve. (A node that dies during a run costs one repeated step and does not change the result: `tests/dtrain_demo.sh` kills workers and
+the trainer mid-run and compares the weights.)
+
+**6. Use the trained model** - any of these, from any machine that can reach a node:
+
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0          # greedy: always the same answer for the same weights
+    ./build/swarmllm ask "#include <" --max-tokens 60 --temperature 0
+    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7        # sampled: the higher the temperature, the more varied
+    ./build/swarmllm chat                                                         # a conversation in the terminal (/quit /reset /temp 0.5 /max 300)
+    curl -s localhost:7080/v1/completions -d '{"prompt":"static void ","max_tokens":60,"temperature":0}'      # HTTP; the leader's port, or any node's own port
+
+The two greedy answers after 1500 steps are, exactly:
+
+    static void the same see swarm and the swarm and the same sand ame and a
+    #include <std::mutex> lk(mu_); std::string std::string std::string std
+
+A tiny model that decodes greedily soon loops - that is why one samples with a temperature. The HTTP answer is JSON and says which version of the model computed it:
+`{"choices":[{"text":"the same see swarm ...","finish_reason":"length"}],"usage":{...},"swarm":{"version":1500,"moved":0}}`. The dashboard has a prompt box as well, and tools that speak the Anthropic or OpenAI API - Claude Code included - can use
+the same address (see [Using the API](#using-the-api)). The model learned what this project's files *look like*, not what they mean.
+
+**7. Check what was trained.** The swarm's answers must be exactly those of the weights it trained. Copy the weights out and use them without any swarm, then train the same model on one machine and compare:
+
+    ./build/swarmllm pull /tmp/swarm/pulled                                              # the swarm's weights as a local model directory: "pulled version 1500 (869504 parameters)"
+    ./build/swarmllm sample /tmp/swarm/pulled --prompt "static void " --n 60 --temp 0     # the same text as the first greedy answer in step 6, now from the local copy
+    ./build/swarmllm init  /tmp/swarm/ref --nodes 1 --d 128 --heads 4 --layers 4 --ctx 128 --seed 1
+    ./build/swarmllm train /tmp/swarm/ref --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 500     # the same training on ONE machine (about a minute here)
+    ./build/swarmllm sum /tmp/swarm/pulled; ./build/swarmllm sum /tmp/swarm/ref
+
+    322d2b1dcab3005b  (869504 parameters)
+    322d2b1dcab3005b  (869504 parameters)
+
+The two fingerprints are the same: **training across three nodes produced exactly the weights one machine produces** (every bit), and `sample` on the pulled copy gives the swarm's answer byte for byte. (The single-machine run also prints a score on held-out text,
+`held-out 64 windows: 2.8205 bits/byte`; 8 would be guessing. Distributing the model does not make training faster - the one-machine run is quicker - it makes a model possible that no single machine could hold.)
+
+**8. Load a pre-trained model.** Training from scratch takes minutes even for this toy; a model that was trained elsewhere can be loaded into the running swarm instead. The repository ships one, `models/demo` (the shape of the swarm above - that is why it was created
+that way; 3.5 MB; trained for four minutes on the same text, [details](models/demo/README.md)). `push` writes its weights to every node that holds a piece, as a new version, while the swarm is out of service for a moment. It needs the owner key, and it refuses a model of
+another shape. It **replaces** what step 5 trained (the copy you pulled in step 7 keeps it):
+
+    ./build/swarmllm push models/demo
+    pushing models/demo (869504 params) as version 1501 to 3 alive nodes          # (version 1 on a swarm that was not trained first)
+      emb    200.7 KB -> 2 node(s)
+      l0     798.7 KB -> 2 node(s)
+      ...
+    done: 12 shard copies written (7.1 MB); all shards at version 1501; back in service
+
+    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7            # sampled, so yours will differ - something like:
+    #include <map>
+    #include <string>
+    #include <string>
+    #include <map>
+    #include <stdexcept>
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0               # exactly:  static void cryptop_keyPair of the swarm is not the swarm is needs the s
+    ./build/swarmllm sample models/demo --prompt "static void " --n 60 --temp 0         # the same text from the model directory alone, no swarm: byte for byte
+    ./build/swarmllm pull /tmp/swarm/pulled2; ./build/swarmllm sum /tmp/swarm/pulled2; ./build/swarmllm sum models/demo      # 651c34c10cf9188a, twice
+
+The swarm now answers exactly like the model on its own, and what came out of the swarm is the fingerprint that was put in. The loaded model carries no optimizer state, so `dtrain` could go on training it from here (fresh Adam moments); see
+[Loading a pre-trained model](#loading-a-pre-trained-model) for what `push` needs and does.
+
+**9. Stop it and bring it back.** Press Ctrl-C in the three node terminals (or `kill` them). The model is on the nodes' disks. Start one node again with the same command line as before, without `--new`, and wait until it has taken over (it says
+`no swarm announces itself, but this node holds the state of one: it will lead it again`, then `election for term 2 got 1 of 1 votes` and `[master] control ...`); then start the others, which find it:
+
+    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
+    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2        # in another terminal; and the same for n3
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0                # the same answer as before the stop, byte for byte
+
+**10. Where next.** Leave it learning: `dtrain --data DIRECTORY --steps 0` is a standing run that never ends (SIGTERM stops it cleanly; `--grow` lets it add layers when the disks have room). Add a fourth node (the same command as nodes 2 and 3, with
+its own `--dir`) and watch the dashboard spread the model onto it; kill a node during a request or a training run and watch the swarm repair itself. Put nodes on other machines: [Running on several machines](#running-on-several-machines). See what the
+owner key and the token budgets mean: [Owner key and fair use](#owner-key-and-fair-use). Every claim above is also checked by the scripts in `tests/` ([Tests](#tests)); if something does not work, see [Troubleshooting](#troubleshooting).
+
 ## Running on several machines
-    clients / dashboard / ctl / push ---HTTP :7080---> MASTER <---TCP :7000--- every worker (heartbeat)
-                                                        |  ^
-                                                        v  |       workers also talk to each other
-                                    every worker  (its own port, e.g. :7101)   (to copy shards)
+    clients / dashboard / ctl ---HTTP---> any node's API port (a gateway to the current leader) ---> the LEADER (a role: one of the nodes)
+                                                                                                        ^
+    every node ---TCP, heartbeat and commands every second---------------------------------------------+
+    every node <---TCP---> every other node          (shard copies, pipeline hops, activations during training)
 
-Every machine needs the `swarmllm` binary (build it there). **Master machine** (say `10.0.0.1`):
+Every machine needs the `swarmllm` binary (build it there). On the **first machine** (say `10.0.0.1`) create the swarm; `--host` is the address the other machines will reach this node at:
 
-    ./build/swarmllm cluster-init --dir /data/swarm/master --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --cluster-name prod
-    ./build/swarmllm master --dir /data/swarm/master --host 0.0.0.0 --port 7000 --http 7080
+    ./build/swarmllm node --new prod --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --host 10.0.0.1 --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm
 
-The master prints the exact line to run on a worker when it starts. **Each worker machine** (say `10.0.0.11`, `10.0.0.12`, ...):
+It writes the owner key to `/data/swarm/owner.key` (keep it safe, back it up; `scp` a copy to any machine you will train or administer from) and prints, among other lines, how to join:
+`[master] to add a worker (any machine that can reach 10.0.0.1:41233): swarmllm worker --master 10.0.0.1:41233 ...` (the control port is a free port; the API is on 7080 when that is free). On **every other machine**
+(`10.0.0.11`, `10.0.0.12`, ...) the quotas are all it takes, and on one network the swarm is found by itself:
 
-    ./build/swarmllm worker --master 10.0.0.1:7000 --disk 500G --ram 16G --threads 16 --force-quota
+    ./build/swarmllm node --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm
+    ./build/swarmllm node --master 10.0.0.1:41233 --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm     # the same, saying where the swarm is (needed across networks)
 
 **On one local network you can leave `--master` out**: the leader announces itself every 2 seconds (UDP multicast and broadcast, port 47099), and
-a worker without `--master` waits for that announcement and joins the swarm it announces. If two swarms announce themselves, say which with
-`--swarm NAME`; a directory that already belongs to a swarm only follows that swarm. `swarmllm leader` prints what is announced; `ctl`, `push`,
+a node without `--master` waits for that announcement and joins the swarm it announces. If two swarms announce themselves, say which with
+`--swarm NAME`; a directory that already belongs to a swarm only follows that swarm. `swarmllm leader` prints what is announced; `ctl`, `ask`, `chat`, `push`,
 `pull` and `dtrain` find the leader the same way when `--master` is missing or does not answer. Set `SWARMLLM_BEACON=off` to switch announcing
-and listening off, or `SWARMLLM_BEACON_PORT=N` to use another UDP port (two independent swarms on one network, tests). The announcement stays
+and listening off, or `SWARMLLM_BEACON_PORT=N` to use another UDP port (two independent swarms on one network, tests, a try-out that must not mix with a real swarm). The announcement stays
 inside one network segment; across networks give `--master`.
 
-That is the whole interface: where the master is and what this machine offers. Everything else is automatic:
+(The older way, still supported: a dedicated `swarmllm cluster-init` + `swarmllm master --host 0.0.0.0 --port 7000 --http 7080` on one machine, which coordinates and stores nothing, and `swarmllm worker --master 10.0.0.1:7000 ...` on the others. `node` is the same program with the master role built in.)
 
-- **Identity**: the first time it starts, a worker makes a random 128-bit ID and keeps it in its data directory (`~/.swarmllm/worker/worker.id`).
-  A restart with the same directory is the same node and rejoins with the shards it still holds. Tables show the first 8 characters of the ID.
-  Two workers cannot share a data directory (the second refuses to start); a second worker on the same machine needs its own `--dir`.
-- **Address and port**: the worker picks a free port and tells the master the address its operating system uses to reach the master.
-- **Politeness**: the worker runs at low CPU priority (`--nice 10`; `--nice 0` turns that off).
-- `--no-master` keeps this worker out of elections (see [No fixed master](#no-fixed-master)), for example on a laptop that sleeps.
+That is the whole interface: what this machine offers, and - off a LAN - where the swarm is. Everything else is automatic:
+
+- **Identity**: the first time it starts, a node makes a random 128-bit ID and a key pair (`worker.id` and `node.key` in its data directory, `~/.swarmllm/worker` by default). The leader binds the node's
+  public key to its ID the first time it reports in; a restart with the same directory is the same node and rejoins with the shards it still holds. Tables show the first 8 characters of the ID.
+  Two nodes cannot share a data directory (the second refuses to start); a second node on the same machine needs its own `--dir`. A copy of a directory on another machine is the same identity: it is refused while the original is alive.
+- **Address and port**: the node picks a free port and tells the leader the address its operating system uses to reach the leader. For a swarm that other machines join, the first node needs `--host ITS_ADDRESS`; the default `127.0.0.1` accepts local connections only.
+- **Politeness**: the node runs at low CPU priority (`--nice 10`; `--nice 0` turns that off).
+- `--no-master` keeps this node out of elections (see [No fixed master](#no-fixed-master)), for example on a laptop that sleeps.
 - Optional overrides, mostly for simulations: `--dir D` (data directory), `--port P`, `--host H` (listen and advertise this address),
-  `--advertise A` (tell the master another address, for containers), `--name LABEL` (a readable label instead of the random ID; it must be
-  unique among live workers), `--ram-policy`, `--prefetch`, `--kv-max`.
+  `--advertise A` (tell the leader another address, for containers), `--name LABEL` (a readable label instead of the random ID; it must be
+  unique among live nodes), `--ram-policy`, `--prefetch`, `--kv-max`.
 - `--force-quota` is needed for `--disk` above 8G or `--ram` above 1G while the swarm is in its test phase (see [Quotas](#quotas)).
-- Network: the master must be able to connect to every worker, and workers to each other (shard copies, pipeline hops); the ports are
-  chosen automatically, so allow the machines to reach each other, or pin them with `--port`. The machine on which you run `swarmllm push`
-  must reach the workers too. **A worker behind a home router (NAT) is not supported yet** - see "The volunteer worker" in
+- Network: the leader must be able to connect to every node, and nodes to each other (shard copies, pipeline hops); the ports are
+  chosen automatically, so allow the machines to reach each other, or pin them with `--port`. The machine on which you run `swarmllm push` or `dtrain`
+  must reach the nodes too. **A node behind a home router (NAT) is not supported yet** - see "The volunteer worker" in
   [docs/DESIGN.md](docs/DESIGN.md).
-- The master's `--host` controls where it listens: the default `127.0.0.1` accepts local connections only; `0.0.0.0` listens on all
-  interfaces, or give one interface address. **There is no authentication or encryption - read [Security](#security).**
+- **Who may do what**: using the model is open to every node, changing it needs the owner's key, and every node has a token budget - see [Owner key and fair use](#owner-key-and-fair-use). **There is no
+  encryption and the control connections between nodes are not authenticated - read [Security](#security).**
 
-Check from anywhere that can reach the master: `./build/swarmllm ctl 10.0.0.1:7080 status`, or open `http://10.0.0.1:7080/ui`.
+Check from anywhere that can reach a node: `./build/swarmllm ctl 10.0.0.1:7080 status` (the leader's address; `swarmllm leader` prints it), or open the node's dashboard, `http://10.0.0.1:PORT/ui` (the port a node prints, `API gateway on ...`).
 
 ## Adding and removing workers
 - **Add**: start another `swarmllm node ...` (on the same machine: with its own `--dir`). It registers within a second and the
@@ -124,9 +276,10 @@ Check from anywhere that can reach the master: `./build/swarmllm ctl 10.0.0.1:70
 - **Remove / crash**: stop the process. After ~4 seconds without heartbeats the master calls it `dead` and rebuilds the missing
   copies on the remaining workers (peer to peer). There is no graceful "drain" command yet: to retire a node safely, add its
   replacement first, wait for `GREEN`, then stop the old one.
-- **Restart**: start a worker again with the **same directory** (that is where its identity is kept) and it rejoins with the shards it still has (stale copies
-  are refreshed or dropped). The master restarts the same way: same `--dir`, it picks up its state and re-learns the nodes from heartbeats.
-- **Change redundancy live**: `./build/swarmllm ctl HOST:7080 replication 3` (copies are added or dropped in the background).
+- **Restart**: start a node again with the **same directory** (that is where its identity and key are kept) and it rejoins with the shards it still has (stale copies
+  are refreshed or dropped). A dedicated master restarts the same way: same `--dir`, it picks up its state and re-learns the nodes from heartbeats. An ID stays bound to the key it first came with; if the directory
+  (and so the key) was lost, the owner releases the ID with `swarmllm ctl HOST:7080 unbind ID` and the node comes back as a new one.
+- **Change redundancy live**: `./build/swarmllm ctl HOST:7080 replication 3` (copies are added or dropped in the background; the owner's key signs it).
 
 `scripts/local-cluster.sh add [NAME]` does the "add" step on a local test cluster.
 
@@ -145,18 +298,18 @@ if the new leader's machine has it free, otherwise another one); starting the or
 with a message instead of deposing it. The trainer's commands carry the term too, so a trainer that outlived a failover is refused by the workers - it then asks the workers who leads now, waits for
 the new leader and goes on from the shards' own state, without being restarted (`tests/failover_train_demo.sh`); clients that must not notice a failover use a [gateway](#a-stable-address-for-the-model-gateways). Not covered yet:
 the swarm needs a majority of its electable nodes alive for an election - with two nodes both must be up. A node that holds the state of a swarm (it created or led it) and finds nobody
-leading resumes it on its own after the usual silence, so after everything was stopped any one node can bring the swarm back (`tests/node_demo.sh`). See [docs/DESIGN.md](docs/DESIGN.md#without-a-central-master---options-design-not-built).
+leading resumes it on its own after the usual silence, so after everything was stopped any one node can bring the swarm back (`tests/node_demo.sh`). See [docs/DESIGN.md](docs/DESIGN.md#without-a-central-master).
 
 ## Training
 There are two ways, and they give **the same result bit for bit** (the tests check this).
 
 **1. On one machine, then deploy.** Train a local model and push it into the running swarm:
 
-    # a local model with the SAME dimensions as the cluster (push refuses a mismatch)
-    ./build/swarmllm init  /tmp/swarm/local --nodes 1 --d 128 --heads 4 --layers 8 --ctx 128 --seed 1
+    # a local model with the SAME dimensions as the cluster (push refuses a mismatch; models/demo, shipped with the repository, has the quick start's)
+    ./build/swarmllm init  /tmp/swarm/local --nodes 1 --d 128 --heads 4 --layers 4 --ctx 128 --seed 1
     ./build/swarmllm train /tmp/swarm/local --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
     ./build/swarmllm sample /tmp/swarm/local --prompt "The " --n 200            # try it locally
-    ./build/swarmllm push  /tmp/swarm/local --master 127.0.0.1:7080            # deploy to the running swarm
+    ./build/swarmllm push  /tmp/swarm/local --master 127.0.0.1:7080            # deploy to the running swarm (needs the owner's key, like training)
 
 For a long run add `--ckpt DIR --ckpt-every 1000 --val-every 1000`: every 1000 steps the weights, the Adam state and the step are written to
 `DIR/ckpt.bin` (atomically, with a checksum), a bits-per-byte score on fixed held-out windows (the last 5% of the data) is printed, and a
@@ -170,8 +323,12 @@ which wears an SSD for no benefit: it measured about 3 MB/s for a 44 MB model. T
 
 **2. Across the swarm.** The workers do the forward and backward passes on the shards they hold:
 
+    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key        # training changes the model: it is signed with the swarm's owner key (see "Owner key and fair use")
     ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
-    ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory
+    ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory (reading needs no key)
+
+`--master` is the leader's address (`swarmllm leader` prints it; with no `--master` the leader is found on the network). A node's own dashboard / API address will not do for `dtrain`, `push` and `ctl grow`:
+it is a gateway, and gateways refuse `/admin/`. Without the owner's key `dtrain` and `push` stop at once and say so; the workers refuse their commands without it anyway.
 
 **Training state lives in the workers' RAM.** Overwriting the weights and the Adam state at every step would wear the workers' SSDs (about 3x the
 model per replica per step), so `dtrain` keeps the working state in a RAM-backed directory on each worker and writes snapshots to disk every
@@ -231,13 +388,32 @@ A model can get bigger without starting over: `swarmllm grow SRC NEW_DIR --add-l
 more blocks (starting at layer 1) and a wider MLP that computes **exactly** what `SRC` computes: the new blocks start with zero output projections and
 the new MLP neurons start with zero outgoing weights, so they add exactly nothing until training moves them (`tests/test_growth.cpp` checks logits, KV
 cache path, loss and every old gradient bit for bit). Add `--ckpt DIR --out-ckpt DIR2` to grow a training checkpoint as well (weights, Adam moments, step);
-then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. **A running swarm grows too**: `swarmllm ctl grow --add-layers 2 --ff 384` (optionally with the master's address, `--seed S`) appends blocks and widens the MLP
+then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. **A running swarm grows too**: `swarmllm ctl grow --add-layers 2 --ff 384` (optionally with the leader's address, `--seed S`; signed with the owner's key) appends blocks and widens the MLP
 while the swarm stays up (it is out of service for a moment). The grown swarm answers exactly as before, its replicas are repaired automatically, and training
-continues from where it was (`tests/swarmgrow_demo.sh`). Details and limits: [docs/DESIGN.md](docs/DESIGN.md#growing-the-model-as-resources-arrive-design-not-built).
+continues from where it was (`tests/swarmgrow_demo.sh`). Details and limits: [docs/DESIGN.md](docs/DESIGN.md#growing-the-model-as-resources-arrive).
+
+## Loading a pre-trained model
+A swarm does not have to learn everything itself. A model trained somewhere else - on one machine with `swarmllm train`, or by another swarm and copied out with `pull` - can be **loaded into a running swarm** with `push`. The repository ships a small one to try it with,
+[`models/demo`](models/demo/README.md) (869,504 parameters, 3.5 MB, trained for four minutes on the text of this project). The steps:
+
+    # 1. The swarm must have the model's shape. A model directory states it in cluster.txt:
+    cat models/demo/cluster.txt             # config 256 128 4 4 128 512   = vocabulary, d, layers, heads, ctx, ff
+    ./build/swarmllm node --new demo --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1      # (--ff defaults to 4 x d = 512)
+    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2          # ... and the other nodes, as in the quick start
+    # 2. Load it. Changing the model is the owner's: the key the first node wrote signs the push.
+    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/swarmllm push models/demo
+    # 3. Use it.
+    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7
+
+`push` writes the weights to every node that holds a copy of each piece, as a new version, while the swarm refuses requests for a moment (HTTP 503); it resumes when every piece is consistent again. It refuses a model whose shape is not the swarm's
+(`model config mismatch: cluster {...} vs local ...`) and a caller without the owner's key (HTTP 401, before anything is touched). Afterwards the swarm answers **exactly** like the model run on its own: `swarmllm sample models/demo --prompt "..." --temp 0` prints byte for byte
+what `ask "..." --temperature 0` prints (`tests/demo_model_demo.sh` checks this, and that `pull` brings back the same fingerprint). The loaded model has no optimizer state, so `dtrain` can go on training it from there: its first steps start at the model's own loss,
+not at the 5.5 of random weights, with fresh Adam moments. To keep what a swarm has learned before you load something over it, `pull` it first. A model of another shape needs a swarm of that shape: `swarmllm node --new ...` with the numbers from its `cluster.txt`.
 
 ## Using the API
-The master's HTTP port serves an Anthropic-compatible and an OpenAI-compatible API (the model is a base model: messages are
-formatted as `User: ...` / `Assistant:` text).
+**Every node** serves an Anthropic-compatible and an OpenAI-compatible API on its API port (the `API gateway on http://...` line a node prints when it starts, remembered in `<dir>/api.port`; the leader's own port, 7080 by default, works too),
+so use whichever node is closest. The model is a base model: messages are formatted as `User: ...` / `Assistant:` text.
 
     # Anthropic Messages API (add "stream": true for server-sent events)
     curl -s localhost:7080/v1/messages -H 'content-type: application/json' \
@@ -248,14 +424,18 @@ formatted as `User: ...` / `Assistant:` text).
     curl -s localhost:7080/v1/completions -d '{"prompt":"The history of the ","max_tokens":100,"temperature":0.7}'
     # also: GET /v1/models, POST /v1/messages/count_tokens, GET /status, GET /health
 
-Every node serves this API (the port a node prints when it starts; not only the leader's 7080), so you can use whichever node is closest.
+**Using the model is open, within a budget.** Every request is charged to somebody, and every node has a token budget that follows what it contributes (see [Owner key and fair use](#owner-key-and-fair-use)). A request through your own node's
+API port is charged to your node; so is one that carries your node's **token** (`swarmllm token` prints it; send it as `Authorization: Bearer ...`, `x-api-key` or `ask --token`, to use your node's budget from another machine); anyone else who reaches a node over the network shares the
+guest pool. When a budget is used up *and the swarm is busy* the answer is `HTTP 429` with a `Retry-After` header - Claude Code and the SDKs wait and retry on exactly that - and the `x-ratelimit-*` headers say what a node's rate and remaining tokens are. When the
+swarm is not busy a budget is a guarantee, not a wall.
 
 **From the command line** (no server to start, no client to configure):
 
     ./build/swarmllm ask "The history of the "          # streams the continuation; finds a node on this machine, else the swarm announced on the network
     ./build/swarmllm ask "Hello" --chat                 # the same text framed as a conversation turn ("User: ... Assistant:")
     ./build/swarmllm chat                               # a conversation in the terminal: /quit  /reset  /temp 0.5  /max 300
-    ./build/swarmllm ask "..." --node 192.168.1.20:41233   # through a particular node
+    ./build/swarmllm ask "..." --node 192.168.1.20:41233   # through a particular node (charged to the budget of the node whose address that is, or to the guest pool)
+    ./build/swarmllm ask "..." --token "$(./build/swarmllm token)"   # charged to this node's budget from wherever you are; the token is valid for 30 days (--days N)
 
 The model is a **base model**: it continues text, it does not follow instructions, so `ask` with a text to continue is the natural way to use it (a model trained on
 Wikipedia, for instance, answers `"In 1905, Albert Einstein "` with fluent, confidently wrong Wikipedia-style text). A model you trained on one machine can be tried without a swarm:
@@ -265,13 +445,71 @@ A non-streaming response from a swarm also carries `"swarm": {"version": N, "mov
 optimizer steps it has been trained for) and how often the request was moved to another version while it ran (normally 0).
 
 To point Claude Code at it: `ANTHROPIC_BASE_URL=http://127.0.0.1:7080 ANTHROPIC_AUTH_TOKEN=x ANTHROPIC_MODEL=swarmllm-0 claude`
-(the model name is set by `master --name`). The interface works; the tiny model will not be a useful coding agent.
+(any model name is accepted; the swarm calls itself `swarmllm-0`; a token that is not a swarmllm token, like the `x`, is ignored; use `ANTHROPIC_AUTH_TOKEN=$(swarmllm token)` to have the requests charged to your node's budget).
+The interface works; the tiny model will not be a useful coding agent.
+
+## Owner key and fair use
+Two rules decide who may do what. Both are enforced by the swarm itself, not by the network around it.
+
+### Anyone may use the model; only the owner may change it
+A swarm made with `node --new` (or `cluster-init`) gets an **owner key**, an Ed25519 key pair. Its public half becomes part of the swarm's replicated state; its private half is written to `<dir>/owner.key` (mode 600)
+on the machine that made the swarm and goes nowhere else. Everything that changes the model or the swarm needs it: `dtrain`, `push`, `ctl grow`, `ctl replication`, `ctl budget`, `ctl unbind`. The tools sign for you when they find the key, looking in this order at
+`--owner-key FILE`, `$SWARMLLM_OWNER_KEY`, `~/.swarmllm/owner.key`, `~/.swarmllm/worker/owner.key`:
+
+    ./build/swarmllm owner show                      # which key this machine would use, and its public key
+    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/swarmllm dtrain ... / push ... / ctl grow ...
+
+An HTTP admin request carries a signature over the request that expires within a minute (a recording of it cannot be replayed or reused for another request). The trainer's and `push`'s commands to the workers carry a **lease** the key signed
+(valid for ten minutes, renewed by the tool as it runs), which the workers check themselves: a stranger who can reach a worker's port still cannot overwrite its weights, and the key travels with the swarm's state, so it survives a change of leader.
+Reading - the API, `/status`, the dashboard, `pull` - needs nothing.
+
+To train or administer from another machine, copy `owner.key` there over a channel you trust. **Back it up: a lost owner key cannot be replaced** (the swarm goes on serving, but can no longer be trained, pushed to or administered; there is no key rotation yet).
+`node --new --no-owner` / `cluster-init --no-owner` make an *open* swarm with no owner - anyone who can reach it may train, push to and administer it (`ctl status` says `OPEN`); only for experiments on a machine of your own.
+`--owner-key-out FILE` chooses where a new swarm's key is written; `swarmllm owner init --out FILE` makes a key pair of its own.
+
+### Fair use: a token budget for every node
+A node that joins may use the model for its own purposes, and **how much follows from what it contributes**. Everything that may be used adds up to *less* than what the swarm can do, because a part of the compute is reserved for training.
+With K the tokens per second the swarm could serve if all its compute served (a token is a byte here):
+
+    K                              the swarm's capacity
+      - training reserve           25% of K: never given to requests, so the model keeps improving however busy the users are
+      = C                          the serving capacity
+          - guest pool             10% of C: anybody who is not a node (an address on the network; a new node's first request)
+          = the rest               divided among the nodes in proportion to  threads x speed x availability x ramp-up
+
+*Speed* is what the node measured of itself when it started (a short benchmark); *availability* is the share of the recent time it was there; the *ramp-up* lets a new node's weight grow from a quarter to its full value over an hour,
+so a machine that appears for a few minutes does not take a full share. A node's share is the refill rate of a **token bucket** that holds two minutes of it. A request costs the tokens it may generate (`max_tokens`) plus a quarter of a token per prompt token, reserved up front and
+given back for what was not used. The share is a *guarantee*, not a wall: while the swarm is not busy a node may spend beyond its bucket (it goes into debt, which its refill pays off before it may borrow again); when the swarm is busy, a node whose bucket is empty gets **HTTP 429**
+with `Retry-After` and the `x-ratelimit-rate-tokens-per-second` / `x-ratelimit-remaining-tokens` headers. The answers of a node's own requests carry those headers too.
+
+**Who is charged** is decided by the leader from what it can verify: a request through a node's own API port is charged to that node (the node vouches for it with a short signature tied to the connection); a request with a **node token** is charged to that node
+from wherever it comes (`swarmllm token`, valid for 30 days; it is a bearer credential, so whoever holds it spends that node's budget); a request with the owner's lease is not limited; a request straight to the leader from its own machine is the operator's (charged to the node running the leader);
+everyone else shares the guest pool, and one address may use a quarter of it. A token that is not a swarmllm token (a dummy `ANTHROPIC_AUTH_TOKEN=x`) is ignored; a forged, expired or foreign-key token gets `401`. A node's identity is a key
+of its own (`<dir>/node.key`, public half bound to the node's ID when it first reports in; `ctl unbind ID` releases an ID, owner only), which is what lets a request be charged to a node and to nobody else.
+
+`ctl status` (the BUDGET section), the dashboard ("Token budgets") and `/status` show every node's rate, bucket, spending and refusals. The capacity K is *estimated* (the larger of a guess from the nodes' threads and speeds and the best throughput the swarm has been seen to serve)
+until the owner sets it; the owner also sets the other knobs, which the swarm remembers:
+
+    ./build/swarmllm ctl HOST:7080 budget capacity 200 train-reserve 0.25 guest-reserve 0.1 burst 120 ramp 3600 prompt-cost 0.25      # any of them; `capacity auto` goes back to the estimate
+
+| setting | default | meaning |
+|---|---|---|
+| `capacity` | auto | K: tokens per second the whole swarm could serve |
+| `train-reserve` | 0.25 | the share of K kept for training |
+| `guest-reserve` | 0.10 | the share of the serving capacity for anonymous callers |
+| `burst` | 120 | seconds of its rate that a node's bucket holds |
+| `ramp` | 3600 | seconds over which a new node's weight grows from a quarter to its full value |
+| `prompt-cost` | 0.25 | what a prompt token costs, in generated tokens |
+
+Besides budgets the API protects itself without needing to know who is asking: at most 512 connections at once and 64 per address (256 from this machine), a request must arrive within 15 seconds, a request body may be at most 4 MB (`413`), and at most 256 generations run at once (`429`).
+`tests/fairuse_demo.sh` and `tests/privileges_demo.sh` check all of this against real swarms; the design, and what is not built yet (verifying that the work was done, audits, budgets for storage contributions, encryption, an authenticated control plane), are in [docs/DESIGN.md](docs/DESIGN.md#privileges-and-identities) and [its Fair use section](docs/DESIGN.md#fair-use).
 
 ## Monitoring
 - `swarmllm ctl HOST:7080 status` - one-shot text view; `... watch` refreshes every second. Shows the master (name, uptime, load), network
   totals (nodes, machines, threads, disk quota used/total, RAM quota, free space on the nodes' disks, how full the swarm is), every node
   (state, disk and RAM use against quota, RAM hit rate, sessions, CPU load, shards), the pipeline route, latency, running and recent
-  requests, and the health of every shard.
+  requests, the owner key and the token budgets (the swarm's serving capacity, every node's rate, what it has used and been refused), and the health of every shard.
 - `http://HOST:7080/ui` - the same as a browser dashboard with a prompt box. **Every node serves it**: a node opens a gateway to the swarm's current leader (on a free port that
   it remembers; `--api-port P` to choose, `--no-api` to switch it off) and listens where the node itself listens - on this machine only when the swarm is local, on the network when the node
   is reachable there. Each node's row in the dashboard links to that node's own dashboard.
@@ -281,7 +519,7 @@ To point Claude Code at it: `ANTHROPIC_BASE_URL=http://127.0.0.1:7080 ANTHROPIC_
 ## Screenshots
 Taken from a real run (one master, five workers, small model); `scripts/make-screenshots.sh` makes them again.
 
-**Serving under load** - four clients at once, about 1,600 tokens per second in total:
+**Serving under load** - four clients at once, about 3,000 tokens per second in total (with the token budgets of every node below the capacity bar):
 
 ![dashboard while serving](docs/screenshots/dashboard-serving.png)
 
@@ -301,15 +539,17 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 
 | command | purpose and options (defaults in brackets) |
 |---|---|
-| `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm`. Writes the master's state. The model dimensions are fixed here. `--heads` must divide `--d`. |
+| `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm` `--no-owner` `--owner-key-out D/owner.key`. Writes the master's state and the swarm's owner key. The model dimensions are fixed here. `--heads` must divide `--d`. |
 | `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
 | `gateway` | `--port 8080` `--host 127.0.0.1` `--master HOST:HTTP` `--swarm NAME` `--allow-admin` - a stable address that forwards to the current leader |
 | `leader` | print the swarm(s) announcing themselves on this network: name, term, API and control address |
-| `node` (alias `worker`) | `--new NAME` (create the swarm if none is found; with `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--http-port 7080`) `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--no-api` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
-| `ask "TEXT"` | continue TEXT with the swarm's model, streamed (`--chat` frames it as a conversation turn; `--max-tokens 200` `--temperature 0.8`; no TEXT: read stdin); `--node HOST:PORT` (default: the node on this machine, else the swarm announced on the network) |
+| `node` (alias `worker`) | `--new NAME` (create the swarm if none is found; with `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--http-port 7080` `--no-owner` `--owner-key-out DIR/owner.key`) `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--no-api` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `ask "TEXT"` | continue TEXT with the swarm's model, streamed (`--chat` frames it as a conversation turn; `--max-tokens 200` `--temperature 0.8`; no TEXT: read stdin); `--node HOST:PORT` (default: the node on this machine, else the swarm announced on the network); `--token T` (default `$SWARMLLM_TOKEN`: charge the request to a node's budget) |
 | `chat` | a conversation in the terminal (`/quit` `/reset` `/temp T` `/max N`); same options |
-| `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
-| `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
+| `ctl [HOST:HTTP]` | `status` `watch` `health` (open to everybody); the owner's (signed): `replication N`, `grow ...`, `budget [capacity N\|auto] [train-reserve F] [guest-reserve F] [burst S] [ramp S] [prompt-cost F]`, `unbind NODE_ID`. Without an address the leader is found on the network |
+| `owner` | `show` (the owner key this machine would use and its public key) or `init [--out FILE]` (make a key pair of its own) |
+| `token` | `--days 30` `--dir ~/.swarmllm/worker` - a bearer token for this node (made with its `node.key`): requests that carry it are charged to this node's budget |
+| `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm (the owner's key) |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
 | `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` `--no-chain` `--microbatches 1` `--dp 1` `--lr-schedule cosine\|constant` `--rescan 60` `--reattach 300` `--grow` `--grow-max-layers N` `--grow-every 500` `--grow-free 0.35`; `--steps 0` = a standing run with no end (SIGTERM stops it cleanly); `--data` may be a directory - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
@@ -320,6 +560,11 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
 | `status DIR` | show a local model directory |
 | `sum DIR` / `diff A B` | fingerprint of a model's weights / element-by-element comparison of two models |
+| `crypto ...` | developer tool: `pub`, `sign`, `verify`, `sha512` - exposes the built-in SHA-512 and Ed25519 so `tests/crypto_demo.sh` can check them against Python |
+
+Options every command accepts: `--owner-key FILE` (the owner's private key for commands that change the swarm: `dtrain`, `push`, `ctl replication|grow|budget|unbind`; default `$SWARMLLM_OWNER_KEY`, then `~/.swarmllm/owner.key`, then `~/.swarmllm/worker/owner.key`).
+Environment variables: `SWARMLLM_OWNER_KEY` (as above), `SWARMLLM_TOKEN` (a node token for `ask` / `chat`), `SWARMLLM_BEACON=off` (no LAN announcement), `SWARMLLM_BEACON_PORT=N` (another announcement port, so swarms do not mix),
+`SWARMLLM_BENCH_GFLOPS=N` (use this speed instead of the start-up benchmark - for simulations; it sets a node's share of the budget).
 
 ## Quotas
 Every worker has two budgets, plus a guard for its flash storage. The budgets are: **disk** (`--disk`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
@@ -339,18 +584,22 @@ The leader can move to another machine, so its API address can change. A **gatew
 network, or `--master HOST:HTTP`) forwards every connection to the current leader, streaming included, and a new connection after a failover simply reaches
 the new leader. Point a client at it, for example Claude Code with `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`. A gateway refuses `/admin/` (HTTP 403) unless
 started with `--allow-admin`, because it is meant to be the public address of the *model*. Every node is one already: its dashboard and API address is a gateway to the leader it tracks (`--api-port 8080` to pick the port,
-`--api-host 0.0.0.0` to reach it from other machines, `--api-admin` to allow `/admin/`, `--no-api` to turn it off). There is still no
-authentication; see [Security](#security).
+`--api-host 0.0.0.0` to reach it from other machines, `--api-admin` to allow `/admin/`, `--no-api` to turn it off). A gateway passes a client's `Authorization` header on unchanged and, for a request from the machine it runs on, vouches for it as that node's
+(see [Owner key and fair use](#owner-key-and-fair-use)); admin requests need the owner's signature wherever they come from. There is no encryption; see [Security](#security).
 
 ## Tests
-`build/test_basic`, `build/test_model`, `build/test_kernels` and `build/test_growth` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
-UTF-8; the kernel tests also check that results do not depend on the number of threads). `tests/determinism_demo.sh` and
-`tests/resume_demo.sh` need no ports (training gives the same weights for any thread count; an interrupted run resumes exactly). The other
-scripts in `tests/` start real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, write under `/tmp`, and need `python3` and `curl`; do not
-run them next to a real swarm on the same ports):
+`build/test_basic`, `build/test_model`, `build/test_kernels`, `build/test_growth`, `build/test_crypto` and `build/test_budget` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
+UTF-8; the kernel tests also check that results do not depend on the number of threads; SHA-512 and Ed25519 against the FIPS / RFC 8032 vectors; the fair-use arithmetic: budgets follow contribution and add up to less than the serving capacity,
+buckets guarantee a share, borrow while idle and refund). `tests/determinism_demo.sh`, `tests/resume_demo.sh` and `tests/crypto_demo.sh` need no ports. The other
+scripts in `tests/` start real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, the ones that start `node`s also free ports and a private announcement port; all write under `/tmp` and need `python3` and `curl`; **run one at a time**,
+and not next to a real swarm on the same ports - two swarms on one port make both fail in confusing ways). The scripts that start a swarm with `cluster-init` export its owner key (`SWARMLLM_OWNER_KEY`) the way you would:
 
 | script | what it checks |
 |---|---|
+| `tests/demo_model_demo.sh` | the pre-trained demo model: the checked-in weights match their recorded fingerprint; a fresh swarm of its shape answers noise, `push` is refused without the owner's key and works with it; afterwards the swarm's greedy answers are byte for byte `sample`'s on the model directory and `pull` returns the same fingerprint; a model of another shape is refused; `dtrain` goes on from the loaded weights |
+| `tests/privileges_demo.sh` | anyone may use the model, only the owner may change it: admin requests are refused without a credential, with garbage, with another swarm's key, replayed or with a swapped body; workers refuse training and push commands without the owner's lease (raw TCP); `dtrain` and `push` need the key and, with it, training is bit-identical to single-process training |
+| `tests/fairuse_demo.sh` | four nodes with 4, 2, 2 and 1 threads: budgets 4:2:2:1 that add up to 75% of the capacity; a request through a node's own gateway, or with its token, is charged to it; forged, foreign-key and expired tokens get 401, a dummy token is ignored, outsiders share the guest pool; a hog gets 429 + `Retry-After` while a light node is always served, borrowing only while the swarm is idle; an oversized request (413) and a connection flood (503) are turned away and the leader keeps answering |
+| `tests/crypto_demo.sh` | the crypto the privileges rest on equals Python's `hashlib` and an independent pure-Python RFC 8032 implementation, on random keys and messages in both directions, and rejects every tampering |
 | `tests/autogrow_demo.sh` | a standing run grows the model twice by itself (the weights match the same operations on one machine bit for bit), the grown swarm answers like the grown model, and with too little room it does not grow and says why |
 | `tests/node_demo.sh` | one kind of node: a swarm created by `node --new` alone (no `cluster-init`, no `master`), every node shows the dashboard and gives the same answers, `ask` / `chat` through any node, the creating node killed and restarted, everything stopped and ONE other node resuming the swarm |
 | `tests/standing_demo.sh` | a standing run (`--steps 0`): stops cleanly on SIGTERM with weights identical to single-process training, picks up files added to the corpus directory, survives three of four workers being rebooted |
@@ -387,17 +636,31 @@ run them next to a real swarm on the same ports):
   committed step; fix the cause and run the same `dtrain` command again.
 - **`cannot start: shards are at different optimizer steps`** - a previous run was killed in the very middle of its commit and the staged
   update is gone. Restore a saved model with `push` (see `pull`) and train again.
+- **`HTTP 401 ... this needs the owner's credential`**, **`dtrain: this swarm has an owner ... and training needs the owner's key`** - the swarm has an owner and this machine has no key (or not the right one: `the owner key ... is not this swarm's`).
+  `export SWARMLLM_OWNER_KEY=/path/to/owner.key` - the file the first node wrote - or pass `--owner-key FILE`; `swarmllm owner show` says which key this machine would use. The request is signed for a minute: a clock that is off by more than that gives `expired`.
+- **`HTTP 429 ... token budget is used up and the swarm is busy`** - the node (or the guest pool) has spent its share while others are using the swarm. Wait `Retry-After` seconds, or send requests through your own node's API port / with your node's token
+  (`swarmllm token`) so they are charged to your node and not to the shared guest pool; the owner can change the policy (`ctl budget`).
+- **`HTTP 401 ... node token`** - the token is forged, expired (make a new one: `swarmllm token`), made for a node this swarm does not know, or signed with another key than the one the node is bound to.
+- **`master refused: ERR identity: node '...' is bound to another key`** - a node ID belongs to the key it first came with. Normally a directory was copied or its `node.key` replaced; give the node a fresh `--dir`, or have the owner release the ID: `swarmllm ctl HOST:7080 unbind ID`.
 - **`quota exceeded`** - raise `--disk` (add `--force-quota` above 8G) or add workers; the model needs `size x replication` in total.
 - **`bind/listen` or `Address already in use`** - another process uses that port; choose different `--port` / `--http` values.
 - **`model config mismatch` on push** - the local model's dimensions differ from the cluster's; recreate one of them with the same `--d --layers --heads --ctx --ff`.
 
 ## Security
-**There is no authentication and no encryption** on the master's API, the control port or the worker ports; anyone who can reach a
-port can read the model, replace its weights or stop the service. By default everything listens on `127.0.0.1` only. Use a trusted private
-network, a VPN or SSH tunnels, firewall the ports, and never expose them to the internet in this state. The LAN announcement lets anyone on
-the network find a master and join it as a worker; switch it off with `SWARMLLM_BEACON=off` where that is not what you want.
-Every node also opens the model's API (a gateway; `/admin/` is refused) where the node listens: on a node that listens on the network, anyone who can reach that port can use the model.
-The API is the one thing meant to be open; it is not yet rate limited (see the fair-use budget in the roadmap).
+What is protected:
+- **Changing the swarm needs the owner's key**: training, `push`, growth, replication and budget changes. Admin requests are signed and expire within a minute; the commands that change weights carry the owner's lease and the workers check it themselves.
+  Someone who reaches a worker's port cannot overwrite the model or delete snapshots. A swarm created with `--no-owner` is open and has none of this.
+- **Using the model is open**, within the fair-use budgets: a node's own API port is charged to the node, a node token to its node, everyone else shares the guest pool; requests, connections and bodies are limited ([details](#owner-key-and-fair-use)).
+- **Node identities are keys**: a node ID is bound to one key; tokens and assertions are checked with it. Private keys never leave their machine: what travels are signatures (and the two bearer credentials, leases and tokens, see below).
+
+What is **not** protected yet - read this before putting a swarm on a network you do not control:
+- **No encryption.** The API, the control connections and the worker ports are plain TCP/HTTP. Whoever can watch the network can read prompts and answers, and can replay a lease (valid ten minutes) to act as the owner's trainer or a node token (30 days) to spend that node's budget.
+  Use a trusted private network, a VPN or SSH tunnels, and firewall the ports. TLS and a transport that works across the internet are on the roadmap.
+- **The control plane between nodes is not authenticated.** Any process that can reach the leader's control port can join as a node (the LAN announcement makes that automatic; `SWARMLLM_BEACON=off` where that is not what you want) and is trusted to store and compute what it is given:
+  nothing yet checks that a volunteer computes honestly (no signed model versions, no audits of results), and a node that wins an election is believed about who the owner is (leader certificates are on the roadmap). An ID is bound to a key, but the heartbeat that carries it is not signed.
+- **A lost owner key cannot be replaced**, and there is no way yet to hand a swarm to another owner.
+By default everything listens on `127.0.0.1` only. Never expose the control and worker ports to the internet in this state; the API port is the one that is meant to be reachable. Every node opens the model's API (a gateway; `/admin/` is refused) where the node listens:
+on a node that listens on the network, anyone who can reach that port can use the model - as a guest, from the shared pool.
 
 ## Project layout
     src/            header-only implementation
@@ -405,9 +668,13 @@ The API is the one thing meant to be open; it is not yet rate limited (see the f
       master.hpp      registry, placement, self-healing, routing, status    worker.hpp                shards, sessions, quotas, compute
       ramtier.hpp     RAM tier (eviction policy, prefetch)                  weight_store.hpp          shard file format
       server.hpp      HTTP API (Anthropic + OpenAI)   dashboard.hpp  /ui   net.hpp, json.hpp         networking, JSON
+      dtrain.hpp      the trainer (dtrain)            gateway.hpp          client.hpp                address that follows the leader; `ask` / `chat`
+      crypto.hpp      SHA-512, Ed25519                auth.hpp             owner key, leases, node tokens, signed requests
+      budget.hpp      fair-use budgets: capacity, entitlements, token buckets
     tools/main.cpp  the `swarmllm` command-line program
-    tests/          unit tests and cluster scenario scripts
-    scripts/        local-cluster.sh (a swarm on one machine)
+    models/demo/    a small pre-trained model (3.5 MB) and the text it was trained on: for trying `push`, `ask` and `chat` without training anything
+    tests/          unit tests, cluster scenario scripts, and ed25519_ref.py (an independent Ed25519 for cross-checking)
+    scripts/        local-cluster.sh (a swarm on one machine), make-screenshots.sh
     docs/DESIGN.md  design, measurements, roadmap
 
 ## License

@@ -12,7 +12,7 @@ ask() { curl -s -m 600 localhost:$1/v1/messages -d "{\"max_tokens\":$3,\"tempera
         python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["content"][0]["text"] if "content" in d else "ERROR: "+str(d))'; }
 wait_ready() { for i in $(seq 1 ${1:-120}); do s=$(curl -s -m 2 $M/status 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["health"], d["nodes_alive"], d["pipeline"]["available"])' 2>/dev/null); [ "$s" = "green 4 True" ] && return 0; sleep 1; done; echo "NOT READY ($s)"; return 1; }
 $T init $D/local --nodes 1 $DIMS --seed 1 > /dev/null; $T serve $D/local --port 18081 --threads 8 > $D/local.log 2>&1 & PIDS="$PIDS $!"
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.5
 for i in 1 2 3 4; do $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --quota 800M --ram 100M --threads 2 > $D/w0$i.log 2>&1 & PIDS="$PIDS $!"; done
 wait_ready 120 || exit 1; sleep 2

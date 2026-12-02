@@ -23,14 +23,15 @@ PY
 }
 echo "starting a swarm (5 workers)"
 cat $HERE/src/*.hpp > $W/corpus.txt
-$T cluster-init --dir $W/master --d 128 --heads 4 --layers 6 --ctx 64 --replication 2 --seed 1 --cluster-name demo-swarm > /dev/null
+$T cluster-init --dir $W/master --d 128 --heads 4 --layers 6 --ctx 64 --replication 2 --seed 1 --cluster-name demo-swarm > /dev/null 2>&1
+export SWARMLLM_OWNER_KEY=$W/master/owner.key   # the swarm has an owner: dtrain below is signed with this key
 $T master --dir $W/master --port 7000 --http 7080 > $W/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.5
 for i in 1 2 3 4 5; do $T worker --name w0$i --dir $W/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --quota 2G --ram 256M --threads 2 > $W/w0$i.log 2>&1 & PIDS="$PIDS $!"; eval "PID_w0$i=$!"; done
 for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && break; sleep 1; done; sleep 2
 
 echo "1) serving under load"
-for k in 1 2 3 4; do ( for r in 1 2 3 4 5 6 7 8; do curl -s -m 60 localhost:7080/v1/messages -d "{\"max_tokens\":800,\"temperature\":0.8,\"messages\":[{\"role\":\"user\",\"content\":\"Dashboard load $k.$r\"}]}" > /dev/null; done ) & LOAD="$LOAD $!"; done
-sleep 9; shot dashboard-serving; terminal_shot terminal-status; wait $LOAD 2>/dev/null
+for k in 1 2 3 4; do ( for r in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do curl -s -m 60 localhost:7080/v1/messages -d "{\"max_tokens\":800,\"temperature\":0.8,\"messages\":[{\"role\":\"user\",\"content\":\"Dashboard load $k.$r\"}]}" > /dev/null; done ) & LOAD="$LOAD $!"; done
+sleep 5; shot dashboard-serving; terminal_shot terminal-status; wait $LOAD 2>/dev/null
 
 echo "2) distributed training in progress"
 $T dtrain --master $M --data $W/corpus.txt --steps 700 --batch 8 --lr 3e-3 --log-every 100 > $W/train.log 2>&1 & TP=$!

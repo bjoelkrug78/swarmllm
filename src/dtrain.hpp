@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <thread>
+#include "auth.hpp"
 #include "json.hpp"
 #include "net.hpp"
 #include "shards.hpp"
@@ -55,6 +56,12 @@ class DistTrainer {
     std::string data = load_corpus(o_.data), corpus_sig = corpus_signature(o_.data);
     Json st; try { st = status(); } catch (LeaderLost& e) { fprintf(stderr, "cannot reach the master: %s\n", e.what()); return 1; }
     read_config(st);
+    { const std::string owner = st.get("master").get("owner").s;   // training changes the model: if the swarm has an owner, only the owner's key may do it
+      if (!owner.empty()) {
+        const crypto::KeyPair* k = auth::owner_key();
+        if (!k) { fprintf(stderr, "this swarm has an owner (public key %s...) and training needs the owner's key: give it with --owner-key FILE, $SWARMLLM_OWNER_KEY or ~/.swarmllm/owner.key\n", owner.c_str()); return 1; }
+        if (k->pk_hex().rfind(owner, 0) != 0) { fprintf(stderr, "the owner key %s is not this swarm's: the swarm's owner has public key %s... (this key: %.16s...)\n", auth::find_owner_key().c_str(), owner.c_str(), k->pk_hex().c_str()); return 1; }
+      } }
     const int T = cfg_.ctx;
     if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
     size_t ntr = data.size() - data.size() / 20;
@@ -169,7 +176,7 @@ class DistTrainer {
     try { finish_ram(step); } catch (std::exception& e) { fprintf(stderr, "not growing: could not publish the model first (%s)\n", e.what()); return false; }
     bool grown = false; std::string msg;
     for (int tries = 0; tries < 3 && !grown; tries++) {
-      try { Json r = Json::parse(net::http_call(o_.master, "POST", "/admin/grow", "{\"add_layers\":1,\"seed\":1}")); grown = r.get("ok").b; msg = r.get("message").s; }
+      try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/grow", "{\"add_layers\":1,\"seed\":1}")); grown = r.get("ok").b; msg = r.get("message").s; }
       catch (std::exception& e) { msg = e.what(); }
       if (!grown) std::this_thread::sleep_for(std::chrono::seconds(3));
     }
@@ -183,7 +190,7 @@ class DistTrainer {
     return grown;
   }
   net::Reply rpc_t(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
-    return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);
+    return net::rpc(host, port, "@" + std::to_string(term_) + " " + auth::lease_prefix() + line, payload, connect_ms, io_ms);   // the owner's lease: workers refuse training commands without it
   }
   std::vector<Addr> known_;   // the workers the master listed last time: whom to ask for the new leader when it is gone
   Json status() {
@@ -239,8 +246,18 @@ class DistTrainer {
   // Where does training stand, and is the model in a state to continue? (After a reboot or a partial loss: back to the newest snapshot every shard has; after a
   // killed run: finish or refuse a torn commit.)
   bool locate(long& done, std::string& err) {
+    wait_for_nodes();
     if (o_.ram) sync_with_snapshots();
     return find_start(done, err);
+  }
+  // The leader notices a silent node only after a few seconds, so right after a reboot it still lists nodes as alive that have only just been restarted and do not answer yet. Judging the
+  // swarm by the nodes that happen to answer would look like a partial loss (or, if none answers, like a lost model): give them a few seconds first.
+  void wait_for_nodes() {
+    for (int attempt = 0; attempt < 15; attempt++) {
+      size_t silent = 0; for (auto& a : alive_nodes()) if (!rpc_t(a.host, a.port, "PING", nullptr, 500, 2000).ok) silent++;
+      if (silent == 0) return;
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
   }
   // How the model is held while this run goes on: with the working state in the workers' RAM the disk copies are not touched, so the model stays in service and the
   // master serves it at a published version (the one this run starts from, then every snapshot); otherwise it changes on disk with every step: out of service.
@@ -259,17 +276,17 @@ class DistTrainer {
   }
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active) {   // progress for `ctl status` and the dashboard (best effort)
     char b[320]; snprintf(b, sizeof b, "{\"active\":%s,\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
-    try { net::http_call(o_.master, "POST", "/admin/train", b); } catch (...) {}
+    try { auth::admin_call(o_.master, "/admin/train", b); } catch (...) {}
   }
   void set_maintenance(bool on) {
-    try { Json r = Json::parse(net::http_call(o_.master, "POST", "/admin/maintenance", on ? "{\"on\":true}" : "{\"on\":false}"));
+    try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/maintenance", on ? "{\"on\":true}" : "{\"on\":false}"));
       if (!r.get("ok").b) fprintf(stderr, "master: %s\n", r.get("message").s.c_str()); }
     catch (std::exception& e) { fprintf(stderr, "maintenance %s failed: %s\n", on ? "on" : "off", e.what()); }
   }
   // Training mode of the master: the model stays in service and is served at published versions. false = the master refused (or is an older one):
   // the caller falls back to maintenance mode.
   bool set_training(bool on) {
-    try { Json r = Json::parse(net::http_call(o_.master, "POST", "/admin/training", on ? "{\"on\":true}" : "{\"on\":false}"));
+    try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/training", on ? "{\"on\":true}" : "{\"on\":false}"));
       if (!r.get("ok").b) { fprintf(stderr, "master: %s%s\n", r.get("message").s.c_str(), on ? " (the model is out of service during this run)" : ""); return false; }
       return true; }
     catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s\n", e.what()); return false; }

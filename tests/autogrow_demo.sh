@@ -16,7 +16,7 @@ fp() { $T sum "$1" | cut -d' ' -f1; }
 worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:7000 --disk 200M --ram 256M --threads 2 --no-api > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
 start_cluster() {
   kill $MP ${WP[@]} 2>/dev/null; sleep 1.2; wipe_all
-  $T cluster-init --dir $D/$1/master $DIMS --layers 2 --replication 2 --seed 1 > /dev/null
+  $T cluster-init --dir $D/$1/master $DIMS --layers 2 --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
   $T master --dir $D/$1/master --port 7000 --http 7080 > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
   for i in 1 2 3 4; do worker $1 $i; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1

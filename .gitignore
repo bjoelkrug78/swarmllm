@@ -10,3 +10,7 @@
 /swarm-local/
 *.bin
 *.opt
+__pycache__/
+*.pyc
+# the pre-trained demo model (models/demo) is checked in on purpose
+!/models/demo/node0/weights.bin

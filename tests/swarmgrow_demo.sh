@@ -20,7 +20,7 @@ $T train $D/refbig --data $D/corpus.txt --steps 15 $COMMON --ckpt $D/ckbig --ckp
 REF=$(fp $D/refbig); echo "  single-machine result: $REF"
 
 echo; echo "== the swarm (4 workers, R=2)"
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
 for i in 1 2 3 4; do $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 2 > $D/w0$i.log 2>&1 & PIDS="$PIDS $!"; done
 green 40 || { bad "cluster not green"; exit 1; }

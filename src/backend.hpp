@@ -2,6 +2,7 @@
 // LocalBackend: whole model in this process. DistBackend (master.hpp): pipeline over workers.
 #pragma once
 #include <functional>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -18,15 +19,23 @@ struct ServiceUnavailable : std::runtime_error { using std::runtime_error::runti
 struct Served { long version = -1; int moved = 0; };
 inline thread_local Served g_served;
 
+// The headers of an HTTP request (names lower-cased), plus ":peer" - the address the connection came from.
+using Headers = std::map<std::string, std::string>;
+
+// What the entry point decided about a request: it may run (and is accounted for at the end), or it is refused with an HTTP code, a message and a Retry-After.
+struct Admission { bool ok = true; int code = 200; std::string message; long retry_after = 0; std::string headers; int who = 0; std::string key; double cost = 0; };
+
 struct Backend {
   virtual ~Backend() = default;
+  virtual Admission admit(const Headers& /*h*/, int /*prompt_tokens*/, int /*max_tokens*/) { return {}; }   // may this request run? (budgets, rate limits)
+  virtual void settle(const Admission& /*a*/, int /*prompt_tokens*/, int /*new_tokens*/) {}              // it ended: charge what it really used
   // Append up to max_new sampled bytes after `toks`; emit(byte) returns false to stop. May throw.
   virtual void generate(std::vector<int> toks, int max_new, float temp, int top_k, std::mt19937_64& rng, const std::function<bool(int)>& emit) = 0;
   virtual Json status() = 0;
   virtual std::string describe() = 0;
   virtual std::string ui() { return ""; }   // optional HTML page served at /ui
   // Optional admin routes (e.g. POST /admin/replication). Return true if handled.
-  virtual bool admin(const std::string& /*method*/, const std::string& /*path*/, const std::string& /*body*/, std::string& /*out*/, int& /*code*/) { return false; }
+  virtual bool admin(const std::string& /*method*/, const std::string& /*path*/, const std::string& /*body*/, const Headers& /*headers*/, std::string& /*out*/, int& /*code*/) { return false; }
 };
 
 }  // namespace swarm

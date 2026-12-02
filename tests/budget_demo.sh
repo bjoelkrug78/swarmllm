@@ -13,7 +13,7 @@ worker() { $T worker --name w0$1 --dir $D/w0$1 --port $((7100+$1)) --master 127.
 stat_json() { curl -s http://$M/status; }
 
 $T init $D/ref --nodes 1 $DIMS --seed 1 > /dev/null; $T train $D/ref --data $D/corpus.txt --steps $STEPS --batch $BATCH --lr 3e-3 --log-every 100 > /dev/null 2>&1; REF=$(fp $D/ref)
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
 for i in 1 2 3 4; do worker $i; done
 for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && break; sleep 1; done

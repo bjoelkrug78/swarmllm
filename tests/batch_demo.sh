@@ -29,7 +29,7 @@ same() {  # prefixA prefixB label
 echo "===== Part 1+2: 8-layer d=128 model, everything in RAM"
 SM="--d 128 --heads 4 --layers 8 --ctx 128"
 $T init $D/local --nodes 1 $SM --seed 1 > /dev/null; $T serve $D/local --port 18081 --threads 8 > $D/local.log 2>&1 & PIDS="$PIDS $!"
-$T cluster-init --dir $D/small/master $SM --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/small/master $SM --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/small/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 start_master $D/small/master "--batch" ; start_workers $D/small 1G 8G; ready 90 || exit 1; sleep 1
 conc 10 warm > /dev/null; t_on=$(conc 80 on); echo "  batching ON : $NC clients x 80 tokens in ${t_on}s = $(python3 -c "print('%.0f' % ($NC*80/$t_on))") tok/s aggregate  [$(sleep 1.5; perf)]"
 start_master $D/small/master ""; ready 60; sleep 1.5
@@ -41,7 +41,7 @@ echo; echo "===== Part 3: 16-layer d=768 model (455 MB), 4 workers"
 kill $MPID $PIDS 2>/dev/null; sleep 1.5; PIDS=""; MPID=""
 BG="--d 768 --heads 12 --layers 16 --ctx 128"
 $T init $D/local2 --nodes 1 $BG --seed 1 > /dev/null; $T serve $D/local2 --port 18081 --threads 8 > $D/local2.log 2>&1 & PIDS="$PIDS $!"
-$T cluster-init --dir $D/big/master $BG --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/big/master $BG --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/big/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 start_master $D/big/master "--batch"; start_workers $D/big 1G 1280M; ready 180 || exit 1; sleep 1
 run_big() {  # label prefix tokens
   conc 4 warm > /dev/null; sleep 2.5; curl -s $M/status > $D/a.json

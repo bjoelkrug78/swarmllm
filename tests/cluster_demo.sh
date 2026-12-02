@@ -13,7 +13,7 @@ start_worker() {  # name idx quota
   $T worker --name "$1" --dir "$D/$1" --port $((7100 + $2)) --master 127.0.0.1:7000 --quota "$3" >> "$D/$1.log" 2>&1 &
   eval "PID_$1=$!"
 }
-$T cluster-init --dir "$D/master" --layers 8 --d 128 --heads 4 --ctx 128 --replication 2
+$T cluster-init --dir "$D/master" --layers 8 --d 128 --heads 4 --ctx 128 --replication 2   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 &
 sleep 0.5
 for i in $(seq 1 10); do n=$(printf w%02d $i); start_worker $n $i $([ $i = 1 ] && echo 1M || echo 8G); done

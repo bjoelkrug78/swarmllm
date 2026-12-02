@@ -10,7 +10,7 @@ rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $PIDS 2>/dev/null; wipe_ram' EX
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
 cluster() {  # name dims...  : 4 workers, R=2
   local n=$1; shift; kill $PIDS 2>/dev/null; sleep 1.2; PIDS=""; wipe_ram
-  $T cluster-init --dir $D/$n/master "$@" --replication 2 --seed 1 > /dev/null
+  $T cluster-init --dir $D/$n/master "$@" --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$n/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
   $T master --dir $D/$n/master --port 7000 --http 7080 > $D/$n.master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
   for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$n/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 4 > $D/$n.w0$i.log 2>&1 & PIDS="$PIDS $!"; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1
@@ -29,7 +29,8 @@ echo; echo "== speed: d=256, 6 layers, ctx 64, batch 16 (4.9M parameters), 6 ste
 B="--d 256 --heads 8 --layers 6 --ctx 64 --ff 1024"
 $T init $D/refb --nodes 1 $B --seed 1 > /dev/null; $T train $D/refb --data $D/corpus.txt --steps 6 --batch 16 --lr 3e-3 --log-every 100 --threads 8 > /dev/null 2>&1; REFB=$(fp $D/refb)
 # Run-to-run noise on a shared machine is about +-10%, and chained steps (workers hand activations to each other) took away the relay overhead that pipelining used to hide, so
-# one run of each is not a measurement: interleave one micro-batch and 4 micro-batches three times each (a drift of the machine hits both) and compare the best of each.
+# one run of each is not a measurement: interleave one micro-batch and 4 micro-batches three times each (a drift of the machine hits both) and compare the MEDIANS (a single lucky or unlucky run, which the best-of-3 of an earlier version
+# mistook for the speed, cannot decide it).
 declare -A BEST; BEST[1]=0; BEST[4]=0; ALL1=""; ALL4=""
 for rep in 1 2 3; do for mb in 1 4; do
   cluster b$mb$rep $B || { bad "cluster did not start"; continue; }; r=($(run b$mb$rep $mb 6 16))
@@ -38,8 +39,11 @@ for rep in 1 2 3; do for mb in 1 4; do
 done; done
 ok "1 micro-batch: $ALL1 tok/s;  4 micro-batches: $ALL4 tok/s  (every run's weights identical to single-process)"
 cluster b8 $B && { r=($(run b8 8 6 16)); [ "${r[0]}" = "$REFB" ] && ok "8 micro-batches: ${r[1]} tok/s, weights identical too" || bad "8 micro-batches: weights differ"; }
-python3 -I - "${BEST[1]}" "${BEST[4]}" <<'PY' && ok "pipelining is faster: the best of 3 runs with 4 micro-batches is $(python3 -I -c "print('%.2f' % (${BEST[4]:-0} / ${BEST[1]:-1}))")x the best of 3 with one" || bad "no speed-up from pipelining (best of 3: ${BEST[1]} tok/s with one micro-batch, ${BEST[4]} with 4)"
+RATIO=$(python3 -I - "$ALL1" "$ALL4" <<'PY'
 import sys
-a, b = map(float, sys.argv[1:3]); sys.exit(0 if b > 1.04 * a else 1)
+def med(s): v = sorted(float(x) for x in s.split()); return v[len(v) // 2]
+a, b = med(sys.argv[1]), med(sys.argv[2]); print("%.2f" % (b / a if a else 0))
 PY
+)
+python3 -I -c "import sys; sys.exit(0 if float('${RATIO:-0}') > 1.04 else 1)" && ok "pipelining is faster: the median of 3 runs with 4 micro-batches is ${RATIO}x the median of 3 with one" || bad "no speed-up from pipelining (median ratio ${RATIO}: one micro-batch$ALL1 tok/s, 4 micro-batches$ALL4 tok/s)"
 [ $fail = 0 ] && echo "PASS: micro-batch pipelining changes the speed, not the result" || { echo "FAIL"; exit 1; }

@@ -12,7 +12,7 @@ cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
 DIMS="--d 64 --heads 4 --layers 4 --ctx 32"; STEPS=40; BATCH=8
 cluster() {  # name : 4 workers, R=2 (the worker PIDs are in PID_w01 ...)
   local n=$1; kill $PIDS 2>/dev/null; sleep 1.2; PIDS=""; wipe_ram
-  $T cluster-init --dir $D/$n/master $DIMS --replication 2 --seed 1 > /dev/null
+  $T cluster-init --dir $D/$n/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$n/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
   $T master --dir $D/$n/master --port 7000 --http 7080 > $D/$n.master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
   for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$n/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 2 > $D/$n.w0$i.log 2>&1 & eval "PID_w0$i=$!"; PIDS="$PIDS $!"; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1

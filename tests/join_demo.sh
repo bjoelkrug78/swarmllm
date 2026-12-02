@@ -12,7 +12,7 @@ wait_green() { for i in $(seq 1 ${1:-30}); do [ "$($T ctl $M health 2>/dev/null)
 worker() { # n  -> a worker whose HOME is private to it, started with nothing but quotas
   HOME=$D/home$1 $T worker --master 127.0.0.1:7000 --disk 1G --ram 256M --threads 2 > $D/w$1.log 2>&1 & echo $!; }
 
-$T cluster-init --dir $D/master --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 > /dev/null
+$T cluster-init --dir $D/master --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
 $T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.6
 grep -q "swarmllm worker --master 127.0.0.1:7000 --disk" $D/master.log && ok "the master prints the join command: $(grep -m1 'to add a worker' $D/master.log | sed 's/.*:   //')" || bad "no join command in the master's output"
 mkdir -p $D/home1 $D/home2 $D/home3
