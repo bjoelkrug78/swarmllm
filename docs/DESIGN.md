@@ -629,6 +629,38 @@ kept in the swarm's state; availability and first-seen times are saved with it e
 - The currency is the token (a quarter token per prompt token); a cost that depends on the model size and the context ("compute units") is not modelled, and there is no explicit welcome budget beyond the first bucket and the ramp-up.
 - **Alternatives** considered: a credit ledger (earn by serving, spend by using, saved over time) is more flexible but needs a trusted, replicated ledger and invites inflation tricks, so shares first; a flat limit per node is simpler but ignores contribution, which is the point.
 
+## Toward a model that answers questions
+**Where we are.** A byte-level GPT-style *base* model: 256 symbols, absolute position embeddings, multi-head attention, a GELU MLP; the demo has 0.87M parameters, the enwik8 model 10.9M (1.49 bits/byte). It continues text; it has never seen a question and an answer. Three things separate that from a model that answers
+questions, and they are independent: **ability** (language and knowledge: pre-training at scale), **format** (a question is followed by an answer, not by more questions: instruction tuning on a few ten thousand examples) and **facts** (what a model can *recall* grows with its size and with the data it saw; what it can *look up* does not).
+Even SmolLM2-135M, trained on 2 trillion tokens, scores 4.1% on TriviaQA (HellaSwag 42.1, ARC 43.9): at this size fluency comes long before recall. Questions about *given* text (reading comprehension, retrieval) are far easier than questions about the world.
+
+**What a CPU swarm can pay for.** Training costs about 6 x parameters x tokens floating-point operations. Measured here (one process, 16 threads on a shared machine, fp32, batch 4-16 x ctx 256, `train`): 26M parameters 2,950 tok/s, 85M 1,068 tok/s, 200M 395 tok/s - about **30 GFLOP/s per thread**, 0.45-0.55 TFLOP/s per 16
+threads, a fifth of the GEMM peak (norms, attention, the optimizer and a shared machine take the rest). Planning with 25 GFLOP/s per thread, i.e. 0.2 TFLOP/s for an 8-thread node (the swarm's pipeline costs a little on top):
+
+| target | parameters x tokens | FLOP | node-days | 100 nodes | 1,000 nodes |
+|---|---|---|---|---|---|
+| a story model like TinyStories' (1-33M parameters, 2.1M synthetic stories, CDLA-Sharing-1.0) | 30M x 1B | 2e17 | 10 | 2.5 hours | 15 minutes |
+| a 135M base on 20B tokens of FineWeb-Edu (ODC-By; samples of 10B, 100B, 350B tokens exist) | 135M x 20B | 1.6e19 | 940 | 9 days | 22 hours |
+| SmolLM2-135M's published recipe | 135M x 2T | 1.6e21 | 94,000 | 940 days | 94 days |
+| a 1B model on 5T tokens (what the published instruct models of that size saw) | 1B x 5T | 3e22 | 1,700,000 | - | 4.7 years |
+
+So a general question answerer pre-trained from random weights on volunteer CPUs is not a matter of days, and a 1,000-node swarm is about half of one H100. What the swarm *can* do is cheap per token (the swarm's strength is storage and parallelism, not FLOP/s): continue training, instruction-tune and serve a model that someone else already pre-trained, or train a small model for a narrow job.
+
+**Three ways, with what each costs**
+- **A. Start from an open pre-trained model.** The swarm hosts, fine-tunes and keeps training e.g. SmolLM2 (135M, 360M, 1.7B; the 135M card: Apache 2.0) or Qwen2.5-0.5B-Instruct (0.49B parameters, Apache 2.0). Needed: the *Llama-style* block these all use - RoPE, grouped-query attention (Qwen2.5-0.5B: 14 query heads, 2 key/value heads, 24 layers), SwiGLU, RMSNorm, tied embeddings, here also QKV bias - a BPE tokenizer (their vocabularies are 49k and 151k entries), and a loader for their weights. Answers
+  from day one (a 0.5B instruct model answers simple questions, often wrongly; 1.5B better). The cost is principle: the model is somebody else's - its data, its licence, its tokenizer - not the one that "builds itself from scratch".
+- **B. Small, from scratch, narrow - plus retrieval.** Train a 30-100M model on text from one domain, tune it on question-answer pairs about it, and let it *look the answer up*: the corpus already lives in the swarm as chunks, so a retrieval step (BM25 over the chunks, or embeddings later) can put the few relevant passages in the prompt. A model this small
+  reads and rephrases well and recalls almost nothing, which is exactly what retrieval needs. Days of compute, a model that is the swarm's own; it answers questions about *its* documents (this project's docs, a wiki, notes), not about the world.
+- **C. General, from scratch.** Needs the table's last two rows: only with thousands of nodes and months, or with far better data efficiency than the published recipes (filtered educational text, synthetic textbooks: the phi and SmolLM-Corpus lines of work report large gains per token).
+
+**What to build, in the order it pays off** (each step is useful for A, B and C):
+1. *A BPE tokenizer* (train it on the corpus, 8-32k entries; the corpus chunks would hold token IDs): a token is ~4 bytes of English, so the same FLOPs see about four times the text and attention sees sequences four times shorter. The largest single factor for any from-scratch run.
+2. *Llama-style blocks* (RoPE removes the context limit, GQA shrinks the KV cache the pipeline carries, SwiGLU, tied embeddings) - modest code next to what exists (RMSNorm is there; function-preserving growth needs the new MLP's analogue) - and a weight loader, which makes path A possible.
+3. *Instruction tuning*: a chat template, special tokens, and a loss mask so that only the answer is learned (the data chunks would carry token IDs and a mask), `data add --chat FILE.jsonl`. Open sets exist (SmolTalk, OpenAssistant; check each licence); the swarm's owner can also write question-answer pairs about a domain.
+4. *Retrieval over the swarm's corpus* for path B: an index per chunk, a top-k lookup, a prompt that quotes it.
+5. *An evaluation harness*: held-out loss exists; a fixed set of questions with answers, and a few multiple-choice benchmarks, so that "better" is a number.
+6. *bf16 compute* on CPUs that have it (AVX512-BF16, AMX): a multiple of the fp32 speed; accumulation in fp32 in a fixed order keeps the numerics contract, but it makes bf16 the definition of the model - a decision (see "Space").
+
 ## What breaks at scale (thousands of nodes, TB disks) - not built
 1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
    loop, per-shard tables. Needs delta heartbeats, sharded + replicated coordination, deterministic placement (hash/CRUSH-style),
@@ -650,6 +682,7 @@ a change of leader, every published snapshot also made the live copy (hard links
 (version 1: an owner key with signed requests and leases, node keys bound to IDs, node tokens, token budgets that add up to less than the compute, 429 with `Retry-After`, connection and body limits), and the corpus in the swarm (replicated chunks, fetched by the first hop). Next, roughly in the order they pay off:
 0. **Autopilot** is complete as a mechanism: a standing run (`dtrain --steps 0 --grow`) trains for ever, survives a change of leader and the reboot of most workers, publishes every snapshot as the live version, picks up new corpus files and grows the model by a block whenever the disks have room (`tests/autogrow_demo.sh`). What it does not do yet: choose *what* to grow (depth only; a wider MLP or more heads are other policies), grow in the middle of the stack, or weigh the compute cost of a deeper model against the capacity it adds.
 1. Distributed training that scales further. **Done**: the data (not only the activations) fetched by the first hop instead of sent by the trainer - the corpus lives in the swarm (`data add`, `dtrain` without `--data`). **Still open**: asynchronous or stale-tolerant variants for slow links (local SGD, DiLoCo-style: they give up bit-exact reproducibility), and the corpus' own scale-out (paged manifest, erasure-coded cold chunks).
+1b. **A model that answers questions** - a BPE tokenizer, Llama-style blocks (and with them loading open weights), instruction tuning, retrieval over the swarm's corpus, an evaluation harness; see "Toward a model that answers questions" for the numbers and the three ways.
 2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); fair use, version 2: contribution measured by *verified* work and storage instead of declared threads, audits, per-machine and per-subnet limits, a training reserve the workers enforce
    by giving training steps priority, replicated balances.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
