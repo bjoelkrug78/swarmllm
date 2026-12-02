@@ -10,15 +10,16 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "fmath.hpp"
 
 namespace swarm {
 
 // Linear warm-up over 50 steps, then cosine decay to 10% of lr0.
-// One compiled copy (noinline): under -ffast-math two inlined copies can round differently in the last bit, and a learning rate
-// that differs by one bit makes single-process and distributed training drift apart.
+// A learning rate that differs by one bit makes single-process and distributed training drift apart, so it is computed with fmath.hpp's cosine (not libm's: that one
+// differs between machines) and kept in one compiled copy.
 [[gnu::noinline]] inline float lr_at(int step, int steps, float lr0) {
   if (steps <= 0) return lr0 * std::min(1.f, step / 50.f);   // open-ended: a warm-up, then constant (a run that has no end cannot decay towards one)
-  return lr0 * std::min(1.f, step / 50.f) * (0.1f + 0.9f * 0.5f * (1 + std::cos(3.14159265f * step / steps)));
+  return lr0 * std::min(1.f, step / 50.f) * (0.1f + 0.9f * 0.5f * (1 + fm::cos_pos(3.14159265f * step / steps)));
 }
 
 // A corpus is a file, or a directory of files (every regular file in it, in name order, one newline between them). New files can be added to the directory while

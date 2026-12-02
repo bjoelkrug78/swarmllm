@@ -10,6 +10,9 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 >
 > **You are in the swarm or you do not use it.** The model is used by running a node of the swarm (`swarmllm node ...`), through that node's own API port, `ask` or `chat`; there is no access for machines that run no node.
 
+> **Just run it.** `./swarmllm` with **no arguments** starts a node, and asks for what it cannot know: where to keep its data, how much disk, memory and CPU threads this computer may give (it never uses more than you say), whether to join the swarm it finds on your network, give the address of one, or create a new one (then also the model's size, with defaults). It prints the exact command it will run, **saves your answers in a settings file (`~/.swarmllm/node.conf`: plain text, one argument per line)**, and starts. Next time `./swarmllm` alone reads that file and starts the same node again without asking (`./swarmllm setup` asks again; delete the file, or edit it, to change the settings). Everything below with `--disk`, `--dir`, ... is the same thing written out - for scripts, tests and several nodes on one machine - and what the questions fill in.
+> Then, from any terminal on that computer: `./swarmllm ask "The swarm "` or `./swarmllm chat` (they find the node by themselves).
+
 > **Status: experimental research prototype.** The model is a tiny byte-level transformer, so do not expect useful answers yet;
 > the point is the distributed system around it. Goal: thousands of machines with terabytes of disk training and serving one giant
 > model together. See [docs/DESIGN.md](docs/DESIGN.md) for the design, measurements and what is still missing.
@@ -26,9 +29,10 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 | privileges and fair use: the swarm has an **owner key**; only the owner may train, push or administer; only a node of the swarm may use the model (there are no guests), within a token budget per node that follows what the node contributes (and adds up to less than the swarm's compute); node identities are keys; rate and connection limits | works, tested on one machine (see [Owner key and fair use](#owner-key-and-fair-use)). **No encryption yet, and nothing checks that a volunteer computes honestly** (see [Security](#security)) |
 | the training text lives in the swarm: `data add` stores it in replicated chunks, `dtrain` needs no `--data`, the first hop fetches the windows; the result is bit-identical to training on the files | works (see [The corpus in the swarm](#the-corpus-in-the-swarm)); asynchronous training for slow links is **not** built |
 | **the model is one organism that hibernates**: the swarm trains by itself whenever it has a corpus and an owner node - with the cycles the users leave - stops cleanly, sleeps on the nodes' disks, and wakes when the first nodes return, training exactly where it stopped | works (see [The model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes)) |
-| seed nodes (`--always-on`: the whole model on one always-on node, which wakes the swarm alone), repair windows (a swarm that trains for ever still heals), a node the owner allows to train with its own key, growth by default, one class of build per swarm | works (see [The model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes), [A node that may train](#a-node-that-may-train)) |
+| seed nodes (`--always-on`: the whole model on one always-on node, which wakes the swarm alone), repair windows (a swarm that trains for ever still heals), a node the owner allows to train with its own key, growth by default, a swarm is bound to one version of the arithmetic | works (see [The model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes), [A node that may train](#a-node-that-may-train)) |
 | backups of the whole model to drives you can unplug, spread over several drives when it has grown; restore into any swarm of the same shape | works (see [Backups](#backups-to-drives-you-can-unplug)) |
-| mixture of experts, thousands of nodes, nodes behind NAT, encrypted transport across the internet, **builds that mix instruction sets** (portable numerics), macOS and Windows binaries ([Releases](#releases)), admission of nodes, GPUs as a speed-up for training and inference, compact (bf16 / 8-bit) serving copies (tabled: float32 stays for now) | not yet (roadmap: [docs/DESIGN.md](docs/DESIGN.md#roadmap)) |
+| **any Linux machine takes part, and machines of different kinds mix in one swarm**: the arithmetic is defined by IEEE operations, not by the CPU or the compiler (AVX-512, AVX2, SSE, with or without an FMA instruction, clang or GCC: bit-identical weights), a release holds a build for each kind of x86-64 CPU and picks the right one | works (see [Portable numerics](#portable-numerics)); arm64 compiles from the same code but has never been run |
+| mixture of experts, thousands of nodes, nodes behind NAT, encrypted transport across the internet, macOS and Windows binaries ([Releases](#releases)), admission of nodes, GPUs as a speed-up for training and inference, compact (bf16 / 8-bit) serving copies (tabled: float32 stays for now) | not yet (roadmap: [docs/DESIGN.md](docs/DESIGN.md#roadmap)) |
 
 ## Contents
 [Build](#build) | [Quick start](#quick-start-a-swarm-on-one-machine) | [**Getting started**](#getting-started-from-nothing-to-a-model-you-can-talk-to) | [Several machines](#running-on-several-machines) |
@@ -38,7 +42,7 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 
 ## Build
 Requirements: Linux x86-64, CMake >= 3.20, a C++20 compiler (developed with **clang 20**; GCC 8 is too old, newer GCC is untested),
-`curl` and `python3` for the examples and tests. An AVX-512 CPU makes it faster but is not required.
+`curl` and `python3` for the examples and tests. **Any x86-64 CPU works** (a node's results do not depend on the CPU): AVX-512 is the fastest, AVX2 + FMA about 70% of that, a CPU without an FMA instruction (before 2013) is slow but correct.
 
     git clone https://github.com/bjoelkrug78/swarmllm.git && cd swarmllm
     CXX=clang++ cmake -S . -B build
@@ -46,7 +50,7 @@ Requirements: Linux x86-64, CMake >= 3.20, a C++20 compiler (developed with **cl
     ./build/test_basic && ./build/test_model        # quick self-checks, a few seconds
 
 This produces one program, `build/swarmllm`. Every node of a swarm runs it (a node stores shards, computes, can take the master role, shows the dashboard and answers the API) and it is the command-line tool too. The build tunes for the machine
-it runs on (`-march=native`): **build on every machine that will run it**, or build a portable one (`-DSWARM_PORTABLE=ON`: x86-64-v3, AVX2 + FMA, libstdc++ linked in - what a [release](#releases) is). **Nodes of one swarm must be builds of the same class** - the same compiler and instruction set do the same arithmetic, others end a training run in other bits - and the leader refuses a node whose build differs (`swarmllm version` prints a build's class).
+it runs on (`-march=native`: the fastest kernels for this CPU), or build what a [release](#releases) holds (`-DSWARM_RELEASE=ON`: a build for each kind of x86-64 CPU and a launcher that picks one). **Every build computes the same bits** - the arithmetic is written out in `src/fmath.hpp` and does not depend on the CPU, the instruction set or the compiler ([Portable numerics](#portable-numerics)) - so nodes built differently, on different machines, are equals in one swarm. What a swarm does bind its nodes to is the *version* of the arithmetic (`swarmllm version` prints it: `portable-1`), and every node checks at start that its own build computes it (a self-test of about 20 ms; a build made with `-ffast-math`-like flags fails it and refuses to start a node).
 
 ## Quick start: a swarm on one machine
 There is **one kind of node**. Every node stores shards, computes, can take over the master role, shows the dashboard and answers the API. The first node
@@ -62,9 +66,9 @@ There is **one kind of node**. Every node stores shards, computes, can take over
     # a fresh swarm holds random weights. Load the small pre-trained model that ships with the repository (it has exactly this shape; the owner key made by the first node signs the push) ...
     export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
     ./build/swarmllm push models/demo
-    # ... and use it from the command line (it finds a node on this machine, or the swarm on the network)
-    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7
-    ./build/swarmllm chat
+    # ... and use it from the command line: through the node that runs on this machine (a node started without --dir is found by itself; these live in /tmp/swarm: name one)
+    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7 --dir /tmp/swarm/n1
+    ./build/swarmllm chat --dir /tmp/swarm/n1
 
 `worker` is the same command as `node`. A fresh swarm holds randomly initialised weights, so its answers are gibberish until it is trained or a trained model is loaded (`push`; the model must have the swarm's shape: [Loading a pre-trained model](#loading-a-pre-trained-model)); see
 [Training](#training), or follow [Getting started](#getting-started-from-nothing-to-a-model-you-can-talk-to) for the whole way from here to a model that answers. On other machines the commands are the same: nodes find the swarm on the local network
@@ -93,8 +97,7 @@ says `GREEN`, every shard exists on 2 different workers and requests are served.
 ## Getting started: from nothing to a model you can talk to
 This walks through the whole thing once, on one machine, with real commands: build, start a swarm of three nodes, ask the untrained model, train it across the swarm, ask it again, check what was trained, load a pre-trained model, stop everything and bring it back.
 Plan on about ten minutes (the training run itself takes about three). Everything listens on `127.0.0.1`: nothing leaves your machine. Run the commands from the repository directory. The text the model learns from and the pre-trained model are in the repository
-(`models/demo`), and training is deterministic, so you should see **the same numbers and the same words as below**, except for random things (node IDs, ports, times) and sampled text (temperature above 0).
-A build that rounds differently (another compiler, say) may differ in the later digits; the checks in steps 7 and 8 - the swarm equals one machine - hold regardless.
+(`models/demo`), and training is deterministic - on any machine, with any compiler and instruction set ([Portable numerics](#portable-numerics)) - so you should see **exactly the same numbers and the same words as below**, except for random things (node IDs, ports, times, speeds) and sampled text (temperature above 0).
 *Short on time?* Do steps 1, 3 and 8: the swarm then answers like a trained model one minute after it starts.
 *Just want to be a node?* Run `./build/swarmllm` with **no arguments**: it explains what a node is, asks how much disk, memory and CPU this machine may give (always explicit: it never uses more than you say), finds the swarm on your network or offers to create one, saves your answers and starts the node. Next time `swarmllm` alone starts it again without asking (`swarmllm setup` asks again). The rest of this chapter does the same with explicit commands.
 
@@ -132,18 +135,20 @@ Nodes 2 and 3 print `found the swarm (...), leader at ...` and a line about thei
 After about fifteen seconds the first line of `ctl status` says `GREEN` (every piece of the model has two copies), and the view lists the three nodes, which shards each holds and the owner:
 
     cluster GREEN | replication R=2 | nodes 3/3 alive | model 3.5 MB (x2 = 7.1 MB stored) | usable capacity 3.0 GB
-    pipeline: 3 hops: 5a632b85[emb,l0] -> 9c087a35[l1,l2] -> 65b0774e[l3,head]
-    OWNER   key 4e123bc1620cd52d...: only the owner's signature may train, push, grow or change replication; the model is used by running a node
+    pipeline: 1 hops: 78c244f8[emb,l0,l1,l2,l3,head]
+    OWNER   key 5672ded99fa0d7d9...: only the owner's signature may train, push, grow or change replication; the model is used by running a node
     NODE     STATE ADDRESS         DISK used/quota   ...   SHARDS
-    5a632b85 alive 127.0.0.1:40825 2.6 MB/2.0 GB     ...   emb,l0,l2,l3
+    04e27fd2 alive 127.0.0.1:38081 1.8 MB/2.0 GB     ...   emb,l1,l3
+    78c244f8 alive 127.0.0.1:45085 3.5 MB/2.0 GB     ...   emb,head,l0,l1,l2,l3
+    9a3ee757 alive 127.0.0.1:40747 1.7 MB/2.0 GB     ...   head,l0,l2
 
-The same view is a web page on every node: open `http://127.0.0.1:PORT/ui` with the port from that node's `API gateway on ...` line (it is also in `/tmp/swarm/n1/api.port`).
+The route is the one with the fewest network hops: the node that created the swarm holds a first copy of every piece, so the whole model runs on it (one hop) and the other two hold the second copies; a model that no single node can hold is spread over several hops (`tests/pipeline_demo.sh`; `--dp` and `--microbatches` use more nodes at once). The same view is a web page on every node: open `http://127.0.0.1:PORT/ui` with the port from that node's `API gateway on ...` line (it is also in `/tmp/swarm/n1/api.port`).
 
 **4. Ask the untrained model.** This is the baseline. The weights are random, so after your prompt comes noise - random bytes, which a terminal shows as junk:
 
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1
 
-`ask` continues the text you give it (the model is a *base* model: it does not follow instructions, it continues text) and streams the answer. It finds the swarm by itself; `--node HOST:PORT` talks to a particular node.
+`ask` continues the text you give it (the model is a *base* model: it does not follow instructions, it continues text) and streams the answer. It talks to the node that runs on this machine: a node started without `--dir` keeps its files in `~/.swarmllm/worker` and `ask` finds it there; these three nodes live in `/tmp/swarm/...`, so name one with `--dir /tmp/swarm/n1` (or give any node's API address with `--node HOST:PORT`).
 
 **5. Train it across the swarm.** Training changes the model, so it needs the swarm's owner key, the file node 1 wrote:
 
@@ -153,35 +158,35 @@ The same view is a web page on every node: open `http://127.0.0.1:PORT/ui` with 
 (This swarm holds no corpus yet, so it does not train by itself; `dtrain --data` trains on a file on this machine. Once a corpus is *in* the swarm, [the swarm trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes).)
 `dtrain` finds the leader the same way and prints a line every 50 steps:
 
-    distributed training on 3 hops: 633167 bytes of data, 869504 parameters, batch 8 x ctx 128, steps 1..1500
+    distributed training on 1 hops: 633167 bytes of data, 869504 parameters, batch 8 x ctx 128, steps 1..1500
     working state kept in the workers' RAM, snapshot to disk every 100 steps and at the end; the model stays in service (served at its last snapshot)
-    step     1  loss 5.564  gnorm 3.89  lr 0.00006  5105 tok/s
-    step    50  loss 2.965  gnorm 0.80  lr 0.00299  6762 tok/s
-    step   500  loss 2.670  gnorm 0.74  lr 0.00233  7890 tok/s
-    step  1000  loss 2.268  gnorm 2.65  lr 0.00097  8032 tok/s
-    step  1500  loss 1.670  gnorm 1.95  lr 0.00030  7869 tok/s
-    trainer network traffic: 17999073 bytes sent, 2255758 bytes received (workers pass the activations on themselves)
+    step     1  loss 5.624  gnorm 3.90  lr 0.00006  11201 tok/s
+    step    50  loss 2.990  gnorm 0.85  lr 0.00299  8929 tok/s
+    step   500  loss 2.663  gnorm 0.68  lr 0.00233  7793 tok/s
+    step  1000  loss 2.268  gnorm 2.34  lr 0.00097  8024 tok/s
+    step  1500  loss 1.658  gnorm 1.75  lr 0.00030  8434 tok/s
+    trainer network traffic: 17399073 bytes sent, 2249221 bytes received (workers pass the activations on themselves)
 
-The **loss** is the model's average surprise per byte in nats: 5.56 (about ln 256) means it knows nothing and guesses among all 256 bytes, 1.67 is about 2.4 bits per byte. The speeds (about 8,000 tokens per second) are those of the machine this was written on. While it runs, in another terminal,
-`ctl status` shows `TRAINING running: step 182/1500 | loss 2.835 ...` and `serving: the model keeps answering while it trains - requests get version 100`: every 100 steps a snapshot is published and becomes the version that new requests get, so you can ask again and again
-and watch the answer change (the same `ask` as in step 4; at version 100 it is `static void t the t the the the the ...`). The dashboard draws the loss curve. (A node that dies during a run costs one repeated step and does not change the result: `tests/dtrain_demo.sh` kills workers and
+The **loss** is the model's average surprise per byte in nats: 5.62 (about ln 256) means it knows nothing and guesses among all 256 bytes, 1.66 is about 2.4 bits per byte. The speeds (about 8,000 tokens per second) are those of the machine this was written on. While it runs, in another terminal,
+`ctl status` shows `TRAINING running: step 114/1500 | loss 3.038 ...` and `serving: the model keeps answering while it trains - requests get version 100`: every 100 steps a snapshot is published and becomes the version that new requests get, so you can ask again and again
+and watch the answer change (the same `ask` as in step 4; at version 100 it is `static void the the the the the the the ...`). The dashboard draws the loss curve. (A node that dies during a run costs one repeated step and does not change the result: `tests/dtrain_demo.sh` kills workers and
 the trainer mid-run and compares the weights.)
 
 **6. Use the trained model** - any of these, from any machine that can reach a node:
 
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0          # greedy: always the same answer for the same weights
-    ./build/swarmllm ask "#include <" --max-tokens 60 --temperature 0
-    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7        # sampled: the higher the temperature, the more varied
-    ./build/swarmllm chat                                                         # a conversation in the terminal (/quit /reset /temp 0.5 /max 300)
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1    # greedy: always the same answer for the same weights
+    ./build/swarmllm ask "#include <" --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1
+    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7 --dir /tmp/swarm/n1   # sampled: the higher the temperature, the more varied
+    ./build/swarmllm chat --dir /tmp/swarm/n1                                                    # a conversation in the terminal (/quit /reset /temp 0.5 /max 300)
     curl -s localhost:7080/v1/completions -d '{"prompt":"static void ","max_tokens":60,"temperature":0}'      # HTTP; the leader's port, or any node's own port
 
 The two greedy answers after 1500 steps are, exactly:
 
-    static void the same see swarm and the swarm and the same sand ame and a
-    #include <std::mutex> lk(mu_); std::string std::string std::string std
+    static void stated the swarm the swarm the sead the swarm the seconde th
+    #include <std::mutex> lk(mu_); std::string long = std::string long = "
 
 A tiny model that decodes greedily soon loops - that is why one samples with a temperature. The HTTP answer is JSON and says which version of the model computed it:
-`{"choices":[{"text":"the same see swarm ...","finish_reason":"length"}],"usage":{...},"swarm":{"version":1500,"moved":0}}`. The dashboard has a prompt box as well, and tools that speak the Anthropic or OpenAI API - Claude Code included - can use
+`{"choices":[{"text":"stated the swarm the swarm ...","finish_reason":"length"}],"usage":{...},"swarm":{"version":1500,"moved":0}}`. The dashboard has a prompt box as well, and tools that speak the Anthropic or OpenAI API - Claude Code included - can use
 the same address (see [Using the API](#using-the-api)). The model learned what this project's files *look like*, not what they mean.
 
 **7. Check what was trained.** The swarm's answers must be exactly those of the weights it trained. Copy the weights out and use them without any swarm, then train the same model on one machine and compare:
@@ -192,11 +197,11 @@ the same address (see [Using the API](#using-the-api)). The model learned what t
     ./build/swarmllm train /tmp/swarm/ref --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 500     # the same training on ONE machine (about a minute here)
     ./build/swarmllm sum /tmp/swarm/pulled; ./build/swarmllm sum /tmp/swarm/ref
 
-    322d2b1dcab3005b  (869504 parameters)
-    322d2b1dcab3005b  (869504 parameters)
+    95e9328b38d643f9  (869504 parameters)
+    95e9328b38d643f9  (869504 parameters)
 
 The two fingerprints are the same: **training across three nodes produced exactly the weights one machine produces** (every bit), and `sample` on the pulled copy gives the swarm's answer byte for byte. (The single-machine run also prints a score on held-out text,
-`held-out 64 windows: 2.8205 bits/byte`; 8 would be guessing. Distributing the model does not make training faster - the one-machine run is quicker - it makes a model possible that no single machine could hold.)
+`held-out 64 windows: 2.8574 bits/byte`; 8 would be guessing. Distributing the model does not make training faster - the one-machine run is quicker - it makes a model possible that no single machine could hold.)
 
 **8. Load a pre-trained model.** Training from scratch takes minutes even for this toy; a model that was trained elsewhere can be loaded into the running swarm instead. The repository ships one, `models/demo` (the shape of the swarm above - that is why it was created
 that way; 3.5 MB; trained for four minutes on the same text, [details](models/demo/README.md)). `push` writes its weights to every node that holds a piece, as a new version, while the swarm is out of service for a moment. It needs the owner key, and it refuses a model of
@@ -209,13 +214,13 @@ another shape. It **replaces** what step 5 trained (the copy you pulled in step 
       ...
     done: 12 shard copies written (7.1 MB); all shards at version 1501; back in service
 
-    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7            # sampled, so yours will differ - something like:
+    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7 --dir /tmp/swarm/n1   # sampled, so yours will differ - something like:
     #include <map>
     #include <string>
     #include <string>
     #include <map>
     #include <stdexcept>
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0               # exactly:  static void cryptop_keyPair of the swarm is not the swarm is needs the s
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1   # exactly:  static void cryptop_keyPair of the swarm is not the swarm is needs the s
     ./build/swarmllm sample models/demo --prompt "static void " --n 60 --temp 0         # the same text from the model directory alone, no swarm: byte for byte
     ./build/swarmllm pull /tmp/swarm/pulled2; ./build/swarmllm sum /tmp/swarm/pulled2; ./build/swarmllm sum models/demo      # 651c34c10cf9188a, twice
 
@@ -227,7 +232,7 @@ The swarm now answers exactly like the model on its own, and what came out of th
 
     ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
     ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2        # in another terminal; and the same for n3
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0                # the same answer as before the stop, byte for byte
+    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1   # the same answer as before the stop, byte for byte
 
 **10. Where next.** Leave it learning: put text into the swarm (`swarmllm data add DIRECTORY`) and the swarm trains by itself, for ever, with whatever the users leave of its compute, and picks up where it stopped after every sleep ([the model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes); `ctl train on --grow` lets it add layers when the disks have room). Add a fourth node (the same command as nodes 2 and 3, with
 its own `--dir`) and watch the dashboard spread the model onto it; kill a node during a request or a training run and watch the swarm repair itself. Put nodes on other machines: [Running on several machines](#running-on-several-machines). See what the
@@ -413,8 +418,8 @@ A swarm does not have to learn everything itself. A model trained somewhere else
     # 2. Load it. Changing the model is the owner's: the key the first node wrote signs the push.
     export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
     ./build/swarmllm push models/demo
-    # 3. Use it.
-    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7
+    # 3. Use it (through the node on this machine: --dir says which)
+    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7 --dir /tmp/swarm/n1
 
 `push` writes the weights to every node that holds a copy of each piece, as a new version, while the swarm refuses requests for a moment (HTTP 503); it resumes when every piece is consistent again. It refuses a model whose shape is not the swarm's
 (`model config mismatch: cluster {...} vs local ...`) and a caller without the owner's key (HTTP 401, before anything is touched). Afterwards the swarm answers **exactly** like the model run on its own: `swarmllm sample models/demo --prompt "..." --temp 0` prints byte for byte
@@ -631,7 +636,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--no-owner` `--owner-key-out D/owner.key`. Writes the master's state and the swarm's owner key. The model dimensions are fixed here. `--heads` must divide `--d`. |
 | `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
 | *(no arguments)* / `setup` | the node of this machine: asks what it may give (disk, memory, CPU threads, always on?, coordinator?), finds or creates the swarm, saves the answers in `~/.swarmllm/node.conf` and starts the node; later `swarmllm` alone starts it without asking, `swarmllm setup` asks again. With no saved settings and no terminal it says what to do and exits (code 2) |
-| `version` | the version of this build and the class of arithmetic it computes with (nodes of one swarm must match) |
+| `version` | the version of this build, the version of the arithmetic it computes (`portable-1`; nodes of one swarm must match; `portable-1!...` = the build fails its self-test) and what the build is made of (compiler, instruction set) |
 | `leader` | print the swarm(s) announcing themselves on this network: name, term, API and control address |
 | `node` (alias `worker`) | `--new` (create THE swarm if none is found - an error where one exists; with `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--http-port 7080` `--no-owner` `--owner-key-out DIR/owner.key`) `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--always-on` (this node runs around the clock: the swarm keeps one copy of every shard on such a node) `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--no-api` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
 | `ask "TEXT"` | continue TEXT with the swarm's model, streamed (`--chat` frames it as a conversation turn; `--max-tokens 200` `--temperature 0.8`; no TEXT: read stdin); `--node HOST:PORT` (default: the node on this machine - there is no other way in: you use the swarm by running a node); `--token T` (default `$SWARMLLM_TOKEN`: charge the request to a node's budget, from another machine) |
@@ -689,17 +694,27 @@ A **release** is a version of the program that people can download. On GitHub it
 
     git tag v0.1.0 && git push origin v0.1.0
 
-GitHub then builds the portable binary, runs the unit tests, packs `swarmllm-v0.1.0-linux-x86_64.tar.gz` (the program, `START-HERE.txt`, this README, the design, the demo model) with its SHA-256 and puts both on a **draft** release (Releases page, "Publish release"). "Actions" - "release" - "Run workflow" builds the packages without making a release. `scripts/package-release.sh VERSION PLATFORM` does the same on your own machine (a 4.8 MB package; it needs only glibc 2.27 or later).
+GitHub then builds the program (in an old-glibc container, so that it runs on every Linux of 2018 and later), runs the unit tests, packs `swarmllm-v0.1.0-linux-x86_64.tar.gz` (the launcher `swarmllm`, the three builds in `libexec/`, `START-HERE.txt`, this README, the design, the demo model) with its SHA-256 and puts both on a **draft** release (Releases page, "Publish release"). "Actions" - "release" - "Run workflow" builds the packages without making a release. `scripts/package-release.sh VERSION PLATFORM` does the same on your own machine (a 7 MB package; it needs only glibc 2.25 or later) - and trains a small model with every build the machine can run, refusing to package if the weights differ. `swarmllm` in the package is a small launcher that starts the build that suits the CPU (`SWARMLLM_BUILD=avx512|avx2|baseline ./swarmllm ...` picks one by hand, to compare speeds; `./swarmllm version` says which one runs).
 **Who can download it**: a release of a private repository is visible to its collaborators only; to give it to everybody the repository (or a repository that holds only releases) has to be public.
 
 | platform | state |
 |---|---|
-| Linux x86-64 (AVX2 + FMA: Intel 2013 / AMD 2015 and later) | **built** and tested locally; the workflow has not run on GitHub yet |
+| Linux x86-64, any CPU: AVX-512 (Intel 2017 / AMD 2022 and later), AVX2 + FMA (Intel 2013 / AMD 2015 and later) and any older one (slow), chosen by a launcher | **built** and tested locally, with clang 20 and with GCC 14; the workflow has not run on GitHub yet |
 | macOS (Apple silicon and Intel) | a port (smaller than Windows; list in [docs/DESIGN.md](docs/DESIGN.md#releases-and-portable-numerics)); the workflow has a manual job to try it |
 | Windows | a bigger port; meanwhile the Linux package runs in WSL2 |
-| Linux arm64 (Raspberry Pi, Graviton) | should compile (the AVX-512 kernels have a portable fallback), not built or tested |
+| Linux arm64 (Raspberry Pi, Graviton) | the same code, vectorized by the compiler for NEON; **never built or run** (there is no ARM machine here): the workflow has a manual job, and the startup self-test says whether it computes the reference arithmetic |
 
-What a download is not yet, for someone who is not technical: a double-click program (it is a command line with explicit quotas: a first-run page that asks "how much disk, memory and CPU do you give?" is on the roadmap), something that joins across the internet (no NAT traversal: a node behind a home router cannot take part), signed (macOS and Windows will warn), or mixable with any other build (**one swarm is one class of build**; `swarmllm version` says which, the leader refuses a node of another class, and making the arithmetic independent of the instruction set - so that any machines can be mixed - is the first roadmap item for releases: [docs/DESIGN.md](docs/DESIGN.md#releases-and-portable-numerics)).
+What a download is not yet, for someone who is not technical: a double-click program (it is a command line with explicit quotas: a first-run page that asks "how much disk, memory and CPU do you give?" is on the roadmap), something that joins across the internet (no NAT traversal: a node behind a home router cannot take part), signed (macOS and Windows will warn), or auto-updating (a swarm is bound to one version of the arithmetic, `swarmllm version` says which, and the leader refuses a node of another).
+
+### Portable numerics
+**Any Linux machine can be a node, and machines of different kinds can be nodes of the same swarm.** For that every machine has to compute the same bits - otherwise the replicas of a shard drift apart and a model trained on two machines differs from the one trained on one. That is not what a compiler gives by itself: measured on the same source and the same 60 training steps, an AVX-512 build, an AVX2 build, an SSE build, the same build with its vector kernels off and a GCC build ended in five different models. So the arithmetic is *defined*, in `src/fmath.hpp`: a result may depend on IEEE-754 `+ - * / sqrt` and the fused multiply-add (each correctly rounded) and on nothing else - no libm (`exp`, `log`, `tanh`, `cos` are written out), no `-ffast-math`, no `std::normal_distribution` or `std::hash`, and every sum has one written order (16 lanes added by a fixed tree). A machine without an FMA instruction computes it in software: slower, the same bits. The vector kernels (AVX-512) are the same computation in registers, and the tests prove it:
+
+| | |
+|---|---|
+| `build/test_fmath` | the functions against libm in double; the software fma against the hardware one (21 million cases); **the AVX-512 kernels against the scalar definitions, bit for bit, over 8 million inputs each**; a fingerprint of a sweep through every function |
+| `tests/portable_demo.sh` | **seven builds of the whole program - AVX-512, vector kernels off, AVX2 + FMA, SSE4.2 without FMA, plain x86-64, and GCC 14 twice - train the same model on the same text and end in IDENTICAL weights, and sample identical text** (three model shapes) |
+
+At start every node runs a 20 ms self-test (function values, two small models trained and sampled) and compares its hash with the reference's: `swarmllm version` prints `arithmetic: portable-1` for a build that passes and `portable-1!<hash>` for one that does not (made with `-ffp-contract=fast`, say), and such a build refuses to start a node. Speed differs, bits do not: on the same Xeon, training d = 256 / 4 layers: AVX-512 8,900 tokens/s, AVX2 + FMA 6,400, a CPU without FMA 120. Details, and what is not covered (big-endian, musl, 32-bit, and arm64 which has never been run): [docs/DESIGN.md](docs/DESIGN.md#releases-and-portable-numerics).
 
 ## Tests
 `build/test_basic`, `build/test_model`, `build/test_kernels`, `build/test_growth`, `build/test_crypto`, `build/test_budget`, `build/test_data` and `build/test_backup` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
@@ -717,7 +732,9 @@ and not next to a real swarm on the same ports; the ones that start `node`s use 
 | `tests/trainer_key_demo.sh` | a node the owner allowed to train trains the swarm with its own key while the owner's node is off (from the stored step); what a trainer's key cannot do is refused (policy, intent, trainers, corpus over HTTP: 401; push and chunks at the workers: forbidden); a node that was not allowed cannot train; taking the permission back refuses its lease; the weights after owner's node - allowed node - owner's node are identical to one uninterrupted run |
 | `tests/seed_node_demo.sh` | `--always-on`: the seed holds all 5 shards at replication 2 over three nodes; a node killed during training and a new one: a repair window heals the swarm while it trains, the seed's copies are kept; everything stopped and only the seed started: awake at once and training from the stored step; weights identical to an uninterrupted run |
 | `tests/growth_default_demo.sh` | the swarm grows by itself (3 -> 4 -> 5 layers) when more training no longer helps and the disks have room, up to the limit it was given, keeps training and answering; `--no-grow` stops it |
-| `tests/numerics_demo.sh` | a swarm is one class of build: a node whose build computes differently is refused with a message that says so, one of the swarm's class joins |
+| `tests/portable_demo.sh` | **every build computes the same bits**: seven builds (AVX-512, vector kernels off, AVX2 + FMA, SSE4.2 without FMA, plain x86-64, GCC 14 twice) train identical weights and sample identical text, for three model shapes; the thread count does not matter either |
+| `build/test_fmath` | the deterministic math: accuracy, the software fma against the hardware one, the AVX-512 kernels against the scalar definitions bit for bit, a fingerprint of a sweep that is the same in every build |
+| `tests/numerics_demo.sh` | a swarm computes with one version of the arithmetic: a node of another version is refused with a message that says so, one of the swarm's joins; a build whose self-test fails (made with `-ffp-contract=fast`) says so and refuses to start a node |
 | `tests/data_demo.sh` | the corpus in the swarm: `data add` refused without the owner's key; 100 chunks each on two nodes; `data cat` reads back the files' bytes; `dtrain` without `--data` (the files moved away from the trainer) ends bit for bit like single-process training, and so does a run that switches to `--data` in the middle; a node holding chunks is killed during a run (identical weights, the lost copies made again); a file is added and read back; TDPUT needs the lease and the right hash, unlisted chunks are dropped, `data clear` empties it |
 | `tests/demo_model_demo.sh` | the pre-trained demo model: the checked-in weights match their recorded fingerprint; a fresh swarm of its shape answers noise, `push` is refused without the owner's key and works with it; afterwards the swarm's greedy answers are byte for byte `sample`'s on the model directory and `pull` returns the same fingerprint; a model of another shape is refused; `dtrain` goes on from the loaded weights |
 | `tests/privileges_demo.sh` | only nodes may use the model (a request from a machine that runs none gets 403), only the owner may change it: admin requests are refused without a credential, with garbage, with another swarm's key, replayed or with a swapped body; workers refuse training and push commands without the owner's lease (raw TCP); `dtrain` and `push` need the key and, with it, training is bit-identical to single-process training |
@@ -796,7 +813,8 @@ on a node that listens on the network, a machine that runs no node of the swarm 
 
 ## Project layout
     src/            header-only implementation
-      model.hpp       transformer, forward/backward, KV cache, AdamW        gemm.hpp / parallel.hpp   AVX-512 kernels, thread pool
+      model.hpp       transformer, forward/backward, KV cache, AdamW        gemm.hpp / parallel.hpp   AVX-512 + portable kernels, thread pool
+      fmath.hpp       the deterministic arithmetic (exp, log, tanh, fma, sums in one order)   activation.hpp / attention.hpp   vector kernels, bit-equal to the scalar ones
       master.hpp      registry, placement, self-healing, routing, status    worker.hpp                shards, sessions, quotas, compute
       ramtier.hpp     RAM tier (eviction policy, prefetch)                  weight_store.hpp          shard file format
       server.hpp      HTTP API (Anthropic + OpenAI)   dashboard.hpp  /ui   net.hpp, json.hpp         networking, JSON
@@ -805,8 +823,8 @@ on a node that listens on the network, a machine that runs no node of the swarm 
       data.hpp        the corpus in the swarm: chunks, windows, fetching them
       budget.hpp      fair-use budgets: capacity, entitlements, token buckets
       intent.hpp      the options a standing run may be given        backup.hpp      backups to drives: volumes, hashes, checks
-      signals.hpp     stop signals taken by one thread             numerics.hpp    the class of arithmetic a build does
-    tools/main.cpp  the `swarmllm` command-line program
+      signals.hpp     stop signals taken by one thread             numerics.hpp    the version of the arithmetic + the startup self-test
+    tools/main.cpp  the `swarmllm` command-line program        tools/launcher.c   (releases) picks the build that suits the CPU
     models/demo/    a small pre-trained model (3.5 MB) and the text it was trained on: for trying `push`, `ask` and `chat` without training anything
     tests/          unit tests, cluster scenario scripts, and ed25519_ref.py (an independent Ed25519 for cross-checking)
     scripts/        local-cluster.sh (a swarm on one machine), make-screenshots.sh, quantize_probe.py (what rounding a model to fewer bits costs), package-release.sh (a release package)

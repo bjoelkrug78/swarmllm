@@ -2,16 +2,22 @@
 #
 #   git tag v0.1.0 && git push origin v0.1.0
 #
-# builds the portable binary on GitHub, runs the unit tests, packages it (swarmllm-v0.1.0-linux-x86_64.tar.gz + a .sha256) and attaches both to a DRAFT release: look at it on the repository's
+# builds the program on GitHub, runs the unit tests, packages it (swarmllm-v0.1.0-linux-x86_64.tar.gz + a .sha256) and attaches both to a DRAFT release: look at it on the repository's
 # Releases page and press "Publish release" when you are happy. "Run workflow" on the Actions page builds the packages without a release (they are kept as an artifact for 90 days).
-# What is built: Linux x86-64 (AVX2 + FMA, glibc 2.27 or later, one file). macOS and Windows are not built yet: the code needs a port first (see the design chapter); the macOS job below is a
-# place to try that port, only run by hand.
+# What is built: Linux x86-64 - three builds of the program (AVX-512, AVX2 + FMA, any x86-64) and a launcher that runs the one that suits the CPU; glibc 2.28 or later (every Linux of 2018 and
+# after). All of them compute the same bits (src/fmath.hpp): the package script checks that they train the same weights. The job below runs in an AlmaLinux 8 container ON PURPOSE: a program
+# built on a newer distribution needs that distribution's glibc. The arm64 job and the macOS job are for trying those platforms by hand (nothing is known to work there yet); Windows is not built:
+# the code needs a port first (see the design chapter).
 name: release
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      try_arm64:
+        description: 'also try the Linux arm64 build (never run so far: it needs an arm64 runner, which a private repository may not have)'
+        type: boolean
+        default: false
       try_macos:
         description: 'also try the macOS build (not working yet: it is where the port is tried)'
         type: boolean
@@ -21,16 +27,15 @@ permissions:
 jobs:
   linux-x86_64:
     runs-on: ubuntu-22.04
+    container: almalinux:8   # glibc 2.28: what is built here runs on RHEL 8, Ubuntu 18.04, Debian 10 and everything newer
     steps:
+      - name: compiler and tools   # (GCC 14 and clang give the same bits: the arithmetic is defined by src/fmath.hpp, not by the compiler)
+        run: dnf install -y gcc-toolset-14-gcc-c++ gcc-toolset-14-libstdc++-devel gcc cmake git tar gzip findutils
       - uses: actions/checkout@v4
-      - name: clang 20 and cmake   # (a release is built with the compiler of the author's own builds: nodes of one swarm must do the same arithmetic, see src/numerics.hpp)
-        run: |
-          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 20
-          sudo apt-get install -y cmake
       - name: build, test, package
-        run: CXX=clang++-20 scripts/package-release.sh "${GITHUB_REF_NAME}" linux-x86_64
+        run: |
+          source /opt/rh/gcc-toolset-14/enable
+          CXX=g++ scripts/package-release.sh "${GITHUB_REF_NAME}" linux-x86_64
       - name: what was built
         run: |
           ls -l dist
@@ -38,6 +43,21 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64
+          path: dist/*.tar.gz*
+  linux-arm64:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.try_arm64 }}
+    runs-on: ubuntu-24.04-arm
+    container: almalinux:8
+    continue-on-error: true
+    steps:
+      - run: dnf install -y gcc-toolset-14-gcc-c++ gcc-toolset-14-libstdc++-devel gcc cmake git tar gzip findutils
+      - uses: actions/checkout@v4
+      - run: |
+          source /opt/rh/gcc-toolset-14/enable
+          CXX=g++ scripts/package-release.sh "${GITHUB_REF_NAME}" linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
           path: dist/*.tar.gz*
   macos-arm64:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.try_macos }}

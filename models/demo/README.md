@@ -6,7 +6,7 @@ A small pre-trained model, so that you can try loading a model into a swarm (`pu
 |---|---|
 | shape | byte-level (256 symbols, no tokenizer), 4 layers, d = 128, 4 heads, context 128, MLP 512: **869,504 parameters**, 3.5 MB (`cluster.txt`: `config 256 128 4 4 128 512` = vocabulary, d, layers, heads, ctx, ff) |
 | trained on | `corpus.txt` in this directory: the text of this project when the model was made (`LICENSE`, `README.md`, `docs/DESIGN.md`, `src/*.hpp`, `tools/main.cpp` - 633,167 bytes, all MIT-licensed) |
-| how | from scratch, by swarmllm on one machine: 6,000 steps of batch 8 x 128 bytes (about ten passes over the text), learning rate 3e-3 with the default warm-up and cosine decay, seed 1 - four minutes |
+| how | from scratch, by swarmllm on one machine: 6,000 steps of batch 8 x 128 bytes (about ten passes over the text), learning rate 3e-3 with the default warm-up and cosine decay, seed 1 - four minutes. (With the arithmetic of before `portable-1`, see [Portable numerics](../../README.md#portable-numerics): training again with today's code gives other weights of the same quality. The weights in this directory are what the fingerprint and the tests refer to.) |
 | quality | 1.95 bits per byte on held-out text (the last 5% of `corpus.txt`; 8 would be guessing) |
 | fingerprint | `651c34c10cf9188a` (`swarmllm sum models/demo`; also in `fingerprint.txt`, checked by `tests/demo_model_demo.sh`) |
 

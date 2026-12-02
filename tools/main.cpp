@@ -649,7 +649,17 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   return a;
 }
 
+// A build that does not pass the arithmetic self-test (src/numerics.hpp) would make a swarm's results differ in the last bits: it does not take part.
+static bool require_verified_numerics() {
+  if (numerics_verified()) return true;
+  fprintf(stderr, "This build of swarmllm does not compute the reference arithmetic (its self-test hash is %s, the reference's %016llx), so it would make a swarm's results differ in the last bits. It refuses to take part.\n"
+          "Likely causes: a compiler flag that changes floating-point results (-ffast-math, -ffp-contract=fast), or a CPU or OS whose floating point is not IEEE-754.\n"
+          "Build it with this repository's CMakeLists.txt, or use a release. (swarmllm version says more.)\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
+  return false;
+}
+
 int main(int argc, char** argv) {
+  fm::set_default_fp_state();   // round to nearest, no flush-to-zero: what the arithmetic of the swarm assumes (src/fmath.hpp)
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
     const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
@@ -662,7 +672,7 @@ int main(int argc, char** argv) {
   auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)
   if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "version" || A[0] == "grow" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
       "  cluster-init --dir D --layers 8 --d 128 --replication 2 | master --dir D --port 7000 --http 7080\n  data add PATH... [--chunk 4M] | data list | data cat [FILE] | data clear   (the corpus that lives in the swarm; dtrain without --data trains on it)\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
-      "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
+      "  sample <dir> --prompt TEXT --n 200 --temp 0.8 [--seed S]\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
     if (A[0] == "crypto" && A.size() >= 3) {   // developer tool, used by tests/crypto_demo.sh to cross-check src/crypto.hpp against Python: crypto pub SEEDHEX | sign SEEDHEX FILE | verify PKHEX SIGHEX FILE | sha512 FILE
       auto slurp = [](const std::string& f) { std::ifstream in(f, std::ios::binary); return std::string((std::istreambuf_iterator<char>(in)), {}); };
@@ -693,14 +703,18 @@ int main(int argc, char** argv) {
       printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
-    if (A[0] == "version") { printf("swarmllm %s (computes with: %s)\n", SWARMLLM_VERSION, numerics_class().c_str()); return 0; }
+    if (A[0] == "version") {
+      printf("swarmllm %s\narithmetic: %s (%s)\n", SWARMLLM_VERSION, numerics_class().c_str(), numerics_build().c_str());
+      if (!numerics_verified()) printf("THIS BUILD DOES NOT COMPUTE THE REFERENCE ARITHMETIC (self-test hash %s, expected %016llx): it would refuse to join a swarm.\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
+      return 0;
+    }
     if (A[0] == "leader") {   // where is the leader of the swarm on this network?
       auto v = beacon::discover(3.5, false); if (v.empty()) { fprintf(stderr, "no swarm announced itself on this network\n"); return 1; }
       for (auto& i : v) printf("leader  term %lu  API http://%s:%d  control %s:%d  (swarm %s)\n", i.term, i.http_host.c_str(), i.http_port, i.ctl_host.c_str(), i.ctl_port, i.swarm_id.substr(0, 8).c_str());
       if (v.size() > 1) fprintf(stderr, "WARNING: more than one swarm announces itself on this network - there must be only one\n");
       return 0;
     }
-    if (A[0] == "master") {   // control port for workers + the public HTTP API (Anthropic/OpenAI/admin) on --http. Started by hand to create a swarm's first leader, or by a worker that won an election (--child).
+    if (A[0] == "master") {   if (!require_verified_numerics()) return 3;   // control port for workers + the public HTTP API (Anthropic/OpenAI/admin) on --http. Started by hand to create a swarm's first leader, or by a worker that won an election (--child).
       const std::string mdir = opt("--dir", ""); bool child = false; for (auto& a : A) if (a == "--child") child = true;
       Master m(mdir); DistBackend be(m); std::string host = opt("--host", "127.0.0.1"), name = opt("--name", "swarmllm-0"); int http = (int)optd("--http", 7080);
       for (auto& a : A) if (a == "--batch") m.set_batching(true);
@@ -721,6 +735,7 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "worker") {
       sig::block_stop_signals();   // before any thread exists: the node's stop signals are taken by one thread (src/signals.hpp)
+      set_threads((int)optd("--threads", 2)); if (!require_verified_numerics()) return 3;   // (the quota first, the signals first: the self-test starts the thread pool)
       // The whole interface of a volunteer worker: where the master is and what this machine offers. Everything else is automatic:
       // identity (a random ID kept in the data directory), data directory, port, address, priority.
       std::string mh = opt("--master", ""); auto cpos = mh.rfind(':');
@@ -776,6 +791,7 @@ int main(int argc, char** argv) {
     if (A[0] == "pull") return cmd_pull(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "dtrain") {   // distributed training over the worker pipeline
       sig::block_stop_signals(); sig::on_stop([] { DistTrainer::request_stop(); });   // (a standing run is stopped by SIGINT / SIGTERM: taken by one thread, so no request of the run is interrupted)
+      if (!require_verified_numerics()) return 3;   // (after the signals are taken: the self-test starts the thread pool)
       if (has_flag("--supervised")) prctl(PR_SET_PDEATHSIG, SIGKILL);   // run by a node (the swarm trains by itself): it ends with that node
       DTrainOpts o; o.trainer = opt("--trainer-id", "");
       if (o.trainer.empty()) { char hn[128] = "host"; gethostname(hn, sizeof hn - 1); o.trainer = std::string("t-") + hn + "-" + std::to_string((long)getuid()); }
@@ -950,7 +966,8 @@ int main(int argc, char** argv) {
       printf("this process wrote %.2f GB to disk in total\n", disk_written_gb());
       return 0;
     }
-    std::mt19937_64 rng(std::random_device{}());
+    const double seed_arg = optd("--seed", -1);   // (sample: --seed S makes the text repeatable)
+    std::mt19937_64 rng(seed_arg >= 0 ? (uint64_t)seed_arg : (uint64_t)std::random_device{}());
     if (cmd == "sample") {
       std::string pr = opt("--prompt", "The "); std::vector<int> t; for (unsigned char ch : pr) t.push_back(ch);
       fputs(pr.c_str(), stdout);

@@ -1,14 +1,20 @@
 // Which arithmetic does this build do? (docs/DESIGN.md, "Releases and portable numerics")
 //
-// The project's promise is that every node of a swarm computes the SAME BITS: replicas of a shard stay identical, and distributed training equals single-process training. That holds
-// between builds that do the same arithmetic - and measured, it does NOT hold between builds of the same source for different instruction sets or compilers: 60 steps of the same training run
-// end in four different weights with the AVX-512 build, the same build forced scalar, an AVX2 build and an SSE4 build, and in a fifth with GCC (the compiler may fuse multiply-adds and
-// reassociate sums differently: -ffast-math). So a swarm belongs to ONE class of build: every node says its class with its heartbeat, the leader remembers the swarm's (the first node's) and
-// refuses a node of another class with a message that says which build to use. Release binaries of one version all come out of one recipe, so they are one class; a build made with
-// -march=native on a machine of your own is another. (Making the arithmetic independent of the instruction set, so that any machines can be mixed, is a roadmap item.)
+// The project's promise is that every node of a swarm computes the SAME BITS: replicas of a shard stay identical, and distributed training equals single-process training.
+// That holds for ANY machine and ANY build, because the arithmetic does not depend on them (src/fmath.hpp: IEEE + - * / sqrt and fma, nothing from libm, one order for every
+// sum; tests/portable_demo.sh trains the same weights with AVX-512, AVX2, SSE and scalar code, with clang and with GCC). What a build CAN still get wrong is the build itself: a
+// compiler flag that fuses or reassociates, a platform whose floating point is not IEEE. So every node RUNS A SELF-TEST at startup - a few thousand function values and a small
+// model trained for three steps - and compares its hash with the reference's. A build that passes is of class "portable-N"; one that does not is "portable-N!<hash>", and
+// refuses to take part in a swarm. The class is a VERSION: a release that changes the arithmetic (so that weights evolve differently) takes the next number, and a swarm belongs
+// to one version - every node says its class with its heartbeat, the leader refuses a node of another.
 #pragma once
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
+#include <vector>
+#include "model.hpp"
 
 #ifndef SWARMLLM_VERSION
 #define SWARMLLM_VERSION "dev"
@@ -16,39 +22,82 @@
 
 namespace swarm {
 
-inline std::string numerics_class() {
-  if (const char* e = getenv("SWARMLLM_NUMERICS_CLASS")) if (*e) return e;   // (for tests: pretend to be a build of another class)
+constexpr const char* kNumericsVersion = "portable-1";
+// the self-test's hash on the reference build; every build of this version must reproduce it (tests/portable_demo.sh checks seven of them). Change it ONLY together with kNumericsVersion.
+constexpr uint64_t kNumericsFingerprint = 0x7060ff500bfe52c6ull;
+
+// The self-test: ~20 ms. Function values, then two tiny models (a head size of 16: the vector kernels; of 12: the portable ones) trained three steps in two data-parallel groups,
+// then sampled with a key-value cache - every kind of arithmetic the swarm does.
+inline uint64_t numerics_fingerprint() {
+  SerialScope serial;
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](uint32_t v) { for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFFu; h *= 1099511628211ull; } };
+  auto mixf = [&](float f) { mix(fm::f2u(f)); };
+  std::mt19937_64 r(2024);
+  for (int i = 0; i < 3000; i++) {
+    const float x = (float)((int64_t)(r() % 4000001ull) - 2000000) / 20000.f, y = (float)(r() % 100000007ull + 1) * 1e-4f;
+    mixf(fm::exp(x)); mixf(fm::tanh(x * 0.3f)); mixf(fm::log(y)); mixf(fm::cos_pos(std::fabs(x) * 0.03f));
+    mixf(act::gelu1(x * 0.2f)); mixf(act::gelu_grad1(x * 0.2f)); mixf(fm::fma(x, y, -x));
+  }
+  for (int hd : {16, 12}) {
+    Config c; c.vocab = 40; c.heads = 2; c.d = 2 * hd; c.layers = 2; c.ctx = 24; c.ff = hd == 16 ? 48 : 36;
+    std::map<std::string, std::vector<float>> store; for (auto& s : model_specs(c)) store[s.name].assign(spec_numel(s), 0.f);
+    Model m(c, [&](const std::string& n) { return store[n].data(); }); m.init_random(3, 0.1f);
+    std::vector<std::vector<int>> batch(4, std::vector<int>(c.ctx + 1)); for (auto& s : batch) for (auto& t : s) t = (int)(r() % (uint64_t)c.vocab);
+    for (int step = 0; step < 3; step++) { m.zero_grads(); const double loss = m.fwd_bwd_groups(batch, c.ctx, 2); const float gn = m.adam_step(1e-2f); mixf((float)loss); mixf(gn); }
+    for (auto& [n, q] : m.p) for (size_t i = 0; i < q.n; i++) mixf(q.w[i]);
+    std::mt19937_64 rg(9); m.generate({1, 2, 3}, 12, 0.8f, 8, rg, [&](int b) { mix((uint32_t)b); return true; });
+  }
+  return h;
+}
+
+// "portable-1" for a build that computes the reference arithmetic, "portable-1!<hash>" for one that does not. (Computed once; SWARMLLM_NUMERICS_CLASS pretends, for tests.)
+inline const std::string& numerics_class() {
+  static const std::string c = [] {
+    if (const char* e = getenv("SWARMLLM_NUMERICS_CLASS")) if (*e) return std::string(e);
+    const uint64_t fp = numerics_fingerprint();
+    if (fp == kNumericsFingerprint) return std::string(kNumericsVersion);
+    char b[32]; snprintf(b, sizeof b, "%016llx", (unsigned long long)fp); return std::string(kNumericsVersion) + "!" + b;
+  }();
+  return c;
+}
+inline bool numerics_verified() { return numerics_class().find('!') == std::string::npos; }
+
+// What this build is made of (for `swarmllm version`; it does not matter for the arithmetic).
+inline std::string numerics_build() {
   std::string c;
 #if defined(__clang__)
-  c = "clang" + std::to_string(__clang_major__);
+  c = "clang " + std::to_string(__clang_major__);
 #elif defined(__GNUC__)
-  c = "gcc" + std::to_string(__GNUC__);
+  c = "gcc " + std::to_string(__GNUC__);
 #else
   c = "cc";
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
-  c += "-x86_64";
+  c += ", x86-64";
 #  if defined(__AVX512F__)
-  c += "-avx512";
+  c += " with AVX-512";
 #  elif defined(__AVX2__)
-  c += "-avx2";
+  c += " with AVX2";
 #  elif defined(__AVX__)
-  c += "-avx";
+  c += " with AVX";
 #  elif defined(__SSE4_2__)
-  c += "-sse42";
+  c += " with SSE4.2";
 #  else
-  c += "-sse2";
+  c += " (SSE2 only)";
 #  endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
-  c += "-arm64";
+  c += ", arm64";
 #else
-  c += "-other";
+  c += ", other CPU";
 #endif
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
-  c += "-fma";
+#ifdef SWARM_HW_FMA
+  c += ", fma instruction";
+#else
+  c += ", software fma";
 #endif
 #if defined(SWARM_FORCE_SCALAR)
-  c += "-scalar";
+  c += ", vector kernels off";
 #endif
   return c;
 }

@@ -1,11 +1,13 @@
 // GELU (tanh form) for whole arrays: AVX-512 vector code, split over the thread pool for big arrays. EVERY path that applies GELU
 // (training forward, training backward, cached inference, workers) calls these two functions, so they all produce the same bits.
 // The operation is elementwise, so the result of an element does not depend on how the array is chunked, aligned or threaded.
-// (Without AVX-512 a scalar std::tanh fallback is used: numerically close, but not bit-identical to the vector code.)
+// The vector code and the scalar code (any machine without AVX-512) are the SAME computation, written with fmath.hpp's exp/tanh and fma: they agree bit for bit
+// (tests/test_fmath.cpp), so a node without AVX-512 and a node with it train the same weights.
 #pragma once
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include "fmath.hpp"
 #include "parallel.hpp"
 #if defined(__AVX512F__) && !defined(SWARM_FORCE_SCALAR)
 #include <immintrin.h>
@@ -18,18 +20,14 @@ namespace act {
 constexpr float kC0 = 0.7978845608f, kC1 = 0.044715f;   // sqrt(2/pi), cubic coefficient
 
 #ifdef SWARM_ACT_AVX512
-// exp(x), Cephes polynomial (about 1 ulp), x clamped to the float range.
+// exp(x), Cephes polynomial (about 1 ulp), x clamped to the float range: fm::exp (fmath.hpp) on 16 lanes - the same operations, the same constants.
 inline __m512 exp_ps(__m512 x) {
-  x = _mm512_max_ps(_mm512_min_ps(x, _mm512_set1_ps(88.3762626647949f)), _mm512_set1_ps(-88.3762626647949f));
-  __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693359375f), x);
-  r = _mm512_fnmadd_ps(k, _mm512_set1_ps(-2.12194440e-4f), r);
-  __m512 y = _mm512_set1_ps(1.9875691500E-4f);
-  y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.3981999507E-3f));
-  y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(8.3334519073E-3f));
-  y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(4.1665795894E-2f));
-  y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.6666665459E-1f));
-  y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(5.0000001201E-1f));
+  x = _mm512_max_ps(_mm512_min_ps(x, _mm512_set1_ps(fm::kExpHi)), _mm512_set1_ps(fm::kExpLo));
+  __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(fm::kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(fm::kLn2Hi), x);
+  r = _mm512_fnmadd_ps(k, _mm512_set1_ps(fm::kLn2Lo), r);
+  __m512 y = _mm512_set1_ps(fm::kExpP[0]);
+  for (int i = 1; i < 6; i++) y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(fm::kExpP[i]));
   y = _mm512_fmadd_ps(y, _mm512_mul_ps(r, r), _mm512_add_ps(r, _mm512_set1_ps(1.f)));
   __m512i e = _mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(k), _mm512_set1_epi32(127)), 23);
   return _mm512_mul_ps(y, _mm512_castsi512_ps(e));
@@ -59,10 +57,14 @@ inline __m512 gelu_grad_ps(__m512 x) {  // d/dx of gelu
 }
 #endif
 
-inline float gelu1(float x) { float u = kC0 * (x + kC1 * x * x * x); return 0.5f * x * (1.f + std::tanh(u)); }
-inline float gelu_grad1(float x) {
-  float u = kC0 * (x + kC1 * x * x * x), th = std::tanh(u);
-  return 0.5f * (1.f + th) + 0.5f * x * (1.f - th * th) * kC0 * (1.f + 3 * kC1 * x * x);
+// the scalar definitions - what the vector code above computes in every lane (and what a machine without AVX-512 runs)
+[[gnu::always_inline]] inline float u_of1(float x) { const float x3 = (x * x) * x; return kC0 * fm::fma(kC1, x3, x); }
+[[gnu::always_inline]] inline float gelu1(float x) { const float th = fm::tanh(u_of1(x)); return (0.5f * x) * (1.f + th); }
+[[gnu::always_inline]] inline float gelu_grad1(float x) {
+  const float th = fm::tanh(u_of1(x));
+  const float du = kC0 * fm::fma(3.f * kC1, x * x, 1.f), sech2 = fm::fma(-th, th, 1.f);
+  const float b = ((0.5f * x) * sech2) * du;
+  return (0.5f * (1.f + th)) + b;
 }
 
 template <class F> inline void for_chunks(size_t n, F f) { for_blocks(n, 16384, n >= 65536, f); }   // f(lo, hi) on 16384-element chunks

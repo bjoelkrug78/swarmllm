@@ -2,11 +2,13 @@
 // because the KV-cache paths share it). Two phases, both parallel over (head, row block):
 //   A: per query row t   dp[u] = dO[t].V[u],  ds[u] = p[u] (dp[u] - sum_u p dp) * scale,   dQ[t] = sum_u ds[u] K[u]
 //   B: per key row u     dV[u] = sum_{t>=u} p[t][u] dO[t],   dK[u] = sum_{t>=u} ds[t][u] Q[t]
-// Every output element is ONE sequential sum in a fixed order computed by ONE task, so the bits do not depend on the thread count
-// (the same contract the GEMM keeps). With AVX-512 and head sizes that are a multiple of 16 the sums live in zmm registers.
+// Every output element is ONE sum in a fixed order computed by ONE task, so the bits do not depend on the thread count (the same contract the GEMM keeps):
+// the dot products over the head size are 16 lane sums added by a fixed tree (fmath.hpp, dot16), the sums over positions are fma chains in ascending order.
+// With AVX-512 and head sizes that are a multiple of 16 the sums live in zmm registers; the portable kernels compute the same numbers on any machine.
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include "fmath.hpp"
 #include "parallel.hpp"
 #if defined(__AVX512F__) && !defined(SWARM_FORCE_SCALAR)
 #include <immintrin.h>
@@ -29,7 +31,7 @@ inline void rowA_generic(const Args& a, int h, int t) {
   float sdp = 0;
   for (int u = 0; u <= t; u++) {
     const float* v = a.qkv + (size_t)u * 3 * a.d + 2 * a.d + h * a.hd;
-    float s = 0; for (int j = 0; j < a.hd; j++) s += dot[j] * v[j];
+    const float s = fm::dot16(dot, v, a.hd);
     ds[u] = s; sdp += prt[u] * s;
   }
   float* dq = a.dqkv + (size_t)t * 3 * a.d + h * a.hd;
@@ -37,7 +39,7 @@ inline void rowA_generic(const Args& a, int h, int t) {
   for (int u = 0; u <= t; u++) {
     ds[u] = prt[u] * (ds[u] - sdp) * a.sc;
     const float* k = a.qkv + (size_t)u * 3 * a.d + a.d + h * a.hd;
-    for (int j = 0; j < a.hd; j++) dq[j] += ds[u] * k[j];
+    for (int j = 0; j < a.hd; j++) dq[j] = fm::fma(ds[u], k[j], dq[j]);
   }
 }
 inline void rowB_generic(const Args& a, int h, int u) {
@@ -46,7 +48,7 @@ inline void rowB_generic(const Args& a, int h, int u) {
   for (int t = u; t < a.T; t++) {
     const float p = a.pr[a.pr_row(h, t) + u], s = a.dS[a.pr_row(h, t) + u];
     const float* o = a.dO + (size_t)t * a.d + h * a.hd; const float* q = a.qkv + (size_t)t * 3 * a.d + h * a.hd;
-    for (int j = 0; j < a.hd; j++) { dv[j] += p * o[j]; dk[j] += s * q[j]; }
+    for (int j = 0; j < a.hd; j++) { dv[j] = fm::fma(p, o[j], dv[j]); dk[j] = fm::fma(s, q[j], dk[j]); }
   }
 }
 
@@ -62,7 +64,7 @@ template <int NV> inline void rowA_avx(const Args& a, int h, int t) {   // NV = 
     const float* vu = V0 + u * rs;
     __m512 acc = _mm512_mul_ps(o[0], _mm512_loadu_ps(vu));
     for (int v = 1; v < NV; v++) acc = _mm512_fmadd_ps(o[v], _mm512_loadu_ps(vu + 16 * v), acc);
-    float s = _mm512_reduce_add_ps(acc);
+    const float s = fm::tree16_ps(acc);
     ds[u] = s; sdp += prt[u] * s;
   }
   for (int u = 0; u <= t; u++) ds[u] = prt[u] * (ds[u] - sdp) * a.sc;

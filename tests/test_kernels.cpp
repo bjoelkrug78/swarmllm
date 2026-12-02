@@ -1,6 +1,7 @@
 // Kernel-level checks: vector GELU accuracy, attention backward (AVX-512 kernels vs the portable ones vs a double-precision reference),
 // the transposed-operand GEMM, and the contract that the thread count never changes the bits: the same code is run inline (SerialScope) and
-// on the pool and the results must be identical.
+// on the pool and the results must be identical. And the contract that the INSTRUCTION SET does not either: the vector kernels and the portable ones (the code every machine
+// without AVX-512 runs) give the same bits - the GEMM and the attention backward are computed both ways and compared exactly.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -56,15 +57,17 @@ int main() {
         std::vector<float> As = A, Bs = B;                       // storage layouts the kernel is given
         if (ta) for (int m = 0; m < M; m++) for (int k = 0; k < K; k++) As[(size_t)k * M + m] = A[(size_t)m * K + k];
         if (tb) for (int k = 0; k < K; k++) for (int n = 0; n < N; n++) Bs[(size_t)n * K + k] = B[(size_t)k * N + n];
-        std::vector<float> ref = C0, got = C0, got2 = C0;
+        std::vector<float> ref = C0, got = C0, got2 = C0, got3 = C0;
         sgemm(A.data(), B.data(), ref.data(), M, N, K, acc);
+        detail::gemm_generic(pool(), As.data(), ta, Bs.data(), tb, got3.data(), M, N, K, acc);   // the portable kernel (what a machine without AVX-512 runs)
+        CHECK(same_bits(ref, got3), "the portable GEMM M=%d N=%d K=%d ta=%d tb=%d acc=%d differs from the vector one", M, N, K, ta, tb, acc);
         sgemm_ex(pool(), As.data(), ta, Bs.data(), tb, got.data(), M, N, K, acc);
         { SerialScope s; sgemm_ex(pool(), As.data(), ta, Bs.data(), tb, got2.data(), M, N, K, acc); }
         CHECK(same_bits(ref, got), "sgemm_ex M=%d N=%d K=%d ta=%d tb=%d acc=%d differs from the plain GEMM", M, N, K, ta, tb, acc);
         CHECK(same_bits(got, got2), "sgemm_ex M=%d N=%d K=%d ta=%d tb=%d acc=%d: pool != inline", M, N, K, ta, tb, acc);
         cases++;
       }
-    printf("gemm: %d shape/transpose/accumulate combinations (A^T, B^T, tails, K > 2048) identical to GEMM on explicitly transposed operands\n", cases);
+    printf("gemm: %d shape/transpose/accumulate combinations (A^T, B^T, tails, K > 2048) identical to GEMM on explicitly transposed operands, and the portable kernel gives the same bits\n", cases);
   }
   // ---- attention backward
   struct AC { int T, H, hd; };
@@ -108,8 +111,9 @@ int main() {
       CHECK(worst < 2e-5 * scale + 1e-6, "attention backward (%s) T=%d H=%d hd=%d: error %.3g (scale %.3g)", pass ? "portable" : "fast", T, H, hd, worst, scale);
     }
     CHECK(same_bits(fast, fast_inl), "attention backward T=%d H=%d hd=%d: pool != inline", T, H, hd);
+    CHECK(same_bits(fast, gen), "attention backward T=%d H=%d hd=%d: the vector kernels and the portable kernels differ in the last bits", T, H, hd);
   }
-  puts("attention backward: AVX-512 and portable kernels match a double-precision reference; pool == inline (bit-exact)");
+  puts("attention backward: AVX-512 and portable kernels match a double-precision reference, and each other bit for bit; pool == inline (bit-exact)");
   // ---- whole model at sizes where every parallel path engages: loss and ALL gradients identical on the pool and inline
   {
     Config c; c.vocab = 64; c.d = 256; c.layers = 2; c.heads = 8; c.ctx = 256; c.ff = 1024;   // ctx*d = 65536: every pooled path (elementwise, rms, gelu, attention, gemm) engages

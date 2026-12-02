@@ -12,6 +12,7 @@
 #include <vector>
 #include "activation.hpp"
 #include "attention.hpp"
+#include "fmath.hpp"
 #include "gemm.hpp"
 #include "prof.hpp"
 #include "weight_store.hpp"
@@ -52,7 +53,7 @@ inline void mm_tn(const float* A, const float* B, float* C, int M, int N, int K,
 [[gnu::noinline]] inline void rms_fwd(const float* x, const float* g, float* y, float* r, int T, int d) {
   for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) {   // rows are independent
     for (size_t t = lo; t < hi; t++) {
-      float s = 0; for (int j = 0; j < d; j++) s += x[t * d + j] * x[t * d + j];
+      const float s = fm::sumsq16(x + t * d, d);   // 16 lane sums, then a fixed tree (fmath.hpp): the same bits on every machine
       float rr = 1.f / std::sqrt(s / d + 1e-5f); r[t] = rr;
       for (int j = 0; j < d; j++) y[t * d + j] = x[t * d + j] * rr * g[j];
     }
@@ -63,8 +64,8 @@ inline void mm_tn(const float* A, const float* B, float* C, int M, int N, int K,
   const bool big = (double)T * d >= 32768;
   for_blocks((size_t)T, 16, big, [&](size_t lo, size_t hi) {
     for (size_t t = lo; t < hi; t++) {
-      const float rr = r[t]; float dot = 0;
-      for (int j = 0; j < d; j++) dot += dy[t * d + j] * g[j] * (x[t * d + j] * rr);
+      const float rr = r[t]; const float *xr = x + t * d, *dyr = dy + t * d;
+      float dot = fm::dot_terms(d, [&](int j) { return dyr[j] * g[j]; }, [&](int j) { return xr[j] * rr; });
       dot /= d;
       for (int j = 0; j < d; j++) { float xh = x[t * d + j] * rr; dx[t * d + j] += rr * (dy[t * d + j] * g[j] - xh * dot); }
     }
@@ -73,11 +74,8 @@ inline void mm_tn(const float* A, const float* B, float* C, int M, int N, int K,
     for (int t = 0; t < T; t++) { const float rr = r[t]; for (size_t j = lo; j < hi; j++) dg[j] += dy[(size_t)t * d + j] * (x[(size_t)t * d + j] * rr); }
   });
 }
-inline float gelu(float x) { float u = 0.7978845608f * (x + 0.044715f * x * x * x); return 0.5f * x * (1.f + std::tanh(u)); }
-inline float gelu_grad(float x) {
-  float u = 0.7978845608f * (x + 0.044715f * x * x * x), th = std::tanh(u);
-  return 0.5f * (1.f + th) + 0.5f * x * (1.f - th * th) * 0.7978845608f * (1.f + 3 * 0.044715f * x * x);
-}
+inline float gelu(float x) { return act::gelu1(x); }
+inline float gelu_grad(float x) { return act::gelu_grad1(x); }
 
 struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };
 
@@ -87,16 +85,13 @@ struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };
 // (backward needs them); o[0..hd) must be zero on entry. One noinline copy => identical bits everywhere.
 [[gnu::noinline]] inline void attend_row(const float* q, const float* K, size_t kst, const float* V, size_t vst, int p, int hd, float sc, float* pr, float* o) {
   float mx = -1e30f;
-  for (int u = 0; u <= p; u++) {
-    const float* k = K + (size_t)u * kst;
-    float s = 0; for (int j = 0; j < hd; j++) s += q[j] * k[j];
-    pr[u] = s * sc; mx = std::max(mx, pr[u]);
-  }
-  float sum = 0; for (int u = 0; u <= p; u++) { pr[u] = std::exp(pr[u] - mx); sum += pr[u]; }
+  for (int u = 0; u <= p; u++) { pr[u] = fm::dot16(q, K + (size_t)u * kst, hd) * sc; mx = std::max(mx, pr[u]); }   // q.k: 16 lane sums + a fixed tree
+  for (int u = 0; u <= p; u++) pr[u] = fm::exp(pr[u] - mx);
+  float sum = 0; for (int u = 0; u <= p; u++) sum += pr[u];                                                         // ONE order: ascending
   for (int u = 0; u <= p; u++) {
     pr[u] /= sum;
     const float* v = V + (size_t)u * vst;
-    for (int j = 0; j < hd; j++) o[j] += pr[u] * v[j];
+    for (int j = 0; j < hd; j++) o[j] = fm::fma(pr[u], v[j], o[j]);                                                 // an fma chain over u, per output element
   }
 }
 struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a; };
@@ -210,10 +205,13 @@ inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, st
   if (temp <= 0) return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
   std::vector<int> idx(V); for (int i = 0; i < V; i++) idx[i] = i;
   int k = std::min(top_k > 0 ? top_k : V, V);
-  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-  std::vector<double> w(k); double mx = lg[idx[0]];
-  for (int i = 0; i < k; i++) w[i] = std::exp((lg[idx[i]] - mx) / temp);
-  return idx[std::discrete_distribution<int>(w.begin(), w.end())(rng)];
+  // the k largest, largest first, ties by index: a total order, so every standard library sorts the same way
+  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+  std::vector<double> w(k); double mx = lg[idx[0]], total = 0;
+  for (int i = 0; i < k; i++) { w[i] = (double)fm::exp((float)(((double)lg[idx[i]] - mx) / (double)temp)); total += w[i]; }
+  const double u = fm::uniform53(rng) * total; double c = 0;   // (not std::discrete_distribution: its algorithm is the library's own)
+  for (int i = 0; i < k; i++) { c += w[i]; if (u < c) return idx[i]; }
+  return idx[k - 1];
 }
 
 struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buffers of one block (same shapes as LayerW)
@@ -249,12 +247,14 @@ struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buf
 // Cross-entropy of T positions against targets tg[0..T). Returns the SUM of per-position losses (double); if dlog != null also
 // writes dlog = (softmax - onehot) * scale / T.
 [[gnu::noinline]] inline double ce_loss_grad(const float* logits, const int* tg, int T, int V, float scale, float* dlog) {
-  double loss = 0;
+  double loss = 0; std::vector<float> spare; if (!dlog) spare.resize(V);
   for (int t = 0; t < T; t++) {
-    const float* lg = &logits[(size_t)t * V]; float mx = *std::max_element(lg, lg + V), sum = 0;
-    for (int v = 0; v < V; v++) sum += std::exp(lg[v] - mx);
-    loss += -(lg[tg[t]] - mx - std::log(sum));
-    if (dlog) { for (int v = 0; v < V; v++) dlog[(size_t)t * V + v] = std::exp(lg[v] - mx) / sum * scale / T; dlog[(size_t)t * V + tg[t]] -= scale / T; }
+    const float* lg = &logits[(size_t)t * V]; float* e = dlog ? &dlog[(size_t)t * V] : spare.data();   // (the exponentials go where the gradient will be)
+    const float mx = *std::max_element(lg, lg + V);
+    for (int v = 0; v < V; v++) e[v] = fm::exp(lg[v] - mx);
+    float sum = 0; for (int v = 0; v < V; v++) sum += e[v];                                          // ONE order: ascending
+    loss += -(lg[tg[t]] - mx - fm::log(sum));
+    if (dlog) { for (int v = 0; v < V; v++) e[v] = e[v] / sum * scale / T; e[tg[t]] -= scale / T; }
   }
   return loss;
 }
@@ -284,7 +284,7 @@ struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buf
 struct AdamHyper { float lr, wd, b1, b2, clip_scale; int t; };
 inline bool adamw_decays(const std::string& tensor) { return tensor.find("norm") == std::string::npos; }   // no weight decay on norm gains
 [[gnu::noinline]] inline void adamw_tensor(float* w, const float* g, float* m, float* v, size_t n, const AdamHyper& h, bool decay) {
-  float bc1 = 1 - std::pow(h.b1, h.t), bc2 = 1 - std::pow(h.b2, h.t);
+  const float bc1 = (float)(1.0 - fm::pow_int(h.b1, h.t)), bc2 = (float)(1.0 - fm::pow_int(h.b2, h.t));   // (not libm's pow)
   act::for_chunks(n, [&](size_t lo, size_t hi) {   // elementwise: chunks of 16384 (a multiple of the vector width), any thread count, same bits
     for (size_t i = lo; i < hi; i++) {
       float gi = g[i] * h.clip_scale;
@@ -302,11 +302,11 @@ inline uint64_t fnv_bytes(const void* p, size_t n) { uint64_t h = 14695981039346
 // Deterministic per-tensor init (seeded by name), usable without a Model instance.
 inline void init_tensor(const Config& c, const std::string& name, float* w, size_t n, uint64_t seed, float stddev = 0.02f) {
   if (name.find("norm") != std::string::npos) { std::fill(w, w + n, 1.f); return; }
-  std::mt19937_64 g(seed ^ std::hash<std::string>{}(name));
-  std::normal_distribution<float> nd(0.f, 1.f);
+  std::mt19937_64 g(seed ^ fm::hash_name(name));   // (not std::hash / std::normal_distribution: their algorithms are the library's own)
+  fm::Gauss nd(g);
   float sd = stddev;
   if (name.size() > 3 && (name.ends_with(".wo") || name.ends_with(".w2"))) sd = stddev / std::sqrt(2.f * c.layers);
-  for (size_t i = 0; i < n; i++) w[i] = nd(g) * sd;
+  for (size_t i = 0; i < n; i++) w[i] = nd() * sd;
 }
 
 class Model {

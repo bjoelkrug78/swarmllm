@@ -1,20 +1,22 @@
-// fp32 GEMM  C[M,N] (+)= A[M,K] * B[K,N]  (row-major), AVX-512 kernels + thread pool.
-//   M < 8  : "skinny" kernel (decode / small batches). Streams B once per 4 rows, columns split
-//            over threads. Memory-bandwidth bound by nature.
-//   M >= 8 : B is packed into 32-column panels, an 8x32 register-tiled micro-kernel (16 zmm
-//            accumulators) runs over all rows; (panel, row-block) chunks are split over threads.
+// fp32 GEMM  C[M,N] (+)= A[M,K] * B[K,N]  (row-major), thread pool, vector kernels.
+//   AVX-512 builds: hand-written kernels. M < 8: "skinny" kernel (decode / small batches), streams B once per 4 rows, columns split over threads (memory-bandwidth bound
+//            by nature). M >= 8: B is packed into 32-column panels, an 8x32 register-tiled micro-kernel (16 zmm accumulators) runs over all rows; (panel, row-block) chunks
+//            are split over threads.
+//   Every other build (AVX2, NEON, SSE, anything): the same structure in portable C++ (a register tile of fm::fma over arrays the compiler turns into vector code for its own
+//            target: 80% of the peak of an AVX2 core).
 // NUMERICS CONTRACT: every C element is ONE sequential fma chain over k = 0..K-1 (starting from 0,
 // or from the old C when accumulating), whatever the kernel, thread count or M. Hence results are
 // bit-identical for any batching / threading, which is what lets the KV-cache path, the pipeline
-// workers and the monolithic model agree exactly. Without AVX-512 a scalar fma fallback gives the
-// same bits. sgemm_ex() also takes A stored as [K,M] and/or B stored as [N,K] (what the backward pass needs): the operand
-// is read / packed in place instead of being transposed first - same arithmetic, so same bits as transposing explicitly.
+// workers and the monolithic model agree exactly - and for any instruction set: the AVX-512 kernels, the portable ones and a reference loop give the same bits
+// (on a machine without an FMA instruction, fm::fma computes the fused result in software: slower, the same bits). sgemm_ex() also takes A stored as [K,M] and/or B stored as [N,K]
+// (what the backward pass needs): the operand is read / packed in place instead of being transposed first - same arithmetic, so same bits as transposing explicitly.
 #pragma once
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <vector>
+#include "fmath.hpp"
 #include "parallel.hpp"
 #if defined(__AVX512F__) && !defined(SWARM_FORCE_SCALAR)
 #include <immintrin.h>
@@ -145,6 +147,62 @@ inline void gemm_blocked(ThreadPool& tp, const float* A, bool ta, const float* B
 
 }  // namespace detail
 #endif
+// ---- every other build (and, for tests, this one too): the same computation in portable C++ ----
+namespace detail {
+#if defined(__AVX2__) || defined(__aarch64__) || defined(__ARM_NEON)
+constexpr int GMR = 4, GNR = 16;       // a 4 x 16 register tile: 8 ymm / 16 q accumulators
+#else
+constexpr int GMR = 2, GNR = 8;        // SSE: 16 xmm registers in all
+#endif
+constexpr size_t GKB = 1024;           // k block: a packed panel is GKB x GNR floats (64 KB)
+
+// MR rows x GNR columns: C tile (+)= A(r,k) * B[k][0..GNR) for k < klen. A(r,k) = A[r * sr + k * sk]; B row k = B + k * ldb. nc <= GNR columns are real (the rest of a packed panel is zero).
+template <int MR>
+[[gnu::noinline]] inline void tile_g(const float* A, size_t sr, size_t sk, const float* B, size_t ldb, size_t klen, float* C, size_t ldc, bool acc, int nc) {
+  float c[MR][GNR];
+  if (acc) { for (int r = 0; r < MR; r++) for (int j = 0; j < GNR; j++) c[r][j] = j < nc ? C[r * ldc + j] : 0.f; }
+  else { for (int r = 0; r < MR; r++) for (int j = 0; j < GNR; j++) c[r][j] = 0.f; }
+  for (size_t k = 0; k < klen; k++) {
+    const float* b = B + k * ldb;
+    for (int r = 0; r < MR; r++) { const float a = A[r * sr + k * sk]; for (int j = 0; j < GNR; j++) c[r][j] = fm::fma(a, b[j], c[r][j]); }
+  }
+  for (int r = 0; r < MR; r++) for (int j = 0; j < nc; j++) C[r * ldc + j] = c[r][j];
+}
+template <int MR> inline void tile_dispatch_g(int mr, const float* A, size_t sr, size_t sk, const float* B, size_t ldb, size_t klen, float* C, size_t ldc, bool acc, int nc) {
+  if constexpr (MR == 0) return; else if (mr == MR) tile_g<MR>(A, sr, sk, B, ldb, klen, C, ldc, acc, nc); else tile_dispatch_g<MR - 1>(mr, A, sr, sk, B, ldb, klen, C, ldc, acc, nc);
+}
+
+// ta: A is stored [K,M]; tb: B is stored [N,K].
+inline void gemm_generic(ThreadPool& tp, const float* A, bool ta, const float* B, bool tb, float* C, size_t M, size_t N, size_t K, bool acc) {
+  constexpr size_t NR = GNR, MR = GMR;
+  const size_t np = (N + NR - 1) / NR, P = (size_t)tp.size();
+  const size_t rowsplit = std::clamp<size_t>((2 * P + np - 1) / np, 1, (M + MR - 1) / MR);   // expose parallelism when N is narrow
+  const size_t rows_per = ((M + rowsplit - 1) / rowsplit + MR - 1) / MR * MR;
+  auto work = [&](long ci) {
+    const size_t p = (size_t)ci / rowsplit, rb = (size_t)ci % rowsplit, r0 = rb * rows_per, r1 = std::min(M, r0 + rows_per);
+    if (r0 >= r1) return;
+    const size_t j0 = p * NR, nc = std::min(NR, N - j0);
+    thread_local std::vector<float> bp; bp.resize(std::min(K, GKB) * NR);
+    for (size_t k0 = 0; k0 < K; k0 += GKB) {
+      const size_t klen = std::min(GKB, K - k0);
+      const float* panel; size_t ldb;
+      if (!tb && nc == NR && M < 8) { panel = B + k0 * N + j0; ldb = N; }          // a few rows: B is read where it lies (packing would cost as much as the arithmetic)
+      else {
+        for (size_t k = 0; k < klen; k++) for (size_t j = 0; j < NR; j++) bp[k * NR + j] = j < nc ? (tb ? B[(j0 + j) * K + k0 + k] : B[(k0 + k) * N + j0 + j]) : 0.f;
+        panel = bp.data(); ldb = NR;
+      }
+      const bool a_ = acc || k0 > 0;
+      for (size_t i = r0; i < r1; i += MR) {
+        const int mr = (int)std::min<size_t>(MR, r1 - i);
+        if (ta) tile_dispatch_g<(int)MR>(mr, A + k0 * M + i, 1, M, panel, ldb, klen, C + i * N + j0, N, a_, (int)nc);
+        else tile_dispatch_g<(int)MR>(mr, A + i * K + k0, K, 1, panel, ldb, klen, C + i * N + j0, N, a_, (int)nc);
+      }
+    }
+  };
+  const long nchunks = (long)(np * rowsplit);
+  if (2.0 * M * N * K < 3e6) { for (long c = 0; c < nchunks; c++) work(c); } else tp.parallel_for(nchunks, work);
+}
+}  // namespace detail
 
 // C[M,N] (+)= op(A) * op(B) with op = identity, or transpose when ta (A stored [K,M]) / tb (B stored [N,K]).
 inline void sgemm_ex(ThreadPool& tp, const float* A, bool ta, const float* B, bool tb, float* C, size_t M, size_t N, size_t K, bool accumulate = false) {
@@ -157,11 +215,7 @@ inline void sgemm_ex(ThreadPool& tp, const float* A, bool ta, const float* B, bo
   if (tb) { bbuf.resize(K * N); for (size_t n = 0; n < N; n++) for (size_t k = 0; k < K; k++) bbuf[k * N + n] = B[n * K + k]; B = bbuf.data(); }
   detail::gemm_skinny(tp, A, B, C, M, N, K, accumulate);
 #else
-  (void)tp;
-  for (size_t i = 0; i < M; i++) {
-    float* c = C + i * N; if (!accumulate) std::fill(c, c + N, 0.f);
-    for (size_t k = 0; k < K; k++) { const float a = ta ? A[k * M + i] : A[i * K + k]; for (size_t j = 0; j < N; j++) c[j] = std::fma(a, tb ? B[j * K + k] : B[k * N + j], c[j]); }
-  }
+  detail::gemm_generic(tp, A, ta, B, tb, C, M, N, K, accumulate);
 #endif
 }
 inline void sgemm_with(ThreadPool& tp, const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool accumulate = false) { sgemm_ex(tp, A, false, B, false, C, M, N, K, accumulate); }

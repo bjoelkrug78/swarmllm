@@ -1,16 +1,36 @@
 #!/bin/bash
 # Make a release package: scripts/package-release.sh VERSION PLATFORM    e.g.  scripts/package-release.sh v0.1.0 linux-x86_64
-# Builds the portable binary (src/numerics.hpp: every release of a version computes the same arithmetic), runs the unit tests, and writes dist/swarmllm-VERSION-PLATFORM.tar.gz (+ .sha256):
-#   swarmllm  START-HERE.txt  README.md  LICENSE  docs/DESIGN.md  models/demo/
-# The .github/workflows/release.yml workflow does this on GitHub for a tag; run it yourself to try it. CXX picks the compiler (a release is built with clang 20: the same class as the author's builds).
+# Builds what a release contains (-DSWARM_RELEASE=ON: on x86-64 three builds of the program - AVX-512, AVX2 + FMA, any x86-64 - and a launcher that runs the one that suits the CPU),
+# runs the unit tests, checks that every build the machine can run computes the SAME weights (the point of src/fmath.hpp: machines with different CPUs mix in one swarm), and writes
+# dist/swarmllm-VERSION-PLATFORM.tar.gz (+ .sha256):   swarmllm  libexec/  START-HERE.txt  README.md  LICENSE  docs/DESIGN.md  models/demo/
+# The .github/workflows/release.yml workflow does this on GitHub for a tag; run it yourself to try it. CXX picks the compiler.
 set -e
 VERSION=${1:?usage: scripts/package-release.sh VERSION PLATFORM}; PLATFORM=${2:?usage: scripts/package-release.sh VERSION PLATFORM}
 HERE=$(cd "$(dirname "$0")/.." && pwd); B=$HERE/build-release; NAME=swarmllm-$VERSION-$PLATFORM; OUT=$HERE/dist/$NAME
 rm -rf "$OUT" "$B"; mkdir -p "$OUT"
-cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSWARM_PORTABLE=ON -DSWARMLLM_VERSION_STRING="$VERSION" ${CXX:+-DCMAKE_CXX_COMPILER=$CXX} > /dev/null
+cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSWARM_RELEASE=ON -DSWARMLLM_VERSION_STRING="$VERSION" ${CXX:+-DCMAKE_CXX_COMPILER=$CXX} > /dev/null
 cmake --build "$B" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" > "$B/build.log" 2>&1 || { tail -30 "$B/build.log"; exit 1; }
-for t in test_basic test_model test_kernels test_growth test_crypto test_budget test_data test_backup; do "$B/$t" > "$B/$t.log" 2>&1 || { echo "unit test $t failed:"; tail -5 "$B/$t.log"; exit 1; }; done
-cp "$B/swarmllm" "$OUT/swarmllm"; strip "$OUT/swarmllm" 2>/dev/null || true
+for t in test_basic test_model test_kernels test_growth test_crypto test_budget test_data test_backup test_fmath; do "$B/$t" > "$B/$t.log" 2>&1 || { echo "unit test $t failed:"; tail -5 "$B/$t.log"; exit 1; }; done
+
+# the programs: the launcher and the builds in libexec/ (or, on other CPUs, the one build)
+if [ -d "$B/libexec" ]; then
+  mkdir -p "$OUT/libexec"; cp "$B/swarmllm" "$OUT/swarmllm"; cp "$B"/libexec/swarmllm-* "$OUT/libexec/"; strip "$OUT"/libexec/swarmllm-* 2>/dev/null || true
+  # every build this machine can run must say it computes the reference arithmetic and train the same weights as the others
+  head -c 40000 "$HERE/README.md" > "$B/check.txt"; REF=""; RAN=""; SKIPPED=""
+  for v in baseline avx2 avx512; do
+    P="$OUT/libexec/swarmllm-$v"; VER=$("$P" version 2>&1) || { SKIPPED="$SKIPPED $v"; continue; }   # (a CPU without that instruction set cannot run it: skipped)
+    echo "$VER" | grep -q "^arithmetic: portable-[0-9]* (" || { echo "build $v does not compute the reference arithmetic:"; echo "$VER"; exit 1; }
+    rm -rf "$B/m_$v"; "$P" init "$B/m_$v" --nodes 1 --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --seed 3 > /dev/null 2>&1
+    "$P" train "$B/m_$v" --data "$B/check.txt" --steps 25 --batch 4 --lr 3e-3 --log-every 100000 > /dev/null 2>&1
+    FP=$("$P" sum "$B/m_$v" | cut -d' ' -f1); [ -n "$REF" ] || REF=$FP
+    [ "$FP" = "$REF" ] || { echo "build $v trained other weights ($FP) than the one before ($REF): the builds do not compute the same bits"; exit 1; }
+    RAN="$RAN $v"
+  done
+  echo "builds checked on this machine:$RAN (all train weights $REF)${SKIPPED:+; this CPU cannot run:$SKIPPED}"
+  case "$RAN" in *baseline*) ;; *) echo "the baseline build could not be run here"; exit 1;; esac
+else
+  cp "$B/swarmllm" "$OUT/swarmllm"; strip "$OUT/swarmllm" 2>/dev/null || true
+fi
 cp "$HERE/README.md" "$HERE/LICENSE" "$OUT/"; mkdir -p "$OUT/docs" "$OUT/models"; cp "$HERE/docs/DESIGN.md" "$OUT/docs/"; cp -r "$HERE/models/demo" "$OUT/models/demo"
 cat > "$OUT/START-HERE.txt" <<TXT
 swarmllm $VERSION ($PLATFORM)
@@ -22,10 +42,12 @@ This is an early research prototype of a language model that lives on many volun
     It explains what a node is, asks how much disk, memory and CPU THREADS this machine may give (it never uses more than you say), finds the swarm on your network - or offers to
     create one - saves your answers and starts. Next time ./swarmllm alone starts the same node again without asking ("./swarmllm setup" asks again). Stop it with Ctrl-C.
  3. Talk to the model through the node:  ./swarmllm ask "The swarm "      (or: ./swarmllm chat)
- 4. ./swarmllm version  says which build this is: the nodes of one swarm must run the SAME build (the swarm is bit-exact only among builds that do the same arithmetic).
+ 4. ./swarmllm version  says which build is running and which version of the arithmetic it computes. Every build of one version computes exactly the same bits, on any CPU: machines
+    with different processors (and the faster and slower builds in libexec/, which ./swarmllm picks for your CPU) take part in one swarm as equals. A swarm is bound to one version
+    of the arithmetic: the nodes of a swarm must run the same RELEASE (or one with the same "arithmetic: portable-N").
  5. README.md explains everything (the "Getting started" chapter is the one to read), docs/DESIGN.md is the design, models/demo is a small trained model to try.
 
 Nodes on other networks cannot find each other yet (no NAT traversal): see README.md, "Running on several machines".
 TXT
 mkdir -p "$HERE/dist"; (cd "$HERE/dist" && tar czf "$NAME.tar.gz" "$NAME" && (sha256sum "$NAME.tar.gz" 2>/dev/null || shasum -a 256 "$NAME.tar.gz") > "$NAME.tar.gz.sha256")
-echo "built $HERE/dist/$NAME.tar.gz ($(du -h "$HERE/dist/$NAME.tar.gz" | cut -f1)); $("$OUT/swarmllm" version)"
+echo "built $HERE/dist/$NAME.tar.gz ($(du -h "$HERE/dist/$NAME.tar.gz" | cut -f1)); $("$OUT/swarmllm" version | tr '\n' ' ')"
