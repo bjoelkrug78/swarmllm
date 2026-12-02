@@ -10,6 +10,7 @@
 #include "server.hpp"
 #include "checkpoint.hpp"
 #include "dtrain.hpp"
+#include "gateway.hpp"
 #include "grow.hpp"
 #include "train.hpp"
 #include "worker.hpp"
@@ -120,14 +121,15 @@ static void print_cluster(const Json& s) {
       printf("        model %s x%d replicas = %s stored = %.2f%% of the disk quota; usable model capacity %s\n", hs(nt.get("model_bytes").num()).c_str(), (int)s.get("replication").num(), hs(nt.get("model_stored_bytes").num()).c_str(),
              100 * nt.get("model_fill").num(), hs(nt.get("usable_model_bytes").num()).c_str());
     } }
-  printf("%-8s %-5s %-15s %-17s %-8s %-17s %6s %4s %-11s %s\n", "NODE", "STATE", "ADDRESS", "DISK used/quota", "FS free", "RAM used/quota", "RAMhit", "SESS", "THR load/hw", "SHARDS");
+  printf("%-8s %-5s %-15s %-17s %-8s %-18s %-17s %6s %4s %-11s %s\n", "NODE", "STATE", "ADDRESS", "DISK used/quota", "FS free", "WRITES 24h/budget", "RAM used/quota", "RAMhit", "SESS", "THR load/hw", "SHARDS");
   for (auto& n : s.get("nodes").a) {
     std::string sh; for (auto& x : n.get("shards").a) sh += (sh.empty() ? "" : ",") + x.s;
     auto pair = [](double used, double quota) { return hs(used) + "/" + (quota ? hs(quota) : std::string("inf")); };
     double hits = n.get("cache_hits").num(), miss = n.get("cache_misses").num(); char hr[16]; if (hits + miss > 0) snprintf(hr, 16, "%.0f%%", 100 * hits / (hits + miss)); else snprintf(hr, 16, "-");
     char cpu[32]; snprintf(cpu, 32, "%d %.1f/%d", (int)n.get("threads").num(), n.get("load1").num(), (int)n.get("hw_threads").num());
-    printf("%-8s %-5s %-15s %-17s %-8s %-17s %6s %4d %-11s %s\n", lab(n, "name").c_str(), n.get("state").s.substr(0, 5).c_str(), n.get("address").s.c_str(), pair(n.get("used_bytes").num(), n.get("quota_bytes").num()).c_str(),
-           hs(n.get("fs_free_bytes").num()).c_str(), pair(n.get("ram_weights_bytes").num() + n.get("ram_kv_bytes").num(), n.get("ram_quota_bytes").num()).c_str(), hr, (int)n.get("sessions").num(), cpu, sh.c_str());
+    const std::string wrp = pair(n.get("writes_24h_bytes").num(), n.get("write_budget_bytes").num());
+    printf("%-8s %-5s %-15s %-17s %-8s %-18s %-17s %6s %4d %-11s %s\n", lab(n, "name").c_str(), n.get("state").s.substr(0, 5).c_str(), n.get("address").s.c_str(), pair(n.get("used_bytes").num(), n.get("quota_bytes").num()).c_str(),
+           hs(n.get("fs_free_bytes").num()).c_str(), wrp.c_str(), pair(n.get("ram_weights_bytes").num() + n.get("ram_kv_bytes").num(), n.get("ram_quota_bytes").num()).c_str(), hr, (int)n.get("sessions").num(), cpu, sh.c_str());
   }
   { auto& tr = s.get("training"); if (!tr.is_null() && tr.get("step").num() > 0)
       printf("TRAINING %s: step %d/%d | loss %.3f | gnorm %.2f | lr %.5f | %.0f tok/s\n", tr.get("active").b ? "running" : "last run", (int)tr.get("step").num(), (int)tr.get("steps").num(), tr.get("loss").num(), tr.get("gnorm").num(), tr.get("lr").num(), tr.get("tok_s").num()); }
@@ -215,7 +217,7 @@ static bool other_leader_alive(const std::string& mdir, const std::string& swarm
 
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
-  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "grow" || A[0] == "gateway"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
       "  cluster-init --dir D --layers 8 --d 128 --replication 2 [--cluster-name swarm] | master --dir D --port 7000 --http 7080\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6]   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
@@ -225,6 +227,20 @@ int main(int argc, char** argv) {
       printf("master state created in %s: %zu params, %zu shards, R=%d\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2)); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
+    if (A[0] == "gateway") {   // swarmllm gateway [--master HOST:HTTP] [--swarm NAME] [--host 127.0.0.1] [--port 8080] [--allow-admin]: a stable address for the model
+      bool admin = false; for (auto& a : A) if (a == "--allow-admin") admin = true;
+      const std::string given = opt("--master", ""); std::string cur; std::mutex mu;
+      Gateway gw([&](bool refresh) -> std::string {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!cur.empty() && !refresh) return cur;
+        try { cur = resolve_http(given); } catch (std::exception&) { cur.clear(); }
+        return cur; }, admin);
+      const std::string host = opt("--host", "127.0.0.1"); const int port = (int)optd("--port", 8080);
+      std::thread t([&] { if (!gw.run(host, port)) { fprintf(stderr, "cannot listen on %s:%d\n", host.c_str(), port); exit(1); } }); t.detach();
+      for (int i = 0; i < 40 && gw.port() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      printf("gateway on http://%s:%d - forwards to the swarm's current leader (%s)%s\n", host.c_str(), gw.port(), given.empty() ? "found on the network" : given.c_str(), admin ? "; admin endpoints allowed" : "; /admin/ refused"); fflush(stdout);
+      for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+    }
     if (A[0] == "leader") {   // where is the leader of the swarm on this network?
       auto v = beacon::discover(3.5, false); if (v.empty()) { fprintf(stderr, "no swarm announced itself on this network\n"); return 1; }
       for (auto& i : v) printf("swarm '%s' (%s)  term %lu  API http://%s:%d  control %s:%d\n", i.name.c_str(), i.swarm_id.substr(0, 8).c_str(), i.term, i.http_host.c_str(), i.http_port, i.ctl_host.c_str(), i.ctl_port);
@@ -260,7 +276,9 @@ int main(int argc, char** argv) {
       if ((ram == 0 || ram > kRam) && !force) { fprintf(stderr, "worker RAM quota clamped to 1G (asked for %s; pass --force-quota to override)\n", opt("--ram", "unlimited").c_str()); ram = kRam; }
       const char* home = getenv("HOME");
       WorkerOpts wo; wo.name = opt("--name", ""); wo.host = opt("--host", ""); wo.advertise = opt("--advertise", ""); wo.port = (int)optd("--port", 0);
-      wo.ram_dir = opt("--ram-dir", ""); wo.ram_idle_s = (int)optd("--ram-idle", 600);
+      { const std::string wb = opt("--write-budget", "auto"); wo.write_budget = wb == "auto" ? -1 : (long long)parse_size(wb); }   // bytes per 24 h for deferrable writes; 0 = unlimited
+      wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--api-port") ? (int)optd("--api-port", 0) : -1; wo.api_host = opt("--api-host", "127.0.0.1");
+      for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
       wo.eligible = !nomaster;
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
@@ -281,7 +299,7 @@ int main(int argc, char** argv) {
     if (A[0] == "dtrain") {   // distributed training over the worker pipeline
       DTrainOpts o; o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
       o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);
-      o.snapshot_every = (int)optd("--snapshot-every", 100); for (auto& a : A) if (a == "--no-ram") o.ram = false;
+      o.snapshot_every = (int)optd("--snapshot-every", 100); o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) if (a == "--no-ram") o.ram = false;
       return DistTrainer(o).run();
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
@@ -289,6 +307,10 @@ int main(int argc, char** argv) {
       const bool has_addr = A[1].find(':') != std::string::npos; const size_t k = has_addr ? 2 : 1;   // "ctl status" finds the leader on the network by itself
       std::string what = A.size() > k ? A[k] : "status"; const std::string addr = resolve_http(has_addr ? A[1] : "");
       if (what == "replication") { printf("%s\n", http_call(addr, "POST", "/admin/replication", "{\"replication\":" + A[k + 1] + "}").c_str()); return 0; }
+      if (what == "grow") {   // swarmllm ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
+        const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
+        Json r = Json::parse(http_call(addr, "POST", "/admin/grow", body)); puts(r.get("message").s.c_str()); return r.get("ok").b ? 0 : 1;
+      }
       if (what == "watch") {   // live view: refresh every second (Ctrl-C to quit)
         for (;;) { Json w; try { w = Json::parse(http_call(addr, "GET", "/status")); } catch (std::exception& e) { printf("\033[H\033[2Jcannot reach %s: %s\n", addr.c_str(), e.what()); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }
           printf("\033[H\033[2J"); print_cluster(w); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); }
@@ -359,13 +381,15 @@ int main(int argc, char** argv) {
         if (s0 >= 0) { start = s0 + 1; printf("resumed from the checkpoint at step %d\n", s0); }
       }
       auto t0 = std::chrono::steady_clock::now(); std::vector<int> s(T + 1);
+      const int dp_groups = std::max(1, (int)optd("--dp-groups", 1));   // the canonical order of data-parallel training with this many groups (see dtrain --dp)
+      if (dp_groups > B) { fprintf(stderr, "--dp-groups %d needs a batch of at least that many sequences\n", dp_groups); return 1; }
       const int stop_after = (int)optd("--stop-after", 0);   // test hook: stop early WITHOUT a final checkpoint, like a crash
       for (int step = start; step <= steps; step++) {
         if (stop_after > 0 && step > stop_after) break;
         float lr = lr_at(step, steps, lr0);
         m.zero_grads(); double loss = 0;
         auto batch = sample_batch(data, ntr, T, B, seed, step);
-        for (int b = 0; b < B; b++) loss += m.fwd_bwd(batch[b].data(), T, 1.f / B);
+        loss = m.fwd_bwd_groups(batch, T, dp_groups);
         float gn = m.adam_step(lr);
         const bool last = step == steps;
         if (step % log_every == 0 || step == start || last) {

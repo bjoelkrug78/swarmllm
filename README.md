@@ -132,9 +132,9 @@ electable nodes stops repairing, in case it is the one that is cut off.
 
 What you notice: `ctl status` shows `term N` on the MASTER line; after a failover `swarmllm leader` shows where the API is now (the same port
 if the new leader's machine has it free, otherwise another one); starting the original `swarmllm master` again while a leader exists exits
-with a message instead of deposing it. Not covered yet: the trainer's commands are not fenced by term, clients are not redirected (the API
-address changes when the leader moves to another machine), and the swarm needs a majority of its electable workers alive for an election -
-with two workers both must be up. See [docs/DESIGN.md](docs/DESIGN.md#without-a-central-master---options-design-not-built).
+with a message instead of deposing it. The trainer's commands carry the term too, so a trainer that outlived a failover is refused by the workers and stops with a clear message
+(running the same command again resumes); clients that must not notice a failover use a [gateway](#a-stable-address-for-the-model-gateways). Not covered yet:
+the swarm needs a majority of its electable workers alive for an election - with two workers both must be up. See [docs/DESIGN.md](docs/DESIGN.md#without-a-central-master---options-design-not-built).
 
 ## Training
 There are two ways, and they give **the same result bit for bit** (the tests check this).
@@ -170,9 +170,17 @@ all or most workers changes nothing in the end). `--no-ram` commits every step t
 
 **What "distributed" means here.** The model is split across the workers: each one runs the forward and backward pass for the layers it holds
 and keeps their gradients and optimizer state, replicated on other workers. That is *model (pipeline) parallelism*: it is what lets a model
-larger than one machine be trained. It is **not a speed-up**. One trainer process drives each step, the batch and all activations pass through
-it, and the workers take turns (no micro-batch pipelining, no data parallelism across replicas), so a step is slower than on one machine.
-So far it has only been tested with all processes on one machine and a model of 183k parameters.
+larger than one machine be trained. Two options make the workers compute at the same time, and neither changes the result's exactness:
+- `--microbatches N` cuts the batch into N groups of sequences that flow through the hops one behind the other, so while hop 2 works on group 1, hop 1 already
+  works on group 2. Gradients are still summed on every worker in the order single-process training uses, so the weights are **bit-identical for any N**. The
+  update phase (norm, staging the new weights, commit) runs on the workers in parallel too.
+- `--dp G` is data parallelism across replicas: the batch is cut into G groups, each computed over its *own* replica of every shard (so it needs
+  `--replication >= G`), and the group gradients are added in group order. That sum order is a different (equally exact) computation from plain training, so
+  the weights differ from `--dp 1` in the last bits; `swarmllm train --dp-groups G` computes the same order on one machine, and the distributed result is
+  bit-identical to it (`tests/dp_demo.sh`).
+
+One trainer process still drives each step and relays every activation, and so far everything has been tested with all processes on one machine and models up
+to 4.9M parameters.
 
 `corpus.txt` is any text file (the model is byte-level: no tokenizer, 256 symbols) of at least 4 x (ctx+1) bytes. Notes:
 - The master keeps the model **out of service while it trains** (the dashboard badge says MAINTENANCE, API requests get HTTP 503) and brings it
@@ -181,8 +189,8 @@ So far it has only been tested with all processes on one machine and a model of 
   after a crash of the trainer or of the whole swarm. A worker that dies mid-step makes the trainer redo that step on the remaining workers.
 - Each worker needs room for the weights, the optimizer state (2x the weights) and, briefly, a staged copy of the next version. The optimizer
   state travels with the shard to every replica, so repairs and failover keep it.
-- It is slow compared with training on one machine (every step crosses the network several times), which does not matter for the goal of
-  scale and robustness. Progress is shown in `ctl status`, in `ctl watch` and in the dashboard (step, loss curve, gradient norm).
+- It is slower per step than training on one machine (every step crosses the network several times), which does not matter for the goal of
+  scale and robustness; micro-batches and data parallelism win part of that back (measured on one machine: see `docs/DESIGN.md`). Progress is shown in `ctl status`, in `ctl watch` and in the dashboard (step, loss curve, gradient norm).
 - `push` writes the new weights to every worker holding a copy as a new version while the master briefly refuses requests (HTTP 503); it resumes
   only when all shards are consistent. Weights survive restarts of the whole swarm. `swarmllm sum DIR` prints a fingerprint of a model's
   weights and `swarmllm diff DIR_A DIR_B` compares two models element by element.
@@ -192,8 +200,9 @@ A model can get bigger without starting over: `swarmllm grow SRC NEW_DIR --add-l
 more blocks (starting at layer 1) and a wider MLP that computes **exactly** what `SRC` computes: the new blocks start with zero output projections and
 the new MLP neurons start with zero outgoing weights, so they add exactly nothing until training moves them (`tests/test_growth.cpp` checks logits, KV
 cache path, loss and every old gradient bit for bit). Add `--ckpt DIR --out-ckpt DIR2` to grow a training checkpoint as well (weights, Adam moments, step);
-then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. Growing a running swarm is not built yet; see
-[docs/DESIGN.md](docs/DESIGN.md#growing-the-model-as-resources-arrive-design-not-built).
+then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. **A running swarm grows too**: `swarmllm ctl grow --add-layers 2 --ff 384` (optionally with the master's address, `--seed S`) appends blocks and widens the MLP
+while the swarm stays up (it is out of service for a moment). The grown swarm answers exactly as before, its replicas are repaired automatically, and training
+continues from where it was (`tests/swarmgrow_demo.sh`). Details and limits: [docs/DESIGN.md](docs/DESIGN.md#growing-the-model-as-resources-arrive-design-not-built).
 
 ## Using the API
 The master's HTTP port serves an Anthropic-compatible and an OpenAI-compatible API (the model is a base model: messages are
@@ -243,25 +252,42 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 |---|---|
 | `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--cluster-name swarm`. Writes the master's state. The model dimensions are fixed here. `--heads` must divide `--d`. |
 | `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
+| `gateway` | `--port 8080` `--host 127.0.0.1` `--master HOST:HTTP` `--swarm NAME` `--allow-admin` - a stable address that forwards to the current leader |
 | `leader` | print the swarm(s) announcing themselves on this network: name, term, API and control address |
-| `worker` | `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `worker` | `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
 | `ctl HOST:HTTP` | `status` `watch` `health` `replication N` |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
-| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` - train across the swarm; run again to resume |
+| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` `--microbatches 1` `--dp 1` - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
-| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
+| `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--dp-groups 1` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
 | `grow SRC NEW` | `--add-layers N` `--at POS` `--ff NEW_FF` `--ckpt DIR` `--out-ckpt DIR` `--seed 1` - a bigger model that computes the same function (see Growing a model) |
+| `ctl ... grow` | `--add-layers N` `--ff NEW_FF` `--seed 1` - grow the running swarm (see Growing a model) |
 | `sample DIR` | `--prompt "The "` `--n 200` `--temp 0.8` |
 | `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
 | `status DIR` | show a local model directory |
 | `sum DIR` / `diff A B` | fingerprint of a model's weights / element-by-element comparison of two models |
 
 ## Quotas
-Every worker has two budgets: **disk** (`--disk`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
+Every worker has two budgets, plus a guard for its flash storage. The budgets are: **disk** (`--disk`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
 split dynamically - KV may use at most `--kv-max` of it). The defaults (8 GB disk, 1 GB RAM) are deliberately small *caps*: a bigger value
 is clamped to the cap with a warning unless you add `--force-quota`. A worker never stores or caches more than its quotas; the master
 only places shards where they fit. The model needs `size x replication` bytes of total quota, shared across the workers.
+
+**Write budget** (`--write-budget SIZE|auto|0`, default auto): training can write a lot, and flash storage wears out. Every worker counts the bytes it writes
+to its data directory over a rolling 24 hours (kept across restarts) and refuses *deferrable* writes - the periodic training snapshots - once the budget is
+used up; the trainer then snapshots less often (up to 8x) and relaxes again afterwards, and the result does not change. *Essential* writes (repairing a
+replica, the final snapshot, restoring after a reboot, growth) always happen and are counted, because losing data to save wear is the worse trade. `auto`
+looks at the media type of the data directory (`/sys/dev/block/.../queue/rotational`): 50 GB per day on an SSD or when unknown, 500 GB on a hard disk; `0`
+means unlimited. `ctl status` shows `WRITES 24h/budget` per worker (`tests/budget_demo.sh`).
+
+## A stable address for the model: gateways
+The leader can move to another machine, so its API address can change. A **gateway** keeps one address: `swarmllm gateway --port 8080` (finds the swarm on the
+network, or `--master HOST:HTTP`) forwards every connection to the current leader, streaming included, and a new connection after a failover simply reaches
+the new leader. Point a client at it, for example Claude Code with `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`. A gateway refuses `/admin/` (HTTP 403) unless
+started with `--allow-admin`, because it is meant to be the public address of the *model*. Any worker can also be one: `swarmllm worker ... --api-port 8080`
+(`--api-host 0.0.0.0` to reach it from other machines, `--api-admin` to allow `/admin/`); it follows the leader the worker already tracks. There is still no
+authentication; see [Security](#security).
 
 ## Tests
 `build/test_basic`, `build/test_model`, `build/test_kernels` and `build/test_growth` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
@@ -272,9 +298,13 @@ run them next to a real swarm on the same ports):
 
 | script | what it checks |
 |---|---|
-| `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
+| `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a gateway keeps its address across the failover; a worker refuses a stale-term command; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
+| `tests/microbatch_demo.sh` | micro-batch pipelining: weights bit-identical for 1, 2, 4 micro-batches and to single-process training; faster |
+| `tests/dp_demo.sh` | data parallelism (`--dp 2`): bit-identical to single-process `train --dp-groups 2`; refused without enough replicas; faster |
+| `tests/budget_demo.sh` | the write budget: snapshots are deferred when a worker's budget is used up, the trainer backs off, the result stays bit-identical, the count survives a restart |
 | `tests/ramstate_demo.sh` | RAM-resident training state: far fewer bytes written to disk than per-step commits, and a reboot of every worker (or of most of them) still ends with weights identical to single-process training |
 | `tests/join_demo.sh` | workers started with only `--master` and quotas: random IDs, free ports, identity survives a restart, a shared data directory is refused |
+| `tests/swarmgrow_demo.sh` | grow a running swarm (2 blocks, wider MLP): identical answers, replicas repaired, training continues and ends bit-identical to the same operations on one machine |
 | `tests/growth_demo.sh` | grow a model and its checkpoint: identical generation, the grown run resumes and its next loss is bit-for-bit the old model's, it keeps training; the source is untouched |
 | `tests/determinism_demo.sh` | training at 1, 3 and 16 threads gives identical weights (and fails on a crash or an untouched model) |
 | `tests/resume_demo.sh` | a training run killed between checkpoints resumes and ends with identical weights; damaged / mismatching checkpoints are refused |

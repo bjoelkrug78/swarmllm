@@ -55,12 +55,18 @@ data and seed.
 
 Scope of the claim. What is distributed is the *model and its state*: layers, gradients and optimizer state live on different nodes, are
 computed where they live, and are replicated. That is model (pipeline) parallelism and is what allows training a model larger than one
-machine. What is not: the *work is not parallel* (a step visits the hops one after another, so only one worker computes at a time, and
-steps are about 10x slower than on one machine); there is *no data parallelism* (replicas exist for redundancy, not throughput); the trainer
-is a *central coordinator* that holds the data, samples the batch and relays every activation between the workers; and it has only been run
-with all processes on one machine, on a 183k-parameter model. Making the claim stronger means: running it on real machines, micro-batch
-pipelining so the workers overlap, data parallelism across replicas, worker-to-worker activation transfer, and a model that does not fit one
-machine. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
+machine. Throughput: a step used to visit the hops one after another, so one worker computed at a time. Now **micro-batch pipelining** (`--microbatches N`)
+cuts the batch into groups of sequences that enter each hop in order, one behind the other, so the hops overlap; every worker still sums its gradients over
+sequences in the single-process order (forward passes are stateless and each hop's backward calls pass through a per-hop turnstile), so the weights are
+bit-identical for any N. **Data parallelism** (`--dp G`) gives each of G groups of sequences its own route over *different* replicas of every shard; their
+partial gradients are added in group order (`TGRADGET` / `TGRADADD`). That order is the canonical definition of data-parallel training and
+`swarmllm train --dp-groups G` computes it on one machine, so the distributed result stays bit-identical to a single-process reference (a different sum
+order than plain training, hence different last bits from `--dp 1`). The norm, stage and commit phases run on all workers at once (stage calls must not hold
+a worker's training lock while they send to replicas: two primaries that replicate each other's shards would deadlock). What remains: the trainer is a
+*central coordinator* that holds the data, samples the batch and relays every activation (worker-to-worker transfer would remove that hop), every step ships
+each shard's complete new state - weights plus both Adam moments, 3x the weights - to every replica (shipping the gradient, 1x, and letting replicas run the
+same deterministic update would cut that to a third), and everything has been run with all processes on one machine on models up to 4.9M parameters. Making
+the claim stronger still means running it on real machines and a model that does not fit one machine. A step that fails is redone and gives the same result. (Tested: `tests/dtrain_demo.sh`.)
 
 One optimizer step:
 1. The trainer samples the batch as a pure function of (seed, step), so any step can be repeated or resumed.
@@ -115,6 +121,13 @@ Simulation on one shared 144-core machine; absolute numbers are not representati
   transposed operand copies in the GEMM wrappers 22%, scalar GELU a third of the forward+backward elementwise time, fresh multi-MB
   activation allocations that page-fault and serialise the pool, then Adam / RMSNorm / residuals on one thread. Single-thread speed is 1,890
   tok/s, so 16 threads give 5.7x. What is left per step is mostly GEMM time (about 35% at ~40% of peak) and attention (about 20%).
+- Distributed training speed (the same 4.9M-parameter model, d=256, 6 layers, ctx 64; 4 workers, R = 2, all on this one machine, 4 threads each). A step of
+  a batch of 8 took ~570 ms (876 tok/s) while every phase visited the workers one after another. Running the update phases (norm, staging with replication,
+  commit) on all workers at once: 1,531 tok/s. Micro-batch pipelining on top (4 micro-batches entering each hop in order): ~1,680 tok/s at batch 8 and ~3,300
+  tok/s at batch 32, where the fixed update phase (about 90-180 ms) is amortized; forward+backward alone got ~1.5x faster. Data parallelism needs workers beyond
+  what one pipeline already keeps busy: with 4 workers two groups gave +10% at batch 32, with 8 workers they raised ~4,000 to ~5,300 tok/s (1.33x). The update
+  phase, which ships each shard's complete new state (3x the weights) to every replica, is now the largest fixed cost of a step. All results are bit-identical to
+  single-process training (`tests/microbatch_demo.sh`, `tests/dp_demo.sh`). Single-machine numbers: real machines add network latency and bandwidth.
 - Killing a worker in the middle of a 3,000-token generation gives byte-identical output (one recovery).
 - `push`: the cluster answers exactly like the trained local model, also after killing a worker and after a full restart.
 - Dynamic RAM split (100 MB quota, 12-layer d=512): weight capacity 87.5 MB idle (a fixed 3/4 split would give 62.5), 37.7 MB with 24
@@ -241,8 +254,10 @@ seeing a higher term, and no two leaders may ever both accept a write (fencing b
 - **Discovery**: the leader multicasts/broadcasts `SWARMLLM1 <swarm id> <name> <term> <control> <http>` every 2 s. A worker without `--master`
   joins the swarm it hears (only its recorded swarm if its directory has one); `ctl`, `push`, `pull`, `dtrain` and `swarmllm leader` use it too.
   Swarms are told apart by a random swarm ID made at `cluster-init`.
-- **Not yet**: trainer commands (`TSTAGE`/`TCOMMIT`) are not fenced by term; clients are not redirected (option B, gateways, would remove the
-  changing API address); a majority of the electable workers must be alive for an election; no authentication (anyone on the network may join);
+- **Built since**: trainer commands carry the term (a trainer that outlived a failover is refused and stops with a message; running it again resumes), and
+  **gateways** (option B): `swarmllm gateway` and `worker --api-port` forward every connection to the current leader at the TCP level (streaming works, `/admin/`
+  is refused by default), so clients keep one address across failovers (`tests/election_demo.sh`).
+- **Not yet**: a trainer that survives a failover without being restarted (it would have to find the new leader and refresh its term); a majority of the electable workers must be alive for an election; no authentication (anyone on the network may join);
   the beacon stays in one network segment (internet: join link, seeds, relays are option E's other half); the durable state's `seq` increments
   on every save, including version bumps while training, which is more replication traffic than needed (versions are soft state and could be
   left out of it).
@@ -291,14 +306,14 @@ Overwriting weights over and over wears SSDs, so the working state of training b
     of four workers (kill -9 and delete the RAM directory) both end with weights bit-identical to single-process training.
   - Costs and limits: the working set in RAM is about 6W per shard replica (live plus the staged update), so the trainable model size is bounded by the
     training nodes' RAM (at most 60% of a worker's `--ram` quota is used for it); while snapshotting the disk needs room for the baseline and two sets
-    (about 9W); a total loss of RAM costs up to one snapshot interval of recomputation; Linux (tmpfs) only. **Not built**: the daily write budget below.
+    (about 9W); a total loss of RAM costs up to one snapshot interval of recomputation; Linux (tmpfs) only. **Also built**: the write budget below.
 - **Design: disk for resting state, RAM for working state.**
   1. A *train* replica keeps weights, gradients, Adam state and activations in RAM; a step commit is an in-memory version change.
   2. Durability comes from **RAM replication** (R_train >= 2 on different machines) plus **periodic consistent snapshots**: after a committed
      step the trainer asks every worker to write its bundle for step S next to the live one, and only when every shard has acknowledged does it
      tell them to activate it - the staged-commit protocol that exists today, run every N steps (or T minutes) instead of every step. One machine
      failing loses nothing (its peer's RAM has the state); everything failing at once loses the steps since the last snapshot.
-  3. **A write budget as a fourth quota** next to threads, RAM and disk: each worker counts the bytes it writes per day and defers snapshots
+  3. **A write budget as a fourth quota** (built: `--write-budget`, `tests/budget_demo.sh`; the text below is the design, what is built follows it) next to threads, RAM and disk: each worker counts the bytes it writes per day and defers snapshots
      beyond its budget. The default comes from the media type (`/sys/block/<dev>/queue/rotational`): conservative on an SSD (for example 50 GB/day,
      under 3% a year of a 600 TBW consumer drive), generous on a hard disk. It is shown in the status. "Never wear out my SSD" is then a default,
      not something a volunteer has to configure.
@@ -307,6 +322,12 @@ Overwriting weights over and over wears SSDs, so the working state of training b
      replicas, which are written once per published epoch. The write budget also bounds how fast serving can follow training: refreshing a 500 GB
      share every hour would be 12 TB/day, so on an SSD node the publish interval is at least (share size / budget) - hard-disk nodes suit the big,
      rarely refreshed shards.
+- **Built (the write budget)**: every worker counts the bytes it writes to its data directory in hourly buckets over a rolling 24 hours, persisted in
+  `<dir>/writes.txt` (so a restart does not reset it). Deferrable writes (the periodic snapshots) are refused once the budget is reached; essential ones
+  (repair copies, init, the final snapshot, restore, settling idle RAM state, growth) always happen and are counted. The default comes from the media type
+  of the data directory (SSD or unknown 50 GB/day, HDD 500 GB/day, `0` = unlimited). The trainer reacts to a deferral by doubling its snapshot interval (up to
+  8x) and halving it back after successes. Reported in the heartbeat and shown by `ctl status` and `/status` (`writes_24h_bytes`, `write_budget_bytes`).
+  Not built: counting writes of other programs, and per-day budgets that follow a wear indicator (SMART) instead of a fixed number.
 - Never written to disk, today or later: activations, gradients, KV caches. Other levers: larger batches (fewer optimizer steps per token),
   8-bit or bf16 optimizer moments, adapter-only fine-tuning (only megabytes change).
 
@@ -332,10 +353,20 @@ wider MLP (`--ff NEW`), for a model directory and, with `--ckpt`, for a training
 source is never touched. The tests check that for every case the logits (full forward and KV-cache path), the loss and the gradient of every old
 parameter are **bit-identical**, that the new blocks' output projections receive gradient at the first step while the weights behind them have exactly
 zero gradient until those move, that Adam's moments are carried over, and end to end that a grown run resumes from its grown checkpoint and its loss at
-the next step is bit-for-bit the old model's. Not built yet: growing a **running swarm** (append blocks as new shards created with zero output
-projections at the common version, which needs `INIT` to take a version and a zero-projection flag and a master/trainer that accept a changed
-configuration; MLP growth in a swarm rewrites every layer shard and needs the maintenance gate until published epochs exist), the growth
-policy, and experts.
+the next step is bit-for-bit the old model's.
+
+**Built for a running swarm** (`swarmllm ctl grow --add-layers N --ff NEW`, `Master::grow`, `tests/swarmgrow_demo.sh`): blocks are appended on top as new
+shards created by the ordinary `INIT`, which now carries a version, a zero-projection flag and the optimizer step (so the new blocks have zero Adam
+moments at the swarm's step and the trainer sees a consistent model); a wider MLP rewrites every block shard. The model is out of service (503) while it
+runs. One fresh copy of each existing shard is prepared next to the live one (`GROWSTAGE`: grown weights and moments in `*.grow` files), and only when ALL
+are ready are they committed (`GROWCOMMIT`, idempotent), so a failure before that changes nothing (`GROWABORT`). Every shard goes up one version (emb and
+head only get the new number), the other replicas fall one version behind and the ordinary reconciler repairs them with `FETCH`: the same machinery that
+repairs a worker that was away. The master's configuration and the grown-block flags are part of the replicated state, so an elected successor
+continues correctly. Workers refuse to compute with a shard whose shape does not match the model (a replica that has not been repaired yet). The
+test trains 10 steps on live workers, grows the swarm, and checks that it answers exactly as before, that every shard has its replicas again, and that
+after 5 more steps the weights are **bit-identical** to the same operations on one machine (train, grow model and checkpoint, train on). Limits: blocks
+can only be appended on top (shard names encode the position; inserting in the middle would need renamed shards), growth needs a finished training run (the
+RAM state must have been settled), and a leader change or a worker crash in the middle of the commit phase needs the command run again.
 
 Properties that make this fit the swarm:
 - Depth, MLP and head growth are function-preserving **per layer**, so an old and a new version of a layer give identical outputs and growth can
@@ -421,11 +452,14 @@ time that is its share of what the whole swarm can serve. (Called a *budget* her
 6. **Training** at scale: built for the small model (see above). It writes 3W per shard and replica on every step (see "Write endurance"). Missing: data parallelism across replicas, asynchronous or stale-tolerant variants for slow links, a sharded optimizer, activation storage for large batches, checkpoints to cold storage, and speed.
 
 ## Roadmap
-1. Make distributed training scale: data parallelism across replicas, fewer round trips per step (micro-batch pipelining, worker-to-worker activations), asynchronous variants for slow links, checkpoints.
-2. Train and serve at the same time (published epochs, separate replica pools); RAM-resident training state with periodic snapshots and a write budget (before any large model is trained across workers).
-3. Volunteer workers: one-line join and random persistent identity are built; next: LAN beacon, zero-argument start, outbound-only connections, a portable binary with CPU dispatch.
-4. No fixed master (elected leader, gateways anywhere), then scale-out control plane, failure domains, rebalancing, checksums.
-5. Growth: function-preserving depth / MLP / head growth (bit-exact), then sub-layer sharding and sparse (MoE) models for capacity-only growth.
-6. Privileges (using the model open to all contributing nodes; training, pushing and administration need an owner credential), a fair-use budget per node, then security and WAN transport; dedicated-hardware workers.
+Built so far (each with a test): vectorized training kernels, resumable training, distributed training with RAM-resident state, snapshots and a write budget,
+micro-batch pipelining and data parallelism, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
+running swarm. Next, roughly in the order they pay off:
+1. Distributed training that scales further: ship the gradient (1x) instead of the full new state (3x) to replicas, worker-to-worker activation transfer so the trainer is not a relay, a trainer that survives a failover without being restarted, asynchronous variants for slow links.
+2. Train and serve at the same time (published epochs, separate replica pools); then the fair-use budget per node with its training reserve.
+3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
+4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.
+5. Growth beyond depth and MLP width: blocks inserted in the middle (shard names must stop encoding position), then sparse (MoE) models and sub-layer sharding for capacity-only growth.
+6. Privileges (using the model open to all contributing nodes; training, pushing and administration need an owner credential), security and WAN transport; dedicated-hardware workers.
 
 The file signature inside weight files still reads "TINYLLM1" (the project's original name) so existing files stay readable.

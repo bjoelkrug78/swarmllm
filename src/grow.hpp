@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "model.hpp"
+#include "shards.hpp"
 
 namespace swarm {
 
@@ -19,6 +20,27 @@ struct GrowSpec { int add_layers = 0; int at = -1; int new_ff = 0; };   // at: i
 using TensorMap = std::map<std::string, std::vector<float>>;           // tensors by name
 
 inline Config grown_config(const Config& c, const GrowSpec& g) { Config n = c; n.layers += g.add_layers; if (g.new_ff > 0) n.ff = g.new_ff; return n; }
+
+// One tensor of a block that already existed, in the model grown to nc.ff (`name` = its name there, `ov` = the old tensor).
+inline std::vector<float> grow_block_tensor(const Config& oc, const Config& nc, const std::string& name, const std::string& part, const std::vector<float>& ov, bool weights, uint64_t seed) {
+  if (nc.ff == oc.ff || (part != "w1" && part != "w2")) return ov;
+  std::vector<float> v((size_t)nc.d * nc.ff, 0.f);
+  if (part == "w1") {   // [d, ff]: extra columns, random for weights, zero for moments
+    if (weights) init_tensor(nc, name, v.data(), v.size(), seed);
+    for (int r = 0; r < oc.d; r++) std::copy(ov.begin() + (size_t)r * oc.ff, ov.begin() + (size_t)(r + 1) * oc.ff, v.begin() + (size_t)r * nc.ff);
+  } else std::copy(ov.begin(), ov.end(), v.begin());   // w2 [ff, d]: extra rows at the end stay zero
+  return v;
+}
+// One tensor of a NEW block: wo and w2 zero (so the block adds nothing to the residual stream), norm gains 1, wqkv and w1 random; moments zero.
+inline std::vector<float> new_block_tensor(const Config& nc, const std::string& name, const std::string& part, size_t n, bool weights, uint64_t seed) {
+  std::vector<float> v(n, 0.f); if (weights && part != "wo" && part != "w2") init_tensor(nc, name, v.data(), n, seed); return v;
+}
+// The tensors of ONE block shard ("l3") grown to nc.ff, from the shard's old tensors by name.
+inline TensorMap grow_shard_tensors(const Config& oc, const Config& nc, const std::string& shard, const TensorMap& old, bool weights, uint64_t seed) {
+  TensorMap out;
+  for (auto& sp : shard_specs(nc, shard)) out[sp.name] = grow_block_tensor(oc, nc, sp.name, sp.name.substr(sp.name.find('.') + 1), old.at(sp.name), weights, seed);
+  return out;
+}
 
 // The tensors of the grown model. weights = true: new parameters get their initial values; false (Adam moments): new entries are zero.
 inline TensorMap grow_tensors(const Config& oc, const GrowSpec& g, const TensorMap& old, bool weights, uint64_t seed) {
@@ -28,21 +50,16 @@ inline TensorMap grow_tensors(const Config& oc, const GrowSpec& g, const TensorM
   const Config nc = grown_config(oc, g);
   TensorMap out;
   for (auto& s : model_specs(nc)) {
-    const size_t n = spec_numel(s); std::vector<float> v(n, 0.f); const std::string& name = s.name;
+    const size_t n = spec_numel(s); const std::string& name = s.name;
     if (name[0] == 'l' && isdigit((unsigned char)name[1])) {
       const int li = atoi(name.c_str() + 1); const std::string part = name.substr(name.find('.') + 1);
-      if (li >= at && li < at + add) {   // a new block: wo and w2 stay zero, so it adds nothing to the residual stream
-        if (weights && part != "wo" && part != "w2") init_tensor(nc, name, v.data(), n, seed);
-      } else {
+      if (li >= at && li < at + add) out[name] = new_block_tensor(nc, name, part, n, weights, seed);
+      else {
         const int oi = li < at ? li : li - add; const std::vector<float>& ov = old.at(lname(oi, part.c_str()));
-        if (nc.ff == oc.ff || (part != "w1" && part != "w2")) { if (ov.size() != n) throw std::runtime_error("tensor " + name + " has an unexpected size"); v = ov; }
-        else if (part == "w1") {   // [d, ff]: extra columns
-          if (weights) init_tensor(nc, name, v.data(), n, seed);
-          for (int r = 0; r < oc.d; r++) std::copy(ov.begin() + (size_t)r * oc.ff, ov.begin() + (size_t)(r + 1) * oc.ff, v.begin() + (size_t)r * nc.ff);
-        } else std::copy(ov.begin(), ov.end(), v.begin());   // w2 [ff, d]: extra rows at the end stay zero
+        out[name] = grow_block_tensor(oc, nc, name, part, ov, weights, seed);
+        if (out[name].size() != n) throw std::runtime_error("tensor " + name + " has an unexpected size");
       }
-    } else v = old.at(name);
-    out[name] = std::move(v);
+    } else out[name] = old.at(name);
   }
   return out;
 }

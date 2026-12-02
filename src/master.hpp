@@ -32,8 +32,8 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards;
-              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; };  // tiers: reported by heartbeat
-  struct Sh { bool created = false; long version = 0; };
+              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; };  // tiers: reported by heartbeat
+  struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; };  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
@@ -114,7 +114,8 @@ class Master {
       f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\nname " << name_ << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << "\n";   // who to ask after a restart
-      for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n"; }
+      for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
+      for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
     std::filesystem::rename(tmp, dir_ + "/master.txt");
     { std::ifstream f(dir_ + "/master.txt"); state_blob_.assign(std::istreambuf_iterator<char>(f), {}); }   // what followers replicate
   }
@@ -126,6 +127,7 @@ class Master {
       else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") f >> name_;
       else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
       else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; }
+      else if (k == "grown") { std::string n; uint64_t gs = 0; long os = -1; f >> n >> gs >> os; Sh& g = sh[n]; g.zero = true; g.gseed = gs; g.ostep = os; }
       else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
     }
     if (swarm_id_.empty()) swarm_id_ = net::random_id();
@@ -135,8 +137,8 @@ class Master {
   void handle_ctl(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 3000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
-    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig;
+    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud;
     if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
       if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
       net::send_msg(c, "OK ignored"); return;
@@ -153,7 +155,7 @@ class Master {
         static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", net::disp(name).c_str(), host.c_str(), port, who.c_str()); last = now(); }
         net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
       }
-      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.shards.clear();
+      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.shards.clear();
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -212,16 +214,18 @@ class Master {
       quorum_ = q; }
     if (!quorum_) acts.clear();
     for (auto& a : acts) {
-      Node tn, sn; { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source]; }
+      Node tn, sn; std::string grown; uint64_t seed_used = sd;
+      { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source];
+        const Sh& g = sh[a.shard]; if (a.kind == "INIT" && g.zero) { seed_used = g.gseed; grown = " " + std::to_string(g.version) + " zero " + std::to_string(g.ostep); } }
       net::Reply r;
       if (a.kind == "INIT")
-        r = rpcm(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(sd) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff), nullptr, 1000, 60000);
+        r = rpcm(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(seed_used) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff) + grown, nullptr, 1000, 60000);
       else if (a.kind == "FETCH") r = rpcm(tn.host, tn.port, "FETCH " + a.shard + " " + sn.host + " " + std::to_string(sn.port), nullptr, 1000, 180000);
       else r = rpcm(tn.host, tn.port, "DROP " + a.shard);
       std::lock_guard<std::mutex> lk(mu_);
       if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), r.line.c_str()); continue; }
       if (a.kind == "DROP") { nodes[a.target].shards.erase(a.shard); log("DROP %s from %s (surplus)", a.shard.c_str(), a.target.c_str()); }
-      else { long v = a.kind == "INIT" ? 0 : atol(r.line.c_str() + 2); nodes[a.target].shards[a.shard] = v; if (a.kind == "INIT") { sh[a.shard].created = true; dirty_ = true; }
+      else { long v = atol(r.line.c_str() + 2); nodes[a.target].shards[a.shard] = v; if (a.kind == "INIT") { sh[a.shard].created = true; sh[a.shard].zero = false; dirty_ = true; }
              log("%s %s -> %s%s%s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), a.source.empty() ? "" : " from ", a.source.c_str()); }
     }
     std::lock_guard<std::mutex> lk(mu_); if (dirty_) { save(); dirty_ = false; }
@@ -295,6 +299,53 @@ class Master {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     msg = "timed out waiting for node heartbeats"; return false;
+  }
+  // Grow the model while the swarm runs (docs/DESIGN.md, "Growing the model"). The grown model computes exactly what the old one did, so answers do not
+  // change. Blocks are appended on top: new shards, created by the ordinary INIT with zero output projections at the new version. A wider MLP rewrites
+  // every block shard. One fresh copy of each existing shard is prepared (GROWSTAGE) and only when ALL are ready are they committed, so a failure
+  // before that changes nothing; every shard goes up one version (the other replicas fall behind and are repaired by the usual FETCH). The model is out
+  // of service (503) meanwhile. Not covered: a leader change or a worker crash in the middle of the commit phase (run it again).
+  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg) {
+    if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + std::to_string(cfg.ff) + ")"; return false; }
+    if (new_ff == cfg.ff) new_ff = 0;
+    if (maintenance_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
+    if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
+    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff;
+    if (!consistent(msg)) return false;
+    { std::string m2; set_maintenance(true, m2); }
+    long V = 0; std::vector<std::pair<std::string, Node>> holders; std::string why;
+    { std::lock_guard<std::mutex> lk(mu_);
+      for (auto& shard : shard_names(oc)) {
+        V = sh[shard].version; Node* best = nullptr;
+        for (auto& [nm, n] : nodes) if (alive(n) && fresh_on(n, shard) && (!best || n.shards.size() < best->shards.size())) best = &n;
+        if (!best) { why = "shard " + shard + " has no live fresh copy"; break; }
+        holders.push_back({shard, *best});
+      } }
+    auto fail = [&](const std::string& m) { msg = m; maintenance_ = false; log("GROW failed: %s", m.c_str()); return false; };
+    if (!why.empty()) return fail(why);
+    const long newver = V + 1; long ostep = -1; std::vector<std::pair<std::string, Node>> staged;
+    const std::string cfgs = std::to_string(oc.vocab) + " " + std::to_string(oc.d) + " " + std::to_string(oc.layers) + " " + std::to_string(oc.heads) + " " + std::to_string(oc.ctx) + " " + std::to_string(oc.ff) + " " +
+                             std::to_string(nc.vocab) + " " + std::to_string(nc.d) + " " + std::to_string(nc.layers) + " " + std::to_string(nc.heads) + " " + std::to_string(nc.ctx) + " " + std::to_string(nc.ff);
+    for (auto& [shard, n] : holders) {   // phase 1: prepare everywhere
+      auto r = rpcm(n.host, n.port, "GROWSTAGE " + shard + " " + std::to_string(newver) + " " + std::to_string(gseed) + " " + cfgs, nullptr, 2000, 300000);
+      if (!r.ok) { for (auto& [s2, n2] : staged) rpcm(n2.host, n2.port, "GROWABORT " + s2); return fail("preparing " + shard + " failed: " + r.line); }
+      staged.push_back({shard, n}); ostep = std::max(ostep, atol(r.line.c_str() + 2));
+    }
+    for (auto& [shard, n] : staged) {   // phase 2: commit (idempotent, retried)
+      bool ok = false; std::string last;
+      for (int i = 0; i < 5 && !ok; i++) { auto r = rpcm(n.host, n.port, "GROWCOMMIT " + shard + " " + std::to_string(newver), nullptr, 2000, 300000); ok = r.ok; last = r.line; if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+      if (!ok) { msg = "growth is incomplete: committing " + shard + " failed (" + last + "); the model stays out of service, run the same command again"; log("GROW incomplete: %s", msg.c_str()); return false; }
+    }
+    { std::lock_guard<std::mutex> lk(mu_);   // the new model: configuration, one version up everywhere, the new blocks to be created
+      cfg = nc;
+      for (auto& [shard, n] : staged) { sh[shard].version = newver; nodes[n.name].shards[shard] = newver; }
+      for (int l = oc.layers; l < nc.layers; l++) { Sh& g = sh["l" + std::to_string(l)]; g.created = false; g.version = newver; g.zero = true; g.gseed = gseed; g.ostep = ostep; }
+      save(); }
+    log("GROW: %d new block(s), ff %d -> %d, every shard now at version %ld (optimizer step %ld)", add_layers, oc.ff, nc.ff, newver, ostep);
+    for (int i = 0; i < 300; i++) { std::string m2; if (consistent(m2)) break; std::this_thread::sleep_for(std::chrono::milliseconds(200)); }   // the reconciler creates the new blocks
+    if (!set_maintenance(false, msg)) { msg = "grown, but the model is not back in service yet: " + msg; return false; }
+    msg = "grown to " + std::to_string(nc.layers) + " layers, ff " + std::to_string(nc.ff) + "; every shard at version " + std::to_string(newver) + " (replicas are being repaired)";
+    return true;
   }
   void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
 
@@ -454,7 +505,7 @@ class Master {
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
           .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
           .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
-          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("sessions", n.sessions));
+          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget));
     }
     for (auto& shard : shard_names(cfg)) {
       Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);
@@ -532,6 +583,11 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/maintenance") {
       try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_maintenance(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
+      return true;
+    }
+    if (method == "POST" && path == "/admin/grow") {
+      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }

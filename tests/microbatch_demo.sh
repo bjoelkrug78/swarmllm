@@ -1,0 +1,36 @@
+#!/bin/bash
+# Micro-batch pipelining: the batch is cut into groups of sequences that flow through the hops one behind the other, so more than one worker computes at a time.
+# The result must not depend on the number of groups: weights bit-identical for 1, 2 and 4 micro-batches and to single-process training. Then the speed on a
+# model large enough for computing to dominate the cost of a call (all workers share this one machine, so the gain is limited by its cores).
+export SWARMLLM_BEACON=off
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_microbatch}; M=127.0.0.1:7080
+fail=0; PIDS=""; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
+wipe_ram() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $PIDS 2>/dev/null; wipe_ram' EXIT
+cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
+cluster() {  # name dims...  : 4 workers, R=2
+  local n=$1; shift; kill $PIDS 2>/dev/null; sleep 1.2; PIDS=""; wipe_ram
+  $T cluster-init --dir $D/$n/master "$@" --replication 2 --seed 1 > /dev/null
+  $T master --dir $D/$n/master --port 7000 --http 7080 > $D/$n.master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
+  for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$n/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 4 > $D/$n.w0$i.log 2>&1 & PIDS="$PIDS $!"; done
+  for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1
+}
+run() {  # name microbatches steps batch : trains, prints "fingerprint tok/s"
+  $T dtrain --master $M --data $D/corpus.txt --steps $3 --batch $4 --lr 3e-3 --log-every 1 --microbatches $2 > $D/$1.log 2>&1 || { echo "FAILED $(tail -1 $D/$1.log)"; return; }
+  rm -rf $D/$1.pulled; $T pull $D/$1.pulled --master $M > /dev/null 2>&1; echo "$(fp $D/$1.pulled) $(grep -E '^step' $D/$1.log | tail -1 | awk '{print $(NF-1)}')"
+}
+
+echo "== correctness: small model, 40 steps, batch 8"
+S="--d 64 --heads 4 --layers 3 --ctx 32"
+$T init $D/ref --nodes 1 $S --seed 1 > /dev/null; $T train $D/ref --data $D/corpus.txt --steps 40 --batch 8 --lr 3e-3 --log-every 100 > /dev/null 2>&1; REF=$(fp $D/ref); echo "  single-process: $REF"
+for mb in 1 2 4; do cluster c$mb $S || { bad "cluster did not start"; continue; }; r=($(run c$mb $mb 40 8)); [ "${r[0]}" = "$REF" ] && ok "$mb micro-batch(es): weights IDENTICAL to single-process training (${r[0]})" || bad "$mb micro-batch(es): ${r[0]} differs from $REF"; done
+
+echo; echo "== speed: d=256, 6 layers, ctx 64, batch 16 (4.9M parameters), 6 steps (a step also has a fixed update phase; the larger the batch, the more the overlap shows)"
+B="--d 256 --heads 8 --layers 6 --ctx 64 --ff 1024"
+$T init $D/refb --nodes 1 $B --seed 1 > /dev/null; $T train $D/refb --data $D/corpus.txt --steps 6 --batch 16 --lr 3e-3 --log-every 100 --threads 8 > /dev/null 2>&1; REFB=$(fp $D/refb)
+declare -A TOK; for mb in 1 2 4 8; do cluster b$mb $B || { bad "cluster did not start"; continue; }; r=($(run b$mb $mb 6 16)); TOK[$mb]=${r[1]}; [ "${r[0]}" = "$REFB" ] && ok "$mb micro-batch(es): ${r[1]} tok/s, weights identical to single-process" || bad "$mb micro-batch(es): weights differ (${r[0]} vs $REFB)"; done
+python3 -I - "${TOK[1]}" "${TOK[4]}" "${TOK[8]}" <<'PY' && ok "pipelining is faster: 4 micro-batches $(python3 -I -c "print('%.2f' % (${TOK[4]:-0} / ${TOK[1]:-1}))")x, 8 micro-batches $(python3 -I -c "print('%.2f' % (${TOK[8]:-0} / ${TOK[1]:-1}))")x the speed of one" || bad "no speed-up from pipelining"
+import sys
+a, b, c = map(float, sys.argv[1:4]); sys.exit(0 if max(b, c) > 1.12 * a else 1)
+PY
+[ $fail = 0 ] && echo "PASS: micro-batch pipelining changes the speed, not the result" || { echo "FAIL"; exit 1; }

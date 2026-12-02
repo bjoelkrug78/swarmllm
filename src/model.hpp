@@ -363,6 +363,23 @@ class Model {
     return loss;
   }
 
+  // Gradient accumulation for a batch in G data-parallel GROUPS - the canonical order of distributed data-parallel training: the sequences are cut into G
+  // contiguous ranges, each range accumulates into its own zeroed gradient, and the group gradients are added in group order, left to right. G = 1 is plain
+  // sequential accumulation. Returns the sum of the per-sequence mean losses. (The gradients end up in P::g.)
+  double fwd_bwd_groups(const std::vector<std::vector<int>>& batch, int T, int groups) {
+    const int B = (int)batch.size(); double loss = 0;
+    if (groups <= 1) { for (int b = 0; b < B; b++) loss += fwd_bwd(batch[b].data(), T, 1.f / B); return loss; }
+    std::map<std::string, std::vector<float>> total;
+    for (int g = 0; g < groups; g++) {
+      zero_grads();
+      for (int b = B * g / groups; b < B * (g + 1) / groups; b++) loss += fwd_bwd(batch[b].data(), T, 1.f / B);
+      if (g == 0) for (auto& [n, q] : p) total[n] = q.g;
+      else for (auto& [n, q] : p) { auto& t = total[n]; for (size_t i = 0; i < q.n; i++) t[i] = t[i] + q.g[i]; }
+    }
+    for (auto& [n, q] : p) q.g = std::move(total[n]);
+    return loss;
+  }
+
   // AdamW with global-norm gradient clipping. Returns the pre-clip grad norm.
   float adam_step(float lr, float wd = 0.1f, float clip = 1.f, float b1 = 0.9f, float b2 = 0.95f) {
     prof::Lap lap; double sq = 0; for (auto& [n, q] : p) sq += grad_sumsq(q.g.data(), q.n);   // per tensor, then summed in name order (the distributed trainer does the same)

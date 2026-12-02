@@ -14,8 +14,9 @@ api() { $T leader 2>/dev/null | sed -n '1s/.*API http:\/\/\([^ ]*\).*/\1/p'; }
 masters() { pgrep -f "[s]warmllm master .*--child" | wc -l; }
 wait_green() { for i in $(seq 1 ${1:-60}); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1; }
 wait_term_above() { for i in $(seq 1 ${2:-60}); do t=$(term); [ -n "$t" ] && [ "$t" -gt "$1" ] && return 0; sleep 1; done; return 1; }
-ask() { curl -s -m 60 "http://$(api)/v1/messages" -d '{"max_tokens":24,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}' | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["content"][0]["text"])' 2>/dev/null; }
-worker() { $T worker --dir "$D/w$1" --disk 1G --ram 256M --threads 2 > "$D/w$1.log" 2>&1 & echo $!; }   # no --master: found on the network
+ask_at() { curl -s -m 60 "http://$1/v1/messages" -d '{"max_tokens":24,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}' | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["content"][0]["text"])' 2>/dev/null; }
+ask() { ask_at "$(api)"; }
+worker() { local x=""; [ "$1" = 1 ] && x="--api-port 0"; $T worker --dir "$D/w$1" --disk 1G --ram 256M --threads 2 $x > "$D/w$1.log" 2>&1 & echo $!; }   # no --master: found on the network
 
 $T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 --cluster-name election-test > /dev/null
 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
@@ -23,6 +24,10 @@ for i in 1 2 3 4; do eval "WP$i=$(worker $i)"; eval "PIDS=\"\$PIDS \$WP$i\""; do
 wait_green 60 && ok "4 workers started with no --master found the swarm on the network: green" || { bad "cluster not green"; tail -3 "$D/w1.log"; }
 T1=$(term); [ "$T1" = 1 ] && ok "the dedicated master leads at term 1" || bad "unexpected term '$T1'"
 ANS=$(ask); [ -n "$ANS" ] && ok "answer before failover: '$(echo "$ANS" | cut -c1-30)'" || bad "no answer from the swarm"
+$T gateway --port 18090 > "$D/gw.log" 2>&1 & PIDS="$PIDS $!"; sleep 1.5
+WGW=$(grep -o 'API gateway on http://[0-9.:]*' "$D/w1.log" | sed 's|.*http://||')
+[ "$(ask_at 127.0.0.1:18090)" = "$ANS" ] && ok "a gateway (swarmllm gateway, found the leader on the network) gives the same answer" || bad "gateway answer differs"
+[ "$(ask_at $WGW)" = "$ANS" ] && ok "so does the gateway inside worker 1 (--api-port): $WGW" || bad "worker gateway answer differs"
 
 echo "== 1) the master is killed (kill -9)"
 kill -9 $MP; sleep 1
@@ -30,6 +35,12 @@ if wait_term_above 1 90; then ok "a worker was elected: term $(term), leader at 
 wait_green 60 && ok "the new leader re-learned the swarm from heartbeats: green" || bad "not green after failover"
 [ "$(masters)" = 1 ] && ok "exactly one master role is running" || bad "master roles running: $(masters)"
 [ "$(ask)" = "$ANS" ] && ok "same answer after the failover (greedy, bit-identical)" || bad "answer changed after failover: '$(ask)'"
+[ "$(ask_at 127.0.0.1:18090)" = "$ANS" ] && ok "the gateway still answers at the same address, now through the new leader" || bad "gateway broke across the failover"
+[ "$(ask_at $WGW)" = "$ANS" ] && ok "and so does the gateway inside worker 1" || bad "worker gateway broke across the failover"
+code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/admin/replication -d '{"replication":1}'); [ "$code" = 403 ] && ok "a gateway refuses /admin/ (HTTP 403)" || bad "a gateway let /admin/ through ($code)"
+WADDR=$(curl -s "http://$(api)/status" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["nodes"][0]["address"])')
+exec 3<>/dev/tcp/${WADDR%:*}/${WADDR#*:}; printf '@1 TZERO\n' >&3; IFS= read -r -t 5 REPLY <&3; exec 3>&-
+echo "$REPLY" | grep -q "stale-term" && ok "a worker refuses a trainer command of term 1 now that term $(term) leads: '$REPLY'" || bad "a command of a stale term was accepted: '$REPLY'"
 
 echo "== 2) the old master is started again"
 timeout 30 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master2.log" 2>&1; rc=$?

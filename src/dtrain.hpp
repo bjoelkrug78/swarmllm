@@ -8,9 +8,13 @@
 // the weights never change before the commit, so a redo reproduces the same step bit for bit.
 #pragma once
 #include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <climits>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <set>
@@ -26,6 +30,8 @@ struct DTrainOpts {
   std::string master = "127.0.0.1:7080", data;
   int steps = 100, batch = 8, retries = 6, log_every = 1, stop_after = 0;   // stop_after: pause after this step (the schedule still covers `steps`); run again to continue
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
+  int dp = 1;   // data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
+  int microbatches = 1;   // the batch is cut into this many groups of sequences that flow through the hops one behind the other (0 = one per hop); the result does not depend on it
   bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
 };
 
@@ -53,7 +59,7 @@ class DistTrainer {
       if (ram_) printf("working state kept in the workers' RAM, snapshot to disk every %d steps and at the end\n", o_.snapshot_every);
       else fprintf(stderr, "note: a worker cannot keep the training state in RAM (no tmpfs, or not enough RAM): committing every step to disk instead\n");
     }
-    auto t0 = std::chrono::steady_clock::now(); long cur = done;
+    auto t0 = std::chrono::steady_clock::now(); long cur = done; snap_every_ = o_.snapshot_every; long next_snap = done + snap_every_;
     try {
       for (int step = (int)done + 1; step <= last; step++) {
         float gn = 0; double loss = run_step(step, data, ntr, gn); cur = step;
@@ -62,11 +68,15 @@ class DistTrainer {
         if (step % o_.log_every == 0 || step == (int)done + 1 || step == last) {
           printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, lr_at(step, o_.steps, o_.lr), (double)(step - done) * o_.batch * T / secs); fflush(stdout);
         }
-        if (ram_ && o_.snapshot_every > 0 && step % o_.snapshot_every == 0 && step != last) snapshot(step);
+        if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) { snapshot(step); next_snap = step + snap_every_; }
       }
     } catch (FatalStep& e) { fprintf(stderr, "training stopped: %s\n", e.what()); return 1; }   // a torn commit: leave the RAM state exactly as it is, the next run completes it
-    catch (std::exception& e) { fprintf(stderr, "training stopped: %s\n(the model is consistent at the last committed step; run the same command again to resume)\n", e.what()); finish_ram(cur); return 1; }
-    finish_ram(cur);
+    catch (std::exception& e) {
+      fprintf(stderr, "training stopped: %s\n(the model is consistent at the last committed step; run the same command again to resume)\n", e.what());
+      try { finish_ram(cur); } catch (std::exception& e2) { fprintf(stderr, "(the training state stays in the workers' RAM: %s)\n", e2.what()); }
+      return 1;
+    }
+    try { finish_ram(cur); } catch (std::exception& e2) { fprintf(stderr, "(could not finish cleanly: %s; the state stays in the workers' RAM, run the same command again)\n", e2.what()); return 1; }
     return 0;
   }
 
@@ -74,12 +84,18 @@ class DistTrainer {
   DTrainOpts o_; Config cfg_; std::map<std::string, long> ver_; std::map<std::string, double> bad_until_;
   struct Addr { std::string node, host; int port = 0; };
   struct Hop { Addr a; std::vector<std::string> shards; };
-  struct Plan { std::vector<Hop> hops; std::map<std::string, std::vector<Addr>> replicas; std::vector<Addr> nodes; };
+  struct Plan { std::vector<Hop> hops; std::vector<std::vector<Hop>> groups; std::map<std::string, std::vector<Addr>> replicas; std::vector<Addr> nodes; };   // hops: the first group's route (it also holds the total gradient); groups: the routes of the other data-parallel groups
   struct StepFailure : std::runtime_error { std::string node; StepFailure(const std::string& n, const std::string& m) : std::runtime_error(n + ": " + m), node(n) {} };
   struct FatalStep : std::runtime_error { using std::runtime_error::runtime_error; };
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-  Json status() { return Json::parse(net::http_call(o_.master, "GET", "/status")); }
+  // Every command carries the term of the leader this trainer started under ("@term"): a worker that follows a NEWER leader refuses it, so a trainer that
+  // outlived a failover stops instead of working against a stale view of the swarm (a new run resumes from the shards' own state).
+  long term_ = 0;
+  net::Reply rpc_t(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
+    return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);
+  }
+  Json status() { Json j = Json::parse(net::http_call(o_.master, "GET", "/status")); term_ = (long)j.get("master").get("term").num((double)term_); return j; }
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active) {   // progress for `ctl status` and the dashboard (best effort)
     char b[320]; snprintf(b, sizeof b, "{\"active\":%s,\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
     try { net::http_call(o_.master, "POST", "/admin/train", b); } catch (...) {}
@@ -98,7 +114,7 @@ class DistTrainer {
   // training changes every version many times a second). A node that does not answer is not used.
   std::map<std::string, std::map<std::string, long>> actual_versions(const std::vector<Addr>& nodes) {
     std::map<std::string, std::map<std::string, long>> r;
-    for (auto& a : nodes) { auto x = net::rpc(a.host, a.port, "TVER", nullptr, 1000, 10000); if (!x.ok) continue; auto& m = r[a.node]; std::istringstream ls(x.payload); std::string sh; long v; while (ls >> sh >> v) m[sh] = v; }
+    for (auto& a : nodes) { auto x = rpc_t(a.host, a.port, "TVER", nullptr, 1000, 10000); if (!x.ok) continue; auto& m = r[a.node]; std::istringstream ls(x.payload); std::string sh; long v; while (ls >> sh >> v) m[sh] = v; }
     return r;
   }
   // Route over live nodes that hold the CURRENT version of each shard (consecutive shards on one node = one hop), skipping recently
@@ -116,22 +132,44 @@ class DistTrainer {
     for (auto& [nd, m] : actual) for (auto& [sh, v] : m) {   // heal: a replica behind the current version fetches it from a current holder
       if (v >= ver_[sh] || !usable(nd) || cand[sh].empty()) continue;
       const Addr& src = alive[*cand[sh].begin()];
-      auto r = net::rpc(alive[nd].host, alive[nd].port, "FETCH " + sh + " " + src.host + " " + std::to_string(src.port), nullptr, 2000, 120000);
+      auto r = rpc_t(alive[nd].host, alive[nd].port, "FETCH " + sh + " " + src.host + " " + std::to_string(src.port), nullptr, 2000, 120000);
       if (r.ok) cand[sh].insert(nd);
     }
-    size_t pos = 0; p = Plan();
-    while (pos < order.size()) {
-      std::string best; size_t best_run = 0;
-      for (auto& nd : cand[order[pos]]) { size_t run = 0; while (pos + run < order.size() && cand[order[pos + run]].count(nd)) run++; if (run > best_run) { best_run = run; best = nd; } }
-      if (best.empty()) { err = "no usable node holds the current version of shard '" + order[pos] + "'"; return false; }
-      Hop h; h.a = alive[best]; h.shards.assign(order.begin() + pos, order.begin() + pos + best_run); p.hops.push_back(h); pos += best_run;
+    p = Plan();
+    auto build = [&](std::map<std::string, std::set<std::string>>& cd, std::vector<Hop>& hops) -> bool {   // consecutive shards on one node = one hop
+      size_t pos = 0;
+      while (pos < order.size()) {
+        std::string best; size_t best_run = 0;
+        for (auto& nd : cd[order[pos]]) { size_t run = 0; while (pos + run < order.size() && cd[order[pos + run]].count(nd)) run++; if (run > best_run) { best_run = run; best = nd; } }
+        if (best.empty()) { err = "no usable node holds the current version of shard '" + order[pos] + "'"; return false; }
+        Hop h; h.a = alive[best]; h.shards.assign(order.begin() + pos, order.begin() + pos + best_run); hops.push_back(h); pos += best_run;
+      }
+      return true;
+    };
+    if (!build(cand, p.hops)) return false;
+    std::map<std::string, std::set<std::string>> used; for (auto& h : p.hops) for (auto& s : h.shards) used[s].insert(h.a.node);
+    for (int g = 1; g < o_.dp; g++) {   // data parallelism: every further group gets replicas the earlier groups do not use for that shard
+      auto cd = cand; for (auto& [sh, nodes] : used) for (auto& nd : nodes) cd[sh].erase(nd);
+      std::vector<Hop> hops; std::string why;
+      if (!build(cd, hops)) { err = "--dp " + std::to_string(o_.dp) + " needs " + std::to_string(o_.dp) + " current replicas of every shard on live nodes (replication >= " + std::to_string(o_.dp) + "): " + err; return false; }
+      for (auto& h : hops) for (auto& s : h.shards) used[s].insert(h.a.node);
+      p.groups.push_back(hops);
     }
     for (auto& h : p.hops) for (auto& s : h.shards) for (auto& nd : cand[s]) if (nd != h.a.node) p.replicas[s].push_back(alive[nd]);
     for (auto& [n, m] : actual) p.nodes.push_back(alive[n]);
     return true;
   }
+  // Run the jobs concurrently (they are independent calls to different workers); the first exception is rethrown once all have finished.
+  static void par(std::vector<std::function<void()>>& jobs) {
+    if (jobs.size() == 1) { jobs[0](); return; }
+    std::vector<std::thread> th; std::exception_ptr first; std::mutex mu;
+    for (auto& j : jobs) th.emplace_back([&] { try { j(); } catch (...) { std::lock_guard<std::mutex> lk(mu); if (!first) first = std::current_exception(); } });
+    for (auto& t : th) t.join();
+    if (first) std::rethrow_exception(first);
+  }
   net::Reply call(const Addr& a, const std::string& line, const std::string* payload = nullptr, int io_ms = 600000) {
-    auto r = net::rpc(a.host, a.port, line, payload, 2000, io_ms);
+    auto r = rpc_t(a.host, a.port, line, payload, 2000, io_ms);
+    if (!r.ok && r.line.find("stale-term") != std::string::npos) throw FatalStep("the swarm has a newer leader (" + r.line.substr(0, 60) + "): run the same command again, training resumes from the shards' state");
     if (!r.ok) throw StepFailure(a.node, r.line.substr(0, 300));
     return r;
   }
@@ -142,14 +180,14 @@ class DistTrainer {
       Json st = status(); Plan p; if (!plan(st, p, err)) return false;
       long tmin = LONG_MAX, tmax = -1;
       for (auto& hop : p.hops) for (auto& sh : hop.shards) {
-        auto r = net::rpc(hop.a.host, hop.a.port, "TINFO " + sh, nullptr, 2000, 20000); long v = 0, t = -1; if (r.ok) sscanf(r.line.c_str(), "OK %ld %ld", &v, &t);
+        auto r = rpc_t(hop.a.host, hop.a.port, "TINFO " + sh, nullptr, 2000, 20000); long v = 0, t = -1; if (r.ok) sscanf(r.line.c_str(), "OK %ld %ld", &v, &t);
         t = std::max(0L, t); tmin = std::min(tmin, t); tmax = std::max(tmax, t);
       }
       if (tmin == tmax) { done = tmax; return true; }
       if (round == 1) break;
       fprintf(stderr, "a previous run was interrupted while committing (shards are at optimizer steps %ld..%ld): completing the commit of step %ld\n", tmin, tmax, tmax);
       std::string all; for (auto& sh : shard_names(cfg_)) all += (all.empty() ? "" : ",") + sh;
-      for (auto& a : p.nodes) net::rpc(a.host, a.port, "TCOMMIT " + std::to_string(tmax) + " " + all, nullptr, 2000, 120000);
+      for (auto& a : p.nodes) rpc_t(a.host, a.port, "TCOMMIT " + std::to_string(tmax) + " " + all, nullptr, 2000, 120000);
       std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     }
     err = "shards are at different optimizer steps and the staged update is gone; restore a consistent model (re-push a saved one) first";
@@ -165,7 +203,7 @@ class DistTrainer {
   }
   std::vector<net::Reply> ask_all(const std::vector<Addr>& nodes, const std::string& line, int io_ms = 600000) {   // the same request to every node, in parallel
     std::vector<net::Reply> r(nodes.size()); std::vector<std::thread> th;
-    for (size_t i = 0; i < nodes.size(); i++) th.emplace_back([&, i] { r[i] = net::rpc(nodes[i].host, nodes[i].port, line, nullptr, 2000, io_ms); });
+    for (size_t i = 0; i < nodes.size(); i++) th.emplace_back([&, i] { r[i] = rpc_t(nodes[i].host, nodes[i].port, line, nullptr, 2000, io_ms); });
     for (auto& t : th) t.join();
     return r;
   }
@@ -177,14 +215,22 @@ class DistTrainer {
     if (!ok) ask_all(nodes, "TRESTORE -1");
     return ok;
   }
-  bool snapshot(long step) {   // every node writes its RAM-resident shards to disk as a set; only when all have, the older sets are deleted
-    auto nodes = alive_nodes(); auto rs = ask_all(nodes, "TSNAP " + std::to_string(step));
-    for (auto& r : rs) if (!r.ok) { fprintf(stderr, "warning: the snapshot at step %ld failed (%s): the previous one stays valid\n", step, r.line.c_str()); return false; }
+  int snap_every_ = 0;   // the snapshot interval in force: it doubles (up to 8x) while a worker's write budget is used up, and relaxes again afterwards
+  bool snapshot(long step, bool fin = false) {   // every node writes its RAM-resident shards to disk as a set; only when all have, the older sets are deleted
+    auto nodes = alive_nodes(); auto rs = ask_all(nodes, "TSNAP " + std::to_string(step) + (fin ? " final" : ""));
+    for (auto& r : rs) if (!r.ok) {
+      const bool budget = r.line.find("write budget") != std::string::npos;
+      if (budget) { snap_every_ = std::min(snap_every_ * 2, o_.snapshot_every * 8); fprintf(stderr, "a worker's disk write budget is used up (%s): snapshots every %d steps for now\n", r.line.substr(0, 150).c_str(), snap_every_); }
+      else fprintf(stderr, "warning: the snapshot at step %ld failed (%s): the previous one stays valid\n", step, r.line.c_str());
+      for (auto& q : rs) if (q.ok) {}   // the nodes that did write keep their set; the older ones are only deleted after a complete snapshot
+      return false;
+    }
+    snap_every_ = std::max(o_.snapshot_every, snap_every_ / 2);
     ask_all(nodes, "TSNAPGC " + std::to_string(step)); return true;
   }
   void finish_ram(long step) {   // training ended with a consistent model at `step`: make it durable and go back to ordinary files
     if (!ram_) return;
-    if (!snapshot(step)) { fprintf(stderr, "the final snapshot failed: the training state stays in the workers' RAM; run the same command again to continue or to retry\n"); return; }
+    if (!snapshot(step, true)) { fprintf(stderr, "the final snapshot failed: the training state stays in the workers' RAM; run the same command again to continue or to retry\n"); return; }
     auto nodes = alive_nodes(); ask_all(nodes, "TRESTORE " + std::to_string(step)); ask_all(nodes, "TSNAPGC 4611686018427387904"); ram_ = false;
   }
   long common_snapshot(const std::vector<Addr>& nodes) {   // the newest step for which every shard has a complete set on some node, or -1
@@ -200,9 +246,9 @@ class DistTrainer {
     auto nodes = alive_nodes(); const long snap = common_snapshot(nodes); if (snap < 0) return;
     std::map<std::string, long> best; for (auto& sh : shard_names(cfg_)) best[sh] = -1;
     for (auto& a : nodes) {
-      auto x = net::rpc(a.host, a.port, "TVER", nullptr, 1000, 10000); if (!x.ok) continue;
+      auto x = rpc_t(a.host, a.port, "TVER", nullptr, 1000, 10000); if (!x.ok) continue;
       std::istringstream ls(x.payload); std::string sh; long v; while (ls >> sh >> v) {
-        auto r = net::rpc(a.host, a.port, "TINFO " + sh, nullptr, 2000, 20000); long vv = 0, t = -1; if (r.ok) sscanf(r.line.c_str(), "OK %ld %ld", &vv, &t);
+        auto r = rpc_t(a.host, a.port, "TINFO " + sh, nullptr, 2000, 20000); long vv = 0, t = -1; if (r.ok) sscanf(r.line.c_str(), "OK %ld %ld", &vv, &t);
         if (best.count(sh)) best[sh] = std::max(best[sh], std::max(0L, t));
       }
     }
@@ -212,7 +258,7 @@ class DistTrainer {
     ask_all(nodes, "TRESTORE " + std::to_string(snap));
   }
   void abort_all(const Json* st) {
-    try { Json s = st ? *st : status(); for (auto& n : s.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); net::rpc(ad.substr(0, c), atoi(ad.c_str() + c + 1), "TABORT", nullptr, 1000, 10000); } } catch (...) {}
+    try { Json s = st ? *st : status(); for (auto& n : s.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); rpc_t(ad.substr(0, c), atoi(ad.c_str() + c + 1), "TABORT", nullptr, 1000, 10000); } } catch (...) {}
   }
 
   double run_step(int step, const std::string& data, size_t ntr, float& gnorm) {
@@ -232,39 +278,91 @@ class DistTrainer {
   double try_step(int step, const std::string& data, size_t ntr, float& gnorm_out) {
     Json st = status();
     Plan P; std::string err; if (!plan(st, P, err)) throw std::runtime_error("cannot plan a route: " + err);
-    for (auto& a : P.nodes) call(a, "TZERO", nullptr, 30000);   // clean slate: no gradients, no staged updates anywhere
-    const int T = cfg_.ctx, B = o_.batch; const size_t rows = (size_t)B * T, H = P.hops.size();
+    const bool timing = getenv("SWARM_TIMING") != nullptr; double t_mark = now(); std::string tline;
+    auto lap = [&](const char* what) { const double t = now(); if (timing) { char b[64]; snprintf(b, sizeof b, " %s %.0f ms", what, (t - t_mark) * 1e3); tline += b; } t_mark = t; };
+    { std::vector<std::function<void()>> jobs; for (auto& a : P.nodes) jobs.push_back([&, a] { call(a, "TZERO", nullptr, 30000); }); par(jobs); }   // clean slate: no gradients, no staged updates anywhere
+    lap("zero");
+    const int T = cfg_.ctx, B = o_.batch; const size_t rows = (size_t)B * T;
     auto batch = sample_batch(data, ntr, T, B, o_.seed, step);
     std::string tokens(rows * 4, '\0'), targets(rows * 4, '\0');
     for (int b = 0; b < B; b++) for (int t = 0; t < T; t++) { int32_t x = batch[b][t], y = batch[b][t + 1]; memcpy(&tokens[((size_t)b * T + t) * 4], &x, 4); memcpy(&targets[((size_t)b * T + t) * 4], &y, 4); }
-    const std::string shape = " " + std::to_string(B) + " " + std::to_string(T);
-    // forward through every hop but the last, keeping each hop's input (the backward hop recomputes from it)
-    std::vector<std::string> hin(H); hin[0] = tokens;
-    for (size_t h = 0; h + 1 < H; h++) hin[h + 1] = call(P.hops[h].a, "TFWD " + cfgs() + " " + specs(P.hops[h]) + shape, &hin[h]).payload;
-    // last hop: head, loss and the first part of backward
-    std::string pl = hin[H - 1] + targets; float scale = 1.f / B;
-    auto r = call(P.hops[H - 1].a, "TSTEP " + cfgs() + " " + specs(P.hops[H - 1]) + shape + " " + std::to_string(bits(scale)), &pl);
-    if (r.payload.size() < (size_t)B * 4) throw std::runtime_error("short reply from the last hop");
-    double loss = 0; for (int b = 0; b < B; b++) { float l; memcpy(&l, &r.payload[(size_t)b * 4], 4); loss += l; }
-    std::string dy = r.payload.substr((size_t)B * 4);
-    for (size_t h = H - 1; h-- > 0;) { std::string pb = hin[h] + dy; dy = call(P.hops[h].a, "TBWD " + cfgs() + " " + specs(P.hops[h]) + shape, &pb).payload; }
+    // MICRO-BATCH PIPELINE. The batch is cut into M contiguous groups of sequences. Forward passes are stateless (the backward hop recomputes from its stored
+    // input), so they run concurrently, which keeps every hop busy; but gradients ACCUMULATE on a worker in the order its backward calls arrive, and single-process
+    // training accumulates sequence by sequence in order. So each hop's backward calls go through a turnstile: micro-batch m may enter hop h only after m-1 has left
+    // it. Every worker therefore sums its gradients in exactly the single-process order, and the result is bit-identical for any M.
+    // DATA PARALLELISM: with G groups the sequences are cut into G contiguous ranges; each group runs its own pipeline over its OWN replicas of every shard, so its
+    // gradients are separate (each accumulates from zero over its own sequences in order). Afterwards the other groups' gradients are added to the first group's, in
+    // group order (TGRADGET / TGRADADD): the canonical order that `train --dp-groups G` computes on one machine. G = 1 is the plain pipeline.
+    const int G = 1 + (int)P.groups.size(); std::vector<const std::vector<Hop>*> routes{&P.hops}; for (auto& g : P.groups) routes.push_back(&g);
+    std::vector<float> seq_loss(B, 0.f); const float scale = 1.f / B;   // the scale is per sequence of the WHOLE batch
+    std::mutex tmu; std::condition_variable tcv; bool failed = false; std::exception_ptr first;
+    std::vector<std::vector<int>> through(G), fthrough(G);   // per group and hop: how many micro-batches have left the hop in the backward / the forward direction
+    auto turn = [&](int g, size_t h, int m) { std::unique_lock<std::mutex> lk(tmu); tcv.wait(lk, [&] { return failed || through[g][h] == m; }); if (failed) throw std::runtime_error("another micro-batch failed"); };
+    auto left = [&](int g, size_t h) { { std::lock_guard<std::mutex> lk(tmu); through[g][h]++; } tcv.notify_all(); };
+    // Forward passes enter each hop in order too: a hop's cores are busy with one micro-batch at a time, so letting all of them in at once would only slow each down
+    // and keep them in lockstep. One behind the other, hop h works on micro-batch m while hop h+1 works on m-1: that is the overlap.
+    auto fturn = [&](int g, size_t h, int m) { std::unique_lock<std::mutex> lk(tmu); tcv.wait(lk, [&] { return failed || fthrough[g][h] == m; }); if (failed) throw std::runtime_error("another micro-batch failed"); };
+    auto fleft = [&](int g, size_t h) { { std::lock_guard<std::mutex> lk(tmu); fthrough[g][h]++; } tcv.notify_all(); };
+    std::vector<std::thread> th;
+    for (int g = 0; g < G; g++) {
+      const std::vector<Hop>& hops = *routes[g]; const size_t Hg = hops.size(); through[g].assign(Hg, 0); fthrough[g].assign(Hg, 0);
+      const int g0 = B * g / G, g1 = B * (g + 1) / G, n = g1 - g0;
+      const int M = std::max(1, std::min(o_.microbatches > 0 ? o_.microbatches : (int)Hg, n));   // micro-batches of this group
+      std::vector<int> lo(M + 1); for (int m = 0; m <= M; m++) lo[m] = g0 + (int)((long)n * m / M);
+      auto run_micro = [&, g, Hg](int m, std::vector<int> lo_) {
+        try {
+          const int Bm = lo_[m + 1] - lo_[m]; const std::string shape = " " + std::to_string(Bm) + " " + std::to_string(T);
+          std::vector<std::string> hin(Hg); hin[0] = tokens.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
+          for (size_t h = 0; h + 1 < Hg; h++) { fturn(g, h, m); hin[h + 1] = call((*routes[g])[h].a, "TFWD " + cfgs() + " " + specs((*routes[g])[h]) + shape, &hin[h]).payload; fleft(g, h); }
+          turn(g, Hg - 1, m);   // last hop: head, loss and the first part of backward
+          std::string pl = hin[Hg - 1] + targets.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
+          auto r = call((*routes[g])[Hg - 1].a, "TSTEP " + cfgs() + " " + specs((*routes[g])[Hg - 1]) + shape + " " + std::to_string(bits(scale)), &pl);
+          if (r.payload.size() < (size_t)Bm * 4) throw std::runtime_error("short reply from the last hop");
+          for (int i = 0; i < Bm; i++) memcpy(&seq_loss[lo_[m] + i], &r.payload[(size_t)i * 4], 4);
+          std::string dy = r.payload.substr((size_t)Bm * 4); left(g, Hg - 1);
+          for (size_t h = Hg - 1; h-- > 0;) { turn(g, h, m); std::string pb = hin[h] + dy; dy = call((*routes[g])[h].a, "TBWD " + cfgs() + " " + specs((*routes[g])[h]) + shape, &pb).payload; left(g, h); }
+        } catch (...) { { std::lock_guard<std::mutex> lk(tmu); if (!failed) { failed = true; first = std::current_exception(); } } tcv.notify_all(); }
+      };
+      for (int m = 0; m < M; m++) th.emplace_back(run_micro, m, lo);
+    }
+    for (auto& t : th) t.join();
+    if (first) std::rethrow_exception(first);
+    if (G > 1) {   // the total gradient: group 0 + group 1 + ... in this order, per shard (different shards are independent, so they go at the same time)
+      std::vector<std::function<void()>> jobs;
+      for (auto& hop0 : P.hops) for (auto& sh : hop0.shards) {
+        std::vector<Addr> src; for (int g = 1; g < G; g++) for (auto& hop : *routes[g]) for (auto& s2 : hop.shards) if (s2 == sh) src.push_back(hop.a);
+        jobs.push_back([&, a0 = hop0.a, sh, src] { for (auto& a : src) { auto got = call(a, "TGRADGET " + sh, nullptr, 600000); call(a0, "TGRADADD " + sh, &got.payload, 600000); } });
+      }
+      par(jobs);
+    }
+    double loss = 0; for (int b = 0; b < B; b++) loss += seq_loss[b];   // summed in sequence order, as single-process training does
+    lap("fwd+bwd");
     // global gradient norm: per-tensor sums of squares, added up in tensor-name order (as single-process training does)
     std::map<std::string, double> sq;
-    for (auto& hop : P.hops) { std::istringstream ls(call(hop.a, "TNORM", nullptr, 30000).payload); std::string name, grad_hash; double v; while (ls >> name >> v >> grad_hash) sq[name] = v; }   // (the hash column fingerprints the gradient: handy when hunting a divergence)
+    { std::mutex sm; std::vector<std::function<void()>> jobs;
+      for (auto& hop : P.hops) jobs.push_back([&, a = hop.a] { std::istringstream ls(call(a, "TNORM", nullptr, 30000).payload); std::string name, grad_hash; double v; std::lock_guard<std::mutex> lk(sm); while (ls >> name >> v >> grad_hash) sq[name] = v; });   // (the hash column fingerprints the gradient: handy when hunting a divergence)
+      par(jobs); }
+    lap("norm");
     double total = 0; for (auto& kv : sq) total += kv.second;
     float gnorm; float cs = grad_clip_scale(total, o_.clip, gnorm);
     // stage the update on every primary (which also sends it to the replicas) ...
     const float lr = lr_at(step, o_.steps, o_.lr);
-    std::string all;
-    for (auto& hop : P.hops) for (auto& sh : hop.shards) {
-      std::string reps; for (auto& a : P.replicas[sh]) reps += " " + a.host + ":" + std::to_string(a.port);
-      auto rs = call(hop.a, "TSTAGE " + cfgs() + " " + sh + "@" + std::to_string(ver_.at(sh)) + " " + std::to_string(step) + " " + std::to_string(bits(lr)) + " " + std::to_string(bits(o_.wd)) + " " + std::to_string(bits(o_.b1)) + " " + std::to_string(bits(o_.b2)) + " " + std::to_string(bits(cs)) + reps, nullptr, 600000);
-      if (!rs.payload.empty()) fprintf(stderr, "warning: shard %s: replica(s) did not take the staged update (they will be repaired): %s\n", sh.c_str(), rs.payload.c_str());
-      all += (all.empty() ? "" : ",") + sh;
-    }
+    std::string all; { std::vector<std::function<void()>> jobs; std::mutex wm;
+      for (auto& hop : P.hops) for (auto& sh : hop.shards) {
+        all += (all.empty() ? "" : ",") + sh;
+        std::string reps; for (auto& a : P.replicas[sh]) reps += " " + a.host + ":" + std::to_string(a.port);
+        const std::string line = "TSTAGE " + cfgs() + " " + sh + "@" + std::to_string(ver_.at(sh)) + " " + std::to_string(step) + " " + std::to_string(bits(lr)) + " " + std::to_string(bits(o_.wd)) + " " + std::to_string(bits(o_.b1)) + " " + std::to_string(bits(o_.b2)) + " " + std::to_string(bits(cs)) + reps;
+        jobs.push_back([&, a = hop.a, sh, line] { auto rs = call(a, line, nullptr, 600000);   // the primaries of different shards work at the same time
+          if (!rs.payload.empty()) { std::lock_guard<std::mutex> lk(wm); fprintf(stderr, "warning: shard %s: replica(s) did not take the staged update (they will be repaired): %s\n", sh.c_str(), rs.payload.c_str()); } });
+      }
+      par(jobs); }
+    lap("stage");
     // ... then commit everywhere. From here the step is final: every shard must be committed on at least one node.
     std::map<std::string, int> committed;
-    for (auto& a : P.nodes) { auto rc = net::rpc(a.host, a.port, "TCOMMIT " + std::to_string(step) + " " + all, nullptr, 2000, 120000); if (rc.ok) { std::istringstream ls(rc.payload); std::string s; while (ls >> s) committed[s]++; } }
+    { std::mutex cm; std::vector<std::function<void()>> jobs;
+      for (auto& a : P.nodes) jobs.push_back([&, a] { auto rc = rpc_t(a.host, a.port, "TCOMMIT " + std::to_string(step) + " " + all, nullptr, 2000, 120000); if (rc.ok) { std::istringstream ls(rc.payload); std::string s; std::lock_guard<std::mutex> lk(cm); while (ls >> s) committed[s]++; } });
+      par(jobs); }
+    lap("commit"); if (timing) fprintf(stderr, "step %d:%s\n", step, tline.c_str());
     for (auto& hop : P.hops) for (auto& sh : hop.shards) if (!committed[sh]) throw FatalStep("commit incomplete: no node committed shard " + sh + " for step " + std::to_string(step) + " - restore from a checkpoint");
     gnorm_out = gnorm; return loss / B;
   }
