@@ -107,6 +107,8 @@ static void print_cluster(const Json& s) {
       printf("pipeline: %d hops: %s\n", (int)pl.get("hops").num(), r.c_str()); }
     else printf("pipeline: UNAVAILABLE (%s)\n", pl.get("error").s.c_str());
   }
+  { auto& sv = s.get("serving"); if (!sv.is_null() && sv.get("mode").s != "live")   // live is the normal case; say it when the model is being served from a snapshot or is out of service
+      printf("serving: %s%s\n", sv.get("mode").s == "training" ? "the model keeps answering while it trains - requests get version " : "out of service (a weight update is running)", sv.get("mode").s == "training" ? std::to_string((long)sv.get("version").num()).c_str() : ""); }
   { auto& pf = s.get("perf"); if (!pf.is_null() && pf.get("hops_done").num() > 0)
       printf("latency: %.0f hops, avg %.2f ms per hop (worker compute %.2f ms) | steps: %.0f prefill, %.0f cached decode, %.0f recoveries | batching %s%s: %.0f batches, avg %.1f sessions each\n", pf.get("hops_done").num(), pf.get("avg_hop_ms").num(), pf.get("avg_worker_compute_ms").num(),
              pf.get("prefill_steps").num(), pf.get("decode_steps").num(), pf.get("recoveries").num(), pf.get("batching").b ? "on" : "off", pf.get("batching").b ? (pf.get("batching_engaged").b ? " (engaged)" : " (idle: hops cost only < 0.6 ms)") : "", pf.get("batches").num(), pf.get("avg_batch").num()); }

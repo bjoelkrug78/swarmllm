@@ -13,6 +13,11 @@ namespace swarm {
 // Thrown when the model is temporarily out of service (e.g. during a weight update): HTTP 503.
 struct ServiceUnavailable : std::runtime_error { using std::runtime_error::runtime_error; };
 
+// Which version of the model answered the request this thread handled last (a model that is being trained is served at published versions) and how often the
+// request was moved to a newer one while it ran. Set by a backend that has versions; version < 0: not applicable.
+struct Served { long version = -1; int moved = 0; };
+inline thread_local Served g_served;
+
 struct Backend {
   virtual ~Backend() = default;
   // Append up to max_new sampled bytes after `toks`; emit(byte) returns false to stop. May throw.

@@ -31,11 +31,11 @@ namespace swarm {
 
 class Master {
  public:
-  struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards;
+  struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; };  // tiers: reported by heartbeat
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
-  struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; };  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
+  struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
   explicit Master(const std::string& dir) : dir_(dir) { load(); started_ = now(); }
   static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& name = "swarm") {
@@ -88,7 +88,7 @@ class Master {
    std::atomic<long> st_batches{0}, st_batched_rows{0};
   std::atomic<long> single_hop_us_{0};   // EWMA of worker compute per hop for a lone session (decides whether batching pays)
   // ---- request log (what the model is doing right now / just did) ----
-  struct ReqInfo { uint64_t id = 0; double start = 0, end = 0; int prompt_tokens = 0, new_tokens = 0; std::string error; };
+  struct ReqInfo { uint64_t id = 0; double start = 0, end = 0; int prompt_tokens = 0, new_tokens = 0; std::string error; long version = -1; int moves = 0; };   // version: the model version it was computed with (moves: how often it was moved to a newer one)
   std::mutex rmu_; std::map<uint64_t, ReqInfo> active_reqs_; std::deque<ReqInfo> recent_reqs_;
   // ---- training progress, reported by `swarmllm dtrain` after every step ----
   struct TrainInfo { bool active = false; int step = 0, steps = 0; double loss = 0, gnorm = 0, lr = 0, tok_s = 0, updated = 0; std::deque<double> hist; };
@@ -96,10 +96,14 @@ class Master {
   // ---- tokens/s history (one sample per second, so the dashboard has a curve from its very first paint) ----
   std::mutex tpmu_; std::deque<double> tput_;
   std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
+  // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
+  // disk copies alone and publishes snapshot sets; the model is then served at an EPOCH = a version every shard can be read at (live copy or set).
+  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1;   // epoch_ (under mu_): the version new sessions are served at while training_
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static bool alive(const Node& n) { return now() - n.last < 4.0; }
+  static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SWARMLLM_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
   net::Reply rpcm(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
     return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);   // "@term" lets a worker refuse a deposed leader
   }
@@ -155,10 +159,11 @@ class Master {
         static double last = 0; if (now() - last > 10) { log("refused node '%s' at %s:%d: name already in use by live node at %s", net::disp(name).c_str(), host.c_str(), port, who.c_str()); last = now(); }
         net::send_msg(c, "ERR name '" + name + "' is already in use by the live node at " + who); return;
       }
-      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.shards.clear();
+      Node& n = nodes[name]; n.name = name; n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.shards.clear(); n.sets.clear();
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
+        if (const auto at = s.find('@'); at != std::string::npos) { n.sets[s.substr(0, at)].insert(v); continue; }   // "shard@version": a published snapshot set, not the live copy
         auto it = sh.find(s); if (it == sh.end()) continue;
         n.shards[s] = v; if (!it->second.created) { it->second.created = true; dirty_ = true; }
         if (v > it->second.version) { it->second.version = v; dirty_ = true; }
@@ -177,8 +182,10 @@ class Master {
 
   void pass() {
     std::vector<Act> acts; Config c; uint64_t sd;
+    if (training_ && now() - training_beat_.load() > trainer_silence_s()) { training_ = false; log("TRAINING mode off: the trainer has been silent for %d s (the disk copies are the served model again)", trainer_silence_s()); }   // a trainer that died must not leave the swarm in training mode
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
       for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; }
+      update_epoch_locked();
       std::map<std::string, int> planned;
       auto free_frac = [&](const Node& n) { return n.quota ? ((double)n.quota - n.used - n.pending) / n.quota : 1.0; };
       for (auto& shard : shard_names(c)) {
@@ -196,7 +203,7 @@ class Master {
           return best;
         };
         if (!s.created) { if (Node* tn = pick()) { acts.push_back({"INIT", shard, tn->name, ""}); tn->pending += need; planned[tn->name]++; } continue; }
-        if (maintenance_) continue;   // a weight update (push / training) is running: its writer owns the versions, repairing now would race with it. Repair resumes afterwards.
+        if (maintenance_ || training_) continue;   // a weight update (push / training) is running: its writer owns the versions, repairing now would race with it (a FETCH would copy a worker's RAM training state). Repair resumes afterwards.
         if (fresh.empty()) continue;  // nothing to copy from (lost, or waiting for a node to return)
         if ((int)fresh.size() < R) {
           Node* tn = !stale.empty() ? stale[0] : pick();
@@ -238,18 +245,58 @@ class Master {
     auto it = n.shards.find(shard); auto s = sh.find(shard);
     return it != n.shards.end() && s != sh.end() && s->second.created && it->second >= s->second.version;
   }
+  // ---- epochs: serving a published version of the model while training goes on ----
+  // An epoch is a model version. A node can serve shard S at version E if its live disk copy has exactly that version or it holds the snapshot set of it.
+  // epoch < 0 means "the live model": the latest version, as before.
+  static bool servable_on(const Node& n, const std::string& shard, long e) {
+    auto it = n.shards.find(shard); if (it != n.shards.end() && it->second == e) return true;
+    auto st = n.sets.find(shard); return st != n.sets.end() && st->second.count(e) > 0;
+  }
+  bool ok_on(const Node& n, const std::string& shard, long e) {
+    if (e < 0) return fresh_on(n, shard);
+    auto s = sh.find(shard); return s != sh.end() && s->second.created && servable_on(n, shard, e);
+  }
+  bool epoch_complete_locked(long e) {   // every shard can be served at version e by some live node
+    for (auto& shard : shard_names(cfg)) { bool any = false; for (auto& [nm, n] : nodes) if (alive(n) && ok_on(n, shard, e)) { any = true; break; } if (!any) return false; }
+    return true;
+  }
+  void update_epoch_locked() {   // while training: the newest version among those the live nodes hold that every shard can be served at
+    long best = -1;
+    if (training_) {
+      std::set<long> cand; for (auto& [nm, n] : nodes) if (alive(n)) { for (auto& [s, v] : n.shards) cand.insert(v); for (auto& [s, vs] : n.sets) cand.insert(vs.begin(), vs.end()); }
+      for (auto it = cand.rbegin(); it != cand.rend(); ++it) if (epoch_complete_locked(*it)) { best = *it; break; }
+    }
+    if (best != epoch_) {
+      if (training_) { if (best >= 0) log("serving the model at version %ld (was %ld)", best, epoch_); else log("no complete version of the model can be served now (was %ld)", epoch_); }
+      epoch_ = best; }
+  }
+  // The epoch for a route that is being planned: a session keeps its own as long as every shard can still be served at it (its KV caches belong to that
+  // version), otherwise it moves to the current one (its caches are cold anyway: the step restarts as a full prefill).
+  long pick_epoch_locked(long prev) {
+    if (prev >= 0 && epoch_complete_locked(prev)) return prev;
+    if (training_) update_epoch_locked();   // from the views as they are NOW (the once-a-second pass may be stale when snapshots come quickly)
+    return training_ ? epoch_ : -1;
+  }
+  // A worker answered "noepoch <shard> <version>": it no longer holds that version (a snapshot set was deleted, or its live copy moved on). Correct our view of it
+  // until its next heartbeat, so the next route avoids it; that is not a failure of the node.
+  void forget_epoch(const std::string& node, const std::string& what) {
+    std::istringstream ls(what); std::string shard; long e = -1; ls >> shard >> e;
+    std::lock_guard<std::mutex> lk(mu_); auto it = nodes.find(node); if (it == nodes.end()) return;
+    it->second.sets[shard].erase(e); auto c = it->second.shards.find(shard); if (c != it->second.shards.end() && c->second == e) c->second = -2;
+  }
+  long model_version_locked() { const auto o = shard_names(cfg); auto it = o.empty() ? sh.end() : sh.find(o[0]); return it == sh.end() ? -1 : it->second.version; }
   // (caller holds mu_) Choose the node for the pipeline step starting at shard index `pos`: a live,
-  // non-suspect node holding a FRESH copy, preferring the longest run of consecutive shards
+  // non-suspect node holding a FRESH copy (or, for an epoch, a copy of that version), preferring the longest run of consecutive shards
   // (fewest network hops), then the least busy.
-  bool plan_one_locked(const std::vector<std::string>& order, size_t pos, const std::set<std::string>& bad, Seg& out, std::string& err) {
+  bool plan_one_locked(const std::vector<std::string>& order, size_t pos, const std::set<std::string>& bad, Seg& out, std::string& err, long epoch = -1) {
     double t = now(); Node* best = nullptr; size_t best_run = 0;
     for (auto& [nm, n] : nodes) {
       if (!alive(n) || n.suspect > t || bad.count(nm)) continue;
-      size_t run = 0; while (pos + run < order.size() && fresh_on(n, order[pos + run])) run++;
+      size_t run = 0; while (pos + run < order.size() && ok_on(n, order[pos + run], epoch)) run++;
       if (run == 0) continue;
       if (run > best_run || (run == best_run && std::make_pair(pack_key(n.sessions), n.inflight) < std::make_pair(pack_key(best->sessions), best->inflight))) { best = &n; best_run = run; }
     }
-    if (!best) { err = "no live node holds a fresh copy of shard '" + order[pos] + "'"; return false; }
+    if (!best) { err = epoch < 0 ? "no live node holds a fresh copy of shard '" + order[pos] + "'" : "no live node can serve shard '" + order[pos] + "' at version " + std::to_string(epoch); return false; }
     out.node = best->name; out.host = best->host; out.port = best->port; out.shards.assign(order.begin() + pos, order.begin() + pos + best_run);
     return true;
   }
@@ -257,13 +304,14 @@ class Master {
  public:
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
-    std::lock_guard<std::mutex> lk(trmu_); int step = (int)j.get("step").num();
+    training_beat_ = now(); std::lock_guard<std::mutex> lk(trmu_); int step = (int)j.get("step").num();
     if (step <= train_.step) train_.hist.clear();   // a new run (or a redone step) starts the curve again
     train_.active = j.get("active").b; train_.step = step; train_.steps = (int)j.get("steps").num(); train_.loss = j.get("loss").num(); train_.gnorm = j.get("gnorm").num();
     train_.lr = j.get("lr").num(); train_.tok_s = j.get("tok_s").num(); train_.updated = now();
     train_.hist.push_back(train_.loss); while (train_.hist.size() > 200) train_.hist.pop_front();
   }
   void req_begin(uint64_t id, int prompt_tokens) { std::lock_guard<std::mutex> lk(rmu_); ReqInfo r; r.id = id; r.start = now(); r.prompt_tokens = prompt_tokens; active_reqs_[id] = r; }
+  void req_version(uint64_t id, long v) { std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return; if (it->second.version >= 0 && it->second.version != v) it->second.moves++; it->second.version = v; }
   void req_progress(uint64_t id, int new_tokens) { std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it != active_reqs_.end()) it->second.new_tokens = new_tokens; }
   void req_end(uint64_t id, const std::string& err) {
     std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return;
@@ -300,6 +348,29 @@ class Master {
     }
     msg = "timed out waiting for node heartbeats"; return false;
   }
+  // Training mode: a trainer that keeps its working state in the workers' RAM does not touch the disk copies; the model stays in service and is served at
+  // an epoch (see update_epoch_locked): the live version at first, then every snapshot the trainer publishes. Turning it off waits (like maintenance off)
+  // until every live node has reported after the request and the model is consistent, so the version the sessions move to is the one the workers hold.
+  bool set_training(bool on, std::string& msg) {
+    if (on) {
+      if (maintenance_) { msg = "the model is in maintenance mode"; return false; }
+      if (!consistent(msg)) return false;   // there must be a complete model to keep serving
+      { std::lock_guard<std::mutex> lk(mu_); training_beat_ = now(); training_ = true; update_epoch_locked(); msg = "training mode on: serving version " + std::to_string(epoch_); }
+      log("TRAINING on: the model stays in service (%s)", msg.c_str()); return true;
+    }
+    if (!training_) { msg = "training mode was not on"; return true; }
+    const double t0 = now();
+    for (int i = 0; i < 80; i++) {
+      bool all_reported = true;
+      { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.last < t0) all_reported = false; }
+      if (all_reported) {
+        if (consistent(msg)) { std::lock_guard<std::mutex> lk(mu_); training_ = false; update_epoch_locked(); log("TRAINING off: back to the live model (%s)", msg.c_str()); return true; }
+        log("TRAINING stays on: %s", msg.c_str()); return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    msg = "timed out waiting for node heartbeats"; return false;
+  }
   // Grow the model while the swarm runs (docs/DESIGN.md, "Growing the model"). The grown model computes exactly what the old one did, so answers do not
   // change. Blocks are appended on top: new shards, created by the ordinary INIT with zero output projections at the new version. A wider MLP rewrites
   // every block shard. One fresh copy of each existing shard is prepared (GROWSTAGE) and only when ALL are ready are they committed, so a failure
@@ -308,7 +379,7 @@ class Master {
   bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg) {
     if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + std::to_string(cfg.ff) + ")"; return false; }
     if (new_ff == cfg.ff) new_ff = 0;
-    if (maintenance_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
+    if (maintenance_ || training_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
     if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
     Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff;
     if (!consistent(msg)) return false;
@@ -349,14 +420,14 @@ class Master {
   }
   void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
 
-  bool plan_route_locked(const std::set<std::string>& bad, std::vector<Seg>& out, std::string& err) {
+  bool plan_route_locked(const std::set<std::string>& bad, std::vector<Seg>& out, std::string& err, long epoch = -1) {
     auto order = shard_names(cfg); out.clear(); size_t pos = 0;
-    while (pos < order.size()) { Seg sg; if (!plan_one_locked(order, pos, bad, sg, err)) return false; pos += sg.shards.size(); out.push_back(sg); }
+    while (pos < order.size()) { Seg sg; if (!plan_one_locked(order, pos, bad, sg, err, epoch)) return false; pos += sg.shards.size(); out.push_back(sg); }
     return true;
   }
-  bool route_valid_locked(const std::vector<Seg>& route) {
+  bool route_valid_locked(const std::vector<Seg>& route, long epoch = -1) {
     double t = now();
-    for (auto& sg : route) { auto it = nodes.find(sg.node); if (it == nodes.end() || !alive(it->second) || it->second.suspect > t) return false; for (auto& sh_ : sg.shards) if (!fresh_on(it->second, sh_)) return false; }
+    for (auto& sg : route) { auto it = nodes.find(sg.node); if (it == nodes.end() || !alive(it->second) || it->second.suspect > t) return false; for (auto& sh_ : sg.shards) if (!ok_on(it->second, sh_, epoch)) return false; }
     return true;
   }
   void release_route_locked(Session& s) { for (auto& sg : s.route) { auto it = nodes.find(sg.node); if (it != nodes.end()) it->second.sessions--; } s.route.clear(); s.route_ok = false; }
@@ -389,7 +460,7 @@ class Master {
   // their rows, so each worker reads a layer's weights once for the whole batch (decode is memory/disk-bandwidth
   // bound: extra rows are nearly free). Any problem -> every member falls back to infer_step_single.
   std::string cfg_str() const { return std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + std::to_string(cfg.ff); }
-  static std::string route_sig(const std::vector<Seg>& r) { std::string k; for (auto& sg : r) { k += sg.node + ":"; for (auto& x : sg.shards) k += x + ","; k += ";"; } return k; }
+  static std::string route_sig(const std::vector<Seg>& r, long epoch) { std::string k = std::to_string(epoch) + "|"; for (auto& sg : r) { k += sg.node + ":"; for (auto& x : sg.shards) k += x + ","; k += ";"; } return k; }
   bool infer_step_batched(Session& s, const std::vector<int>& win, int pos, std::vector<float>& logits) {
     BReq r(&s, &win, pos, &logits);
     { std::lock_guard<std::mutex> lk(bmu_); bq_.push_back(&r); if (!bthread_) { bthread_ = true; std::thread([this] { batcher_loop(); }).detach(); } }
@@ -406,7 +477,7 @@ class Master {
         while ((int)bq_.size() < active_.load() && bq_.size() < kMaxBatch) if (bcv_.wait_until(lk, deadline) == std::cv_status::timeout) break;
         while (!bq_.empty() && batch.size() < kMaxBatch) { batch.push_back(bq_.front()); bq_.pop_front(); } }
       std::map<std::string, std::vector<BReq*>> groups;
-      { std::lock_guard<std::mutex> lk(mu_); for (auto* r : batch) groups[route_sig(r->s->route)].push_back(r); }
+      { std::lock_guard<std::mutex> lk(mu_); for (auto* r : batch) groups[route_sig(r->s->route, r->s->epoch)].push_back(r); }
       for (auto& kv : groups) { std::vector<BReq*> g = kv.second; std::thread([this, g] { run_group(g); }).detach(); }
     }
   }
@@ -415,7 +486,7 @@ class Master {
     for (auto* r : g) { std::lock_guard<std::mutex> lk(r->m); r->ok = ok; r->done = true; r->cv.notify_one(); }
   }
   bool run_group_impl(std::vector<BReq*>& g) {
-    std::vector<Seg> route; { std::lock_guard<std::mutex> lk(mu_); route = g[0]->s->route; if (route.empty() || !route_valid_locked(route)) return false; for (auto* r : g) if (!r->s->route_ok) return false; }
+    std::vector<Seg> route; const long epoch = g[0]->s->epoch; { std::lock_guard<std::mutex> lk(mu_); route = g[0]->s->route; if (route.empty() || !route_valid_locked(route, epoch)) return false; for (auto* r : g) if (!r->s->route_ok || r->s->epoch != epoch) return false; }
     const int B = (int)g.size(); const std::string cfgs = cfg_str();
     std::string table((size_t)B * 16, '\0'), body; long prefills = 0, decodes = 0;
     for (int i = 0; i < B; i++) {
@@ -428,9 +499,10 @@ class Master {
       std::string payload = table + body;
       { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
       auto t0 = std::chrono::steady_clock::now();
-      auto r = rpcm(sg.host, sg.port, "RUNB " + cfgs + " " + list + " " + std::to_string(B), &payload, 1000, 15000);
+      auto r = rpcm(sg.host, sg.port, "RUNB " + cfgs + " " + list + " " + std::to_string(B) + " " + std::to_string(epoch), &payload, 1000, 15000);
       { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
       if (!r.ok) {
+        if (r.line.rfind("ERR noepoch ", 0) == 0) { forget_epoch(sg.node, r.line.substr(12)); return false; }
         if (r.line.rfind("ERR busy", 0) != 0 && r.line.rfind("ERR nocache", 0) != 0) { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; log("pipeline: batch [%s] failed on %s (%s)", list.c_str(), net::disp(sg.node).c_str(), r.line.c_str()); }
         return false;
       }
@@ -448,28 +520,32 @@ class Master {
     if (maintenance_) throw ServiceUnavailable("model update in progress; try again shortly");
     const int W = (int)win.size();
     const std::string cfgs = std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + std::to_string(cfg.ff);
-    std::set<std::string> bad; int failures = 0, busy_n = 0; bool prefill = (pos <= 0 || pos >= W); bool busy = false;
+    std::set<std::string> bad; int failures = 0, busy_n = 0; bool prefill = (pos <= 0 || pos >= W); bool busy = false; long planned_version = -1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     for (;;) {
       { std::lock_guard<std::mutex> lk(mu_); std::string err;
-        if (!s.route_ok || !route_valid_locked(s.route)) {
+        if (!s.route_ok || !route_valid_locked(s.route, s.epoch)) {
           release_route_locked(s);
-          if (!plan_route_locked(bad, s.route, err)) throw std::runtime_error("pipeline unavailable: " + err);
+          const long e = pick_epoch_locked(s.epoch);   // while training: the model keeps being served at a published version (a session keeps its own while it can)
+          if (!plan_route_locked(bad, s.route, err, e)) throw std::runtime_error("pipeline unavailable: " + err);
+          s.epoch = e; planned_version = e >= 0 ? e : model_version_locked(); if (s.version >= 0 && s.version != planned_version) s.moves++; s.version = planned_version;
           s.route_ok = true; for (auto& sg : s.route) { nodes[sg.node].sessions++; bool seen = false; for (auto& t : s.touched) if (t.node == sg.node) seen = true; if (!seen) s.touched.push_back(sg); }
           if (pos > 0) prefill = true;   // new route => its KV caches are cold
         } }
+      if (planned_version >= 0) { req_version(s.id, planned_version); planned_version = -1; }
       const int p0 = prefill ? 0 : pos, n = W - p0;
       std::string x((const char*)&win[p0], (size_t)n * sizeof(int)), why; bool ok = true; busy = false;
       for (size_t h = 0; h < s.route.size() && ok; h++) {
         const Seg& sg = s.route[h]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
         auto t0 = std::chrono::steady_clock::now();
-        auto r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list, &x, 1000, 15000);
+        auto r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list + " " + std::to_string(s.epoch), &x, 1000, 15000);
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
         if (r.ok) { st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); long us = atol(r.line.c_str() + 2); st_worker_us += us;
                     long o = single_hop_us_.load(); single_hop_us_.store(o == 0 ? us : o + (us - o) / 8); x = std::move(r.payload); continue; }
         ok = false; why = sg.node + ": " + r.line;
         if (r.line.rfind("ERR busy", 0) == 0) busy = true;           // capacity, not failure: wait and retry, do not blame the node
+        else if (r.line.rfind("ERR noepoch ", 0) == 0) { forget_epoch(sg.node, r.line.substr(12)); std::lock_guard<std::mutex> lk(mu_); s.route_ok = false; }   // that node no longer holds the version: plan around it
         else if (r.line.rfind("ERR nocache", 0) != 0) {   // a real failure (not just a cold cache): avoid that node
           bad.insert(sg.node); { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].suspect = now() + 3.0; s.route_ok = false; }
           log("pipeline: [%s] failed on %s (%s) - re-routing", list.c_str(), net::disp(sg.node).c_str(), r.line.c_str());
@@ -499,9 +575,10 @@ class Master {
         if (machines.insert(n.host).second) net_hw += n.cores;                                              // hardware threads: count each machine once
         if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
+      Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
       nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
-          .set("last_seen_s_ago", now() - n.last).set("shards", shs)
+          .set("last_seen_s_ago", now() - n.last).set("shards", shs).set("snapshot_sets", sts)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
           .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
           .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
@@ -516,10 +593,12 @@ class Master {
       any_lost |= (s.created && fresh == 0); any_deg |= (!s.created || fresh < R);
       sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies", copies));
     }
-    Json model = Json::object(); model.set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d);
+    Json model = Json::object(); model.set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
+    // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
+    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", training_ && epoch_ >= 0 ? epoch_ : model_version_locked()).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
     Json pipe = Json::object(), route = Json::array(); { auto order = shard_names(cfg); size_t pos = 0; std::set<std::string> none; bool ok = true;
-      while (pos < order.size()) { Seg seg; std::string err; if (!plan_one_locked(order, pos, none, seg, err)) { ok = false; pipe.set("error", err); break; }
+      while (pos < order.size()) { Seg seg; std::string err; if (!plan_one_locked(order, pos, none, seg, err, training_ ? epoch_ : -1)) { ok = false; pipe.set("error", err); break; }
         Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); pos += seg.shards.size(); }
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
@@ -538,7 +617,7 @@ class Master {
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
       auto one = [&](const ReqInfo& r, bool done) { snprintf(idb, sizeof idb, "%08llx", (unsigned long long)(r.id & 0xffffffffull)); double secs = (done ? r.end : t) - r.start;
-        Json j = Json::object(); j.set("id", std::string(idb)).set("prompt_tokens", r.prompt_tokens).set("new_tokens", r.new_tokens).set("seconds", secs).set("tok_per_s", secs > 0 ? r.new_tokens / secs : 0.0).set("error", r.error); return j; };
+        Json j = Json::object(); j.set("id", std::string(idb)).set("version", r.version).set("moved", r.moves).set("prompt_tokens", r.prompt_tokens).set("new_tokens", r.new_tokens).set("seconds", secs).set("tok_per_s", secs > 0 ? r.new_tokens / secs : 0.0).set("error", r.error); return j; };
       for (auto& kv : active_reqs_) ra.push(one(kv.second, false));
       for (auto& r : recent_reqs_) rr.push(one(r, true)); }
     reqs.set("active", ra).set("recent", rr);
@@ -547,7 +626,7 @@ class Master {
       tr.set("active", act).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
     { std::lock_guard<std::mutex> lk2(tpmu_); Json th = Json::array(); for (double v : tput_) th.push(v); perf.set("tok_s_history", th).set("tok_s_now", tput_.empty() ? 0.0 : tput_.back()); }
     Json out = Json::object();
-    out.set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -575,6 +654,7 @@ class DistBackend : public Backend {
       if (!emit(next)) break;
     }
     } catch (std::exception& e) { rlog.err = e.what(); throw; }
+    g_served.version = ses.version; g_served.moved = ses.moves;
   }
   Json status() override { return m_.status(); }
   std::string ui() override { return dashboard_html(m_.status().dump()); }
@@ -583,6 +663,11 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/maintenance") {
       try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_maintenance(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
+      return true;
+    }
+    if (method == "POST" && path == "/admin/training") {
+      try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_training(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }

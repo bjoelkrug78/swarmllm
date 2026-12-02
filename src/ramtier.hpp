@@ -65,6 +65,11 @@ class ShardCache {
     if (it->second.pins == 0 && !it->second.loading) { resident_ -= it->second.bytes; e_.erase(it); cv_.notify_all(); }
     else it->second.stale = true;
   }
+  void invalidate_family(const std::string& shard) {   // the keys "shard", "shard#t" (training state) and "shard@E" (a published epoch)
+    std::vector<std::string> keys;
+    { std::lock_guard<std::mutex> lk(mu_); for (auto& [k, e] : e_) if (k == shard || k == shard + "#t" || k.rfind(shard + "@", 0) == 0) keys.push_back(k); }
+    for (auto& k : keys) invalidate(k);
+  }
   size_t resident_bytes() { std::lock_guard<std::mutex> lk(mu_); return resident_; }
   size_t capacity() const { return cap_fn_(); }   // dynamic: the RAM quota minus what KV caches currently use
   // The capacity just shrank (KV caches grew): evict unpinned shards until we fit again. false if pinned shards prevent it.

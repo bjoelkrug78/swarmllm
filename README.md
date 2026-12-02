@@ -183,8 +183,11 @@ One trainer process still drives each step and relays every activation, and so f
 to 4.9M parameters.
 
 `corpus.txt` is any text file (the model is byte-level: no tokenizer, 256 symbols) of at least 4 x (ctx+1) bytes. Notes:
-- The master keeps the model **out of service while it trains** (the dashboard badge says MAINTENANCE, API requests get HTTP 503) and brings it
-  back when the run ends. `--steps` is the length of the whole run (the learning-rate schedule covers it); `--stop-after N` pauses after step N.
+- **The model keeps answering while it trains.** With the working state in the workers' RAM (the default) the disk copies do not change during the run, so
+  the master serves the version the run started from and then each snapshot as it is published (`--snapshot-every`); a request is answered entirely by
+  the version it started on, and API responses say which one (`"swarm": {"version": 100, "moved": 0}`; `ctl status` and the dashboard show the version
+  being served). Only a run that cannot keep its state in RAM (`--no-ram`) takes the model out of service (MAINTENANCE badge, HTTP 503) until it ends
+  (`tests/servetrain_demo.sh`). `--steps` is the length of the whole run (the learning-rate schedule covers it); `--stop-after N` pauses after step N.
 - **Resuming**: run the same command again. Every shard's optimizer state records the step it was left at, so training continues there, also
   after a crash of the trainer or of the whole swarm. A worker that dies mid-step makes the trainer redo that step on the remaining workers.
 - Each worker needs room for the weights, the optimizer state (2x the weights) and, briefly, a staged copy of the next version. The optimizer
@@ -214,6 +217,9 @@ formatted as `User: ...` / `Assistant:` text).
     # OpenAI chat completions
     curl -s localhost:7080/v1/chat/completions -d '{"max_tokens":100,"messages":[{"role":"user","content":"Hello"}]}'
     # also: GET /v1/models, POST /v1/messages/count_tokens, GET /status, GET /health
+
+A non-streaming response from a swarm also carries `"swarm": {"version": N, "moved": M}`: the model version that computed the answer (the number of
+optimizer steps it has been trained for) and how often the request was moved to another version while it ran (normally 0).
 
 To point Claude Code at it: `ANTHROPIC_BASE_URL=http://127.0.0.1:7080 ANTHROPIC_AUTH_TOKEN=x ANTHROPIC_MODEL=swarmllm-0 claude`
 (the model name is set by `master --name`). The interface works; the tiny model will not be a useful coding agent.
@@ -298,6 +304,7 @@ run them next to a real swarm on the same ports):
 
 | script | what it checks |
 |---|---|
+| `tests/servetrain_demo.sh` | serving while training: request streams run for a whole distributed run without one failing; every answer is bit-identical to the single-process model of the version that served it; long requests stay on the version they started on; a killed trainer leaves the swarm serving and a restart completes the run identically |
 | `tests/election_demo.sh` | workers find the swarm with no `--master`; the master is killed and a worker takes over (identical answers); the old master does not depose it; a gateway keeps its address across the failover; a worker refuses a stale-term command; a frozen leader is replaced and steps down; a worker away during training comes back and its outdated shards are repaired automatically |
 | `tests/microbatch_demo.sh` | micro-batch pipelining: weights bit-identical for 1, 2, 4 micro-batches and to single-process training; faster |
 | `tests/dp_demo.sh` | data parallelism (`--dp 2`): bit-identical to single-process `train --dp-groups 2`; refused without enough replicas; faster |
@@ -322,8 +329,8 @@ run them next to a real swarm on the same ports):
 - **A worker shows address `127.0.0.1` and requests fail** - you forgot `--host <its real address>` on a multi-machine setup.
 - **`master refused: name '...' is already in use`** - another live worker already uses that identity (a data directory copied to a second machine, or the same `--name`). Give the second worker a fresh `--dir`.
 - **`another worker is already using DIR`** - a worker is running on that directory; a second one on this machine needs its own `--dir`.
-- **HTTP 503 `model update in progress`** - a `push` or a training run is in progress (or was interrupted). It clears when the run ends. After a
-  crash, run the same `dtrain` command again (it resumes and finishes cleanly), or run `push` again.
+- **HTTP 503 `model update in progress`** - a `push`, a growth or a training run that could not keep its state in RAM (`--no-ram`) is in progress (or was
+  interrupted). It clears when the run ends. After a crash, run the same `dtrain` command again (it resumes and finishes cleanly), or run `push` again.
 - **`training stopped: ...`** - the trainer gave up after its retries (for example too few live workers). The model is consistent at the last
   committed step; fix the cause and run the same `dtrain` command again.
 - **`cannot start: shards are at different optimizer steps`** - a previous run was killed in the very middle of its commit and the staged

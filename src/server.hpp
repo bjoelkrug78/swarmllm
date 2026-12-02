@@ -124,6 +124,7 @@ class Server {
   // Runs generation; streams safe text through emit(). Returns {output_tokens, hit_stop}.
   std::pair<int, bool> generate(const std::string& prompt, const Gen& g, const std::function<void(const std::string&)>& emit) {
     std::vector<int> toks; for (unsigned char ch : prompt) toks.push_back(ch);
+    g_served = Served{};
     std::mt19937_64 rng(std::chrono::steady_clock::now().time_since_epoch().count());
     size_t hold = 0; for (auto& s : g.stops) hold = std::max(hold, s.size());
     std::string out; size_t emitted = 0; int n = 0; bool stopped = false;
@@ -185,6 +186,7 @@ class Server {
         r.set("id", id).set("type", "message").set("role", "assistant").set("model", name_).set("content", c)
             .set("stop_reason", stopped ? "end_turn" : "max_tokens").set("stop_sequence", Json())
             .set("usage", Json::object().set("input_tokens", prompt.size()).set("output_tokens", n));
+        if (g_served.version >= 0) r.set("swarm", Json::object().set("version", g_served.version).set("moved", g_served.moved));   // which version of the model answered
         return respond(fd, 200, r.dump());
       }
       streaming = true;

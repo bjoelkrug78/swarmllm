@@ -25,7 +25,8 @@ nodes coming and going, and be able to train itself.
   its newest ctx/2 tokens and re-prefills (the local model and the cluster use the same policy and therefore agree exactly).
 - **Versions and weight updates**: every shard has a version. `push` writes a new version to every node holding a copy while the
   master keeps the model out of service (HTTP 503). It resumes only when every shard has a live copy and ALL shards are at one
-  version, judged on heartbeats received *after* the update (a stale view would make the check meaningless).
+  version, judged on heartbeats received *after* the update (a stale view would make the check meaningless). A training run that keeps its
+  state in RAM needs no such gate: the model is served at published versions meanwhile (see "Training and serving at the same time").
 - **Numerics contract**: every matrix element is one sequential fma chain over k, independent of the kernel, the thread count and the
   batching. So cached == recomputed == pipelined == batched, bit for bit (all tested).
 - **Observability**: `ctl status|watch`, `/status` JSON, browser dashboard `/ui`, per-request log.
@@ -100,7 +101,7 @@ one bit, and single-machine and distributed training drifted apart after step 47
 47, different weights after the update) found it.
 
 Limits: forward passes are computed twice (recompute); the trainer holds every hop's input for the batch; there is no data parallelism (the
-replicas are for redundancy, one primary does each shard's work in a step); the model is out of service while training; a replica costs about
+replicas are for redundancy, one primary does each shard's work in a step); the model is out of service while training only for a run that cannot keep its state in RAM (see "Training and serving at the same time"); a replica costs about
 3x the weights on disk (weights + AdamW state) plus a staged copy in flight; the toy model trains at ~1,600 tokens/s across the swarm versus
 ~15,000 on one machine because each step crosses the network several times; all workers are assumed to run the same build.
 
@@ -148,41 +149,62 @@ Simulation on one shared 144-core machine; absolute numbers are not representati
   aggregate (batches run in lockstep and lose the free overlap between workers); disk-bound: identical (concurrent sessions
   already share each disk load through the RAM cache). It only engages when a hop costs >= 0.6 ms of worker compute.
 
-## Training and serving at the same time - design, not built
-Today they exclude each other: `dtrain` puts the master into maintenance (HTTP 503) because a step rewrites the shards one after another, so a
-request that ran through the pipeline at that moment would pass layers of two different versions, and every KV cache computed on the old
-weights would be wrong. The idea is to use the redundancy instead: **part of the pool trains while the other part serves a frozen snapshot, and
-finished training results are published to the serving part.**
+## Training and serving at the same time (built for one pool of replicas; separate pools are not)
+Without this, `dtrain` would have to put the master into maintenance (HTTP 503): a step rewrites the shards one after another, so a request that ran
+through the pipeline at that moment would pass layers of two different versions, and every KV cache computed on the old weights would be wrong. What is
+built instead uses the RAM-resident training state ("Write endurance"): while a run keeps its working state in the workers' RAM, **the files on disk do
+not change**, so they can be served, and the trainer publishes new versions by writing snapshot sets.
 
-- **Two replica roles per shard.** A *serve* replica holds weights only (W bytes) and never changes within an epoch. A *train* replica holds the
-  working weights plus the Adam state (3W bytes: weights, m, v). Placement keeps R_serve copies and R_train copies on distinct nodes, each role
-  repaired within its own pool by the same reconciler. A node can change role (drop the optimizer state / fetch it).
-- **Epoch** = a published model version: every shard at the same optimizer step. Training already produces these at step boundaries
-  (`find_start` detects a torn commit), so the trainer only has to say "step S is committed and consistent: publish".
-- **Publish.** The master numbers the epoch; serve replicas `FETCH` the weights-only image of each shard (peer to peer; a replica that already
-  has the new epoch seeds the others, so the training pool is not the bottleneck) and stage it next to the live one. Nothing is routed to it yet.
-- **Switch.** Only when every shard has R_serve fresh copies of epoch E does the master route *new* sessions to E. A session is pinned to the
-  epoch it started on (its KV cache is only valid there); sessions in flight finish on E-1, then E-1's files are deleted. A worker therefore holds
-  two epochs only transiently, and serving never pauses.
-- **Gate.** The trainer evaluates the candidate epoch on validation data before publishing (every N steps, or only when it improved), so a run
-  that diverges never reaches users; rolling back means re-publishing an older epoch that is still kept.
-- **Failures stay in their pool.** Losing training nodes does not touch serving and the other way round. Training can also stop and restart
-  freely.
-- **Visible staleness.** `/status` shows the training step and the served epoch; answers can carry the epoch they were computed from, so a
-  test can check "answer == local model at that epoch".
+- **Epoch = a model version.** Every shard's version goes up by one per optimizer step, so a version names one consistent model. A worker can serve
+  shard S at version E if its live disk copy has exactly that version or it holds the snapshot set of it. Workers report both in their heartbeat
+  (`shard version` for the live copy, `shard@version` for each complete set), and the cache of weights is keyed `shard@E`: a given key never changes
+  its content, so a training step does not throw the served model out of the cache (the training state has its own key, `shard#t`).
+- **Publish.** A snapshot (every `--snapshot-every` steps, and the final one) *is* the publication: each replica writes its own set, so every replica of
+  every shard can serve it and nothing has to be copied. The master computes the **served epoch**: the newest version for which every shard has a live
+  node that can serve it. New sessions start there; the first one is the version the run started from, so the model never stops answering.
+- **Pinning.** A session is pinned to the epoch it started on: its route consists of nodes that can serve that version, the epoch is sent with every
+  `RUN`/`RUNB` (sessions on different epochs are never batched together) and the worker refuses a step at another epoch than its KV caches belong to.
+  A long generation therefore finishes on the version it began with while new requests already get the next one. If its version vanishes (a node
+  died, a set was deleted) the master re-plans onto the current epoch and re-prefills, the same recovery as for a failed hop.
+- **Retention.** The trainer keeps the previous snapshot as well (`TSNAPGC`), a set younger than 30 s is never deleted (the master's view of a worker is
+  a heartbeat old, and snapshots can come faster than that), and a worker never deletes a set that one of its sessions is pinned to; such leftovers go as
+  soon as the sessions end. A worker asked for a version it no longer holds answers `noepoch <shard> <version>`: the master corrects its view and plans
+  around it (it is not a failure of the node).
+- **Switch back.** At the end of the run the final snapshot is restored as the live copy (`TRESTORE`), then the master leaves training mode (it waits
+  for a heartbeat from every node and checks that all shards are at one version, like leaving maintenance) and only then are the sets deleted.
+- **What the master does meanwhile.** Repair (copying replicas, dropping surplus ones) is paused: a copy would read a worker's RAM state. Growing is
+  refused. If the trainer stops reporting for 10 minutes (it died) the master leaves training mode by itself and serves the disk copies - the version the
+  run started from - until a new run starts or the workers settle their RAM state to disk.
+- **Visible.** `/status` has a `serving` block (`mode`: live, training or maintenance, and the `version` being served; the dashboard shows it), each node
+  lists its `snapshot_sets`, the recent requests show the version they were computed with, and every non-streaming API response carries
+  `"swarm": {"version": V, "moved": n}` (n > 0: the request had to be moved to another version while it ran).
+- **Not covered / limits.** A run that cannot keep its state in RAM (`--no-ram`, a worker without tmpfs) still takes the model out of service. The
+  served version lags the training step by up to one snapshot interval plus a second or two. Serving and training run on the SAME workers, so on one
+  machine this shows correctness, not a speed benefit. A node that holds neither the live copy nor a set of the epoch is not used for it, so while a
+  node is down its shards have one replica fewer for new epochs.
 
-Cost, honestly. 2 serve + 2 train copies is "4x redundancy" in copies, but in bytes it is 2W + 2 x 3W = **8W** against 2W today, because train
-replicas carry the optimizer state. Cheaper variants: one train replica plus a periodic checkpoint (5W), or optimizer state on the primary train
-replica only (6W; losing it restarts Adam's moments from zero, a hiccup rather than a loss). On a capacity-bound cluster that is the price of
-never pausing, so `(R_serve, R_train)` is a policy knob, and a cluster can run all-serve and flip nodes to training when a run starts.
+What it costs in disk space per replica during a run: the live copy (3W: weights and optimizer state) plus up to two sets (3W each; more when snapshots come
+faster than every 30 s) = 9W, instead of the 6W of an ordinary RAM-resident run; in RAM the training state (3W) as before.
 
-The second train copy is not wasted: with R_train = 2 the two replicas can be **data-parallel workers** (roadmap item 1), each taking part of the
-batch, with the gradients reduced in a fixed order so the result never depends on timing.
+**Tested** (`tests/servetrain_demo.sh`, all on one machine): three request streams and a stream of 400-token requests run against a 4-worker swarm for a
+whole 200-step run with a snapshot every 25 steps. No request fails or gets a 503; the master is never in maintenance mode; **every answer is bit-identical
+to the answer of a single-process model trained for exactly as many steps as the version that served it** (1,600+ answers checked); long requests finish
+on the version they started on, also when a newer one is already served; the served version never goes back; the final weights are identical to
+single-process training; the snapshot sets are cleaned up. Second scenario: the trainer is killed (`kill -9`) in the middle - the swarm keeps serving the
+last published version, then falls back to the disk copies after the silence timeout, a restarted trainer completes the run and the weights are again
+identical; no request fails on the way.
 
-How it would be tested (all on one machine, where the pools share cores, so it shows correctness, not the speed benefit): (1) while training
-runs, a poller sends requests continuously; none gets a 503 and every answer equals the local model at the epoch the answer names, never a
-mixture; (2) a train node and a serve node are killed in the middle of a publish; serving is unaffected and the publish completes; (3) the last
-epoch's weights are identical to single-process training.
+**The fuller idea (not built): separate pools.** Part of the swarm trains while the rest serves a frozen snapshot, and finished results are published to
+the serving part. It would use two replica roles per shard: a *serve* replica holds weights only (W) and never changes within an epoch; a *train*
+replica holds the working weights plus the Adam state (3W), each role repaired within its own pool and a node able to change role. Publishing means
+serve replicas `FETCH` the weights-only image of each shard peer to peer (a replica that has it seeds the others) and the master routes new sessions to
+the epoch only when every shard has R_serve fresh copies of it. Failures stay in their pool (losing training nodes does not touch serving). 2 serve + 2
+train copies is "4x redundancy" in copies but 2W + 2 x 3W = **8W** in bytes against 2W today; cheaper variants: one train replica plus a periodic
+checkpoint (5W), or the optimizer state on the primary train replica only (6W; losing it restarts Adam's moments from zero, a hiccup rather than a loss).
+`(R_serve, R_train)` would be a policy knob. The second train copy is not wasted: with R_train = 2 the replicas can be **data-parallel workers** (built:
+`dtrain --dp`). A **gate** would evaluate a candidate epoch on validation data before publishing, so a run that diverges never reaches users, and
+rolling back would mean re-publishing an older epoch that is still kept. What is built is the epoch machinery (versions, pinning, publication by
+snapshot, switch); pools, the gate and weights-only serve replicas are the missing part.
 
 ## The volunteer worker (SETI@home style) - design, partly built
 Target: someone installs the worker and runs
@@ -454,10 +476,10 @@ time that is its share of what the whole swarm can serve. (Called a *budget* her
 
 ## Roadmap
 Built so far (each with a test): vectorized training kernels, resumable training, distributed training with RAM-resident state, snapshots and a write budget,
-micro-batch pipelining and data parallelism, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
+serving the model at published versions while it trains, micro-batch pipelining and data parallelism, an elected master with a LAN beacon, gateways and fenced trainer commands, growth of models, checkpoints and a
 running swarm. Next, roughly in the order they pay off:
 1. Distributed training that scales further: worker-to-worker activation transfer so the trainer is not a relay, a trainer that survives a failover without being restarted, asynchronous variants for slow links.
-2. Train and serve at the same time (published epochs, separate replica pools); then the fair-use budget per node with its training reserve.
+2. Separate replica pools for training and serving (weights-only serve replicas, a validation gate before publishing); the fair-use budget per node with its training reserve.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
 4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.
 5. Growth beyond depth and MLP width: blocks inserted in the middle (shard names must stop encoding position), then sparse (MoE) models and sub-layer sharding for capacity-only growth.

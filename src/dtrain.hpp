@@ -52,14 +52,18 @@ class DistTrainer {
     printf("distributed training on %zu hops: %zu bytes of data, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), data.size(), count_params(cfg_), o_.batch, T, done + 1, o_.steps);
     const int last = (o_.stop_after > 0 && o_.stop_after < o_.steps) ? o_.stop_after : o_.steps;
     if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
-    set_maintenance(true);   // the model changes with every step: keep it out of service
-    struct Resume { DistTrainer* t; ~Resume() { t->set_maintenance(false); } } resume{this};
+    // With the working state in the workers' RAM the disk copies are not touched while training runs, so the model stays in service: the master serves
+    // it at a published version (the one this run starts from, then every snapshot). Otherwise the model changes on disk with every step: out of service.
+    hold_ = (o_.ram && set_training(true)) ? Hold::Serving : Hold::None;
+    struct Resume { DistTrainer* t; ~Resume() { t->release(); } } resume{this};
     if (o_.ram) {
       ram_ = enter_ram_mode();
-      if (ram_) printf("working state kept in the workers' RAM, snapshot to disk every %d steps and at the end\n", o_.snapshot_every);
+      if (ram_) printf("working state kept in the workers' RAM, snapshot to disk every %d steps and at the end%s\n", o_.snapshot_every, hold_ == Hold::Serving ? "; the model stays in service (served at its last snapshot)" : "");
       else fprintf(stderr, "note: a worker cannot keep the training state in RAM (no tmpfs, or not enough RAM): committing every step to disk instead\n");
     }
-    auto t0 = std::chrono::steady_clock::now(); long cur = done; snap_every_ = o_.snapshot_every; long next_snap = done + snap_every_;
+    if (hold_ == Hold::Serving && !ram_) { set_training(false); hold_ = Hold::None; }
+    if (hold_ == Hold::None) { set_maintenance(true); hold_ = Hold::Maintenance; }
+    auto t0 = std::chrono::steady_clock::now(); long cur = done; snap_every_ = o_.snapshot_every; long next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0;   // snapshots sit on multiples of the interval, also after a resume
     try {
       for (int step = (int)done + 1; step <= last; step++) {
         float gn = 0; double loss = run_step(step, data, ntr, gn); cur = step;
@@ -68,7 +72,7 @@ class DistTrainer {
         if (step % o_.log_every == 0 || step == (int)done + 1 || step == last) {
           printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, lr_at(step, o_.steps, o_.lr), (double)(step - done) * o_.batch * T / secs); fflush(stdout);
         }
-        if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) { snapshot(step); next_snap = step + snap_every_; }
+        if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) { snapshot(step); next_snap = (step / snap_every_ + 1) * snap_every_; }
       }
     } catch (FatalStep& e) { fprintf(stderr, "training stopped: %s\n", e.what()); return 1; }   // a torn commit: leave the RAM state exactly as it is, the next run completes it
     catch (std::exception& e) {
@@ -104,6 +108,19 @@ class DistTrainer {
     try { Json r = Json::parse(net::http_call(o_.master, "POST", "/admin/maintenance", on ? "{\"on\":true}" : "{\"on\":false}"));
       if (!r.get("ok").b) fprintf(stderr, "master: %s\n", r.get("message").s.c_str()); }
     catch (std::exception& e) { fprintf(stderr, "maintenance %s failed: %s\n", on ? "on" : "off", e.what()); }
+  }
+  // Training mode of the master: the model stays in service and is served at published versions. false = the master refused (or is an older one):
+  // the caller falls back to maintenance mode.
+  bool set_training(bool on) {
+    try { Json r = Json::parse(net::http_call(o_.master, "POST", "/admin/training", on ? "{\"on\":true}" : "{\"on\":false}"));
+      if (!r.get("ok").b) { fprintf(stderr, "master: %s%s\n", r.get("message").s.c_str(), on ? " (the model is out of service during this run)" : ""); return false; }
+      return true; }
+    catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s\n", e.what()); return false; }
+  }
+  enum class Hold { None, Serving, Maintenance }; Hold hold_ = Hold::None;
+  void release() {   // give the model back to the master's normal mode (once)
+    const Hold h = hold_; hold_ = Hold::None;
+    if (h == Hold::Serving) set_training(false); else if (h == Hold::Maintenance) set_maintenance(false);
   }
   void read_config(const Json& st) { const Json& c = st.get("config"); cfg_.vocab = (int)c.get("vocab").num(); cfg_.d = (int)c.get("d").num(); cfg_.layers = (int)c.get("layers").num(); cfg_.heads = (int)c.get("heads").num(); cfg_.ctx = (int)c.get("ctx").num(); cfg_.ff = (int)c.get("ff").num(); }
   std::string cfgs() const { return std::to_string(cfg_.vocab) + " " + std::to_string(cfg_.d) + " " + std::to_string(cfg_.layers) + " " + std::to_string(cfg_.heads) + " " + std::to_string(cfg_.ctx) + " " + std::to_string(cfg_.ff); }
@@ -226,12 +243,18 @@ class DistTrainer {
       return false;
     }
     snap_every_ = std::max(o_.snapshot_every, snap_every_ / 2);
-    ask_all(nodes, "TSNAPGC " + std::to_string(step)); return true;
+    // While the model is served from the snapshots the one before this stays too: sessions that began on it finish there, and the master moves to the new
+    // one only once every shard has it. (Otherwise only the newest set is kept: a set is a full copy of weights and optimizer state.)
+    ask_all(nodes, "TSNAPGC " + std::to_string(hold_ == Hold::Serving && last_snap_ >= 0 ? last_snap_ : step) + " " + std::to_string(hold_ == Hold::Serving ? kServeGraceS : 0)); last_snap_ = step; return true;
   }
+  long last_snap_ = -1;   // the newest complete snapshot of this run
+  static constexpr int kServeGraceS = 30;   // while the model is served from snapshots, a set stays at least this long (the master's view of a worker is a heartbeat old)
   void finish_ram(long step) {   // training ended with a consistent model at `step`: make it durable and go back to ordinary files
     if (!ram_) return;
     if (!snapshot(step, true)) { fprintf(stderr, "the final snapshot failed: the training state stays in the workers' RAM; run the same command again to continue or to retry\n"); return; }
-    auto nodes = alive_nodes(); ask_all(nodes, "TRESTORE " + std::to_string(step)); ask_all(nodes, "TSNAPGC 4611686018427387904"); ram_ = false;
+    auto nodes = alive_nodes(); ask_all(nodes, "TRESTORE " + std::to_string(step)); ram_ = false;   // the disk copies are now the final model
+    release();                                                                                         // the master goes back to serving them (sessions on the last snapshot carry on: it is the same version)
+    ask_all(nodes, "TSNAPGC 4611686018427387904");                                                     // and only now the snapshot sets can go
   }
   long common_snapshot(const std::vector<Addr>& nodes) {   // the newest step for which every shard has a complete set on some node, or -1
     std::map<std::string, std::set<long>> have;
@@ -255,6 +278,7 @@ class DistTrainer {
     long lo = LONG_MAX, hi = -1; for (auto& [sh, t] : best) { lo = std::min(lo, t); hi = std::max(hi, t); }
     if (lo >= 0 && hi - lo <= 1 && hi >= snap) return;   // the live state is complete, consistent and not older than the snapshots (a one-step gap is a torn commit: find_start completes it)
     fprintf(stderr, "restoring the snapshot at step %ld (the live shards are at steps %ld..%ld)\n", snap, lo, hi);
+    set_maintenance(true);   // the live copies are replaced under the served model: out of service for the moment, so no answer mixes the two versions
     ask_all(nodes, "TRESTORE " + std::to_string(snap));
   }
   void abort_all(const Json* st) {

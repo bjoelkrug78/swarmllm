@@ -59,6 +59,7 @@ function render(s){
   c.appendChild(card('RAM quota',hs(n.ram_quota_bytes),'in use '+hs(n.ram_in_use_bytes)));
   c.appendChild(card('machine disks free',hs(n.machine_fs_free_bytes),'of '+hs(n.machine_fs_total_bytes)));
   c.appendChild(card('model',hs(n.model_bytes),'x'+s.replication+' = '+hs(n.model_stored_bytes)+' stored'));
+  var sv=s.serving||{};if(sv.mode)c.appendChild(card('serving version',sv.version>=0?String(sv.version):'-',sv.mode==='training'?'a published snapshot, training goes on':sv.mode==='maintenance'?'out of service':'the live model'));
   c.appendChild(card('usable capacity',hs(n.usable_model_bytes),((n.model_fill||0)*100).toFixed(2)+'% full'));
   var steps=(p.prefill_steps||0)+(p.decode_steps||0),now=Date.now();
   if(prev){var dt=(now-prev.t)/1000;if(dt>0){hist.push(Math.max(0,(steps-prev.s)/dt));if(hist.length>60)hist.shift()}}

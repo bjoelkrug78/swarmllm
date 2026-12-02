@@ -67,7 +67,7 @@ class Worker {
  public:
   explicit Worker(WorkerOpts o)
       : o_(std::move(o)), reserve_(o_.ram_quota ? std::min<size_t>(64u << 20, o_.ram_quota / 8) : 0), kv_max_(o_.ram_quota ? (size_t)(o_.ram_quota * o_.kv_frac) : 0),
-        cache_([this](const std::string& s) { return path(s, ".bin"); }, [this] { return weight_cap(); }, o_.policy, o_.prefetch) {}
+        cache_([this](const std::string& s) { return cache_path(s); }, [this] { return weight_cap(); }, o_.policy, o_.prefetch) {}
 
   void run() {
     fs::create_directories(o_.dir + "/shards");
@@ -95,12 +95,12 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); maybe_elect(); ram_settle(); writes_save(); expire_sessions(120.0); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); maybe_elect(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
  private:
-  struct Sess { std::mutex m; std::vector<KVLayer> layers; double last = 0; size_t bytes = 0; };
+  struct Sess { std::mutex m; std::vector<KVLayer> layers; double last = 0; size_t bytes = 0; long epoch = -1; };   // epoch: the model version its KV caches belong to (-1: the live model)
   WorkerOpts o_; size_t reserve_, kv_max_; ShardCache cache_;
   std::mutex mu_;   // disk operations
   std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
@@ -270,6 +270,35 @@ class Worker {
   // is written last: a set is complete only with it). After a reboot the trainer restores the newest set that every shard has (TRESTORE).
   std::mutex rmu_; std::set<std::string> ramset_; std::string ramdir_; std::atomic<bool> ram_active_{false}; std::atomic<size_t> ram_train_{0};
   std::string dpath(const std::string& s, const std::string& ext) { return o_.dir + "/shards/" + s + ext; }   // the disk copy, whatever the mode
+  long disk_version(const std::string& s) { std::ifstream f(dpath(s, ".ver")); long v; return (f >> v) ? v : -1; }
+  // What a cache key stands for. "name": the shard's live DISK copy (serving never reads the RAM working state); "name#t": the TRAINING state (the RAM copy
+  // while the shard is in RAM mode); "name@E": the model of version E (an EPOCH: the live disk copy if that is its version, otherwise the snapshot set that
+  // holds it), which is what lets the model be served while training goes on.
+  std::string cache_path(const std::string& key) {
+    const auto hash = key.find('#'); if (hash != std::string::npos) return path(key.substr(0, hash), ".bin");
+    const auto at = key.find('@'); if (at == std::string::npos) return dpath(key, ".bin");
+    const std::string sh = key.substr(0, at); const long E = atol(key.c_str() + at + 1);
+    if (disk_version(sh) == E) return dpath(sh, ".bin");
+    for (auto& [n, st, v] : snap_list()) if (n == sh && v == E) return dpath(sh, ".s" + std::to_string(st) + ".bin");
+    return dpath(sh, ".no-such-epoch");   // the load fails with a clear error
+  }
+  // The files at path(s, ...) changed. In RAM mode that is the training state only: the disk copies and snapshot sets, which serving reads, are untouched and
+  // stay cached (a training step must not throw the served model out of the cache). Otherwise every key of the shard goes.
+  void invalidate_state(const std::string& s) {
+    bool ram; { std::lock_guard<std::mutex> lk(rmu_); ram = ramset_.count(s) > 0; }
+    if (ram) cache_.invalidate(s + "#t"); else cache_.invalidate_family(s);
+  }
+  bool epoch_available(const std::string& shard, long e) {   // this node can read `shard` at version e (live copy or snapshot set)
+    if (disk_version(shard) == e) return true;
+    for (auto& [n, st, v] : snap_list()) if (n == shard && v == e) return true;
+    return false;
+  }
+  // Why a shard could not be acquired. A version this node no longer holds is a distinct, harmless answer ("noepoch <shard> <version>"): the master corrects
+  // its view of the node and plans another route; it is not a failure of the node.
+  std::string acquire_err(const std::string& err, const std::string& shard, long epoch) {
+    return epoch >= 0 && !epoch_available(shard, epoch) ? "noepoch " + shard + " " + std::to_string(epoch) : err;
+  }
+  std::set<long> epochs_in_use() { std::set<long> r; std::lock_guard<std::mutex> lk(smu_); for (auto& [id, sp] : sess_) if (sp->epoch >= 0) r.insert(sp->epoch); return r; }
   std::string path(const std::string& s, const char* ext) {
     { std::lock_guard<std::mutex> lk(rmu_); if (!ramdir_.empty() && ramset_.count(s)) return ramdir_ + "/" + s + ext; }
     return o_.dir + "/shards/" + s + ext;
@@ -305,7 +334,7 @@ class Worker {
     struct statvfs vf{}; if (statvfs(ramdir_.c_str(), &vf) != 0 || (size_t)vf.f_bavail * vf.f_frsize < need) return "disk";
     if (o_.ram_quota && ram_train_.load() + need > o_.ram_quota * 6 / 10) return "disk";   // leave the weight cache and the KV caches their room
     for (const char* e : {".bin", ".opt", ".ver"}) if (fs::exists(dpath(s, e))) { fs::copy_file(dpath(s, e), ramdir_ + "/" + s + e, fs::copy_options::overwrite_existing, ec); if (ec) return "disk"; }   // .ver last
-    { std::lock_guard<std::mutex> lk(rmu_); ramset_.insert(s); } ram_active_ = true; cache_.invalidate(s); return "ram";
+    { std::lock_guard<std::mutex> lk(rmu_); ramset_.insert(s); } ram_active_ = true; cache_.invalidate_family(s); return "ram";
   }
   void ram_settle() {   // no training for a while: the RAM state goes to disk and this node is an ordinary one again (a worker that missed the end of a run must not keep a stale RAM state)
     if (!ram_active_ || o_.ram_idle_s <= 0 || now_s() - last_train_.load() < o_.ram_idle_s) return;
@@ -327,7 +356,7 @@ class Worker {
     ramset_.erase(s);
   }
   void ram_drop_all() {
-    std::set<std::string> v; { std::lock_guard<std::mutex> lk(rmu_); v = ramset_; } for (auto& s : v) { ram_forget(s); cache_.invalidate(s); }
+    std::set<std::string> v; { std::lock_guard<std::mutex> lk(rmu_); v = ramset_; } for (auto& s : v) { ram_forget(s); cache_.invalidate_family(s); }
     ram_active_ = false; ram_account();
     if (o_.ram_dir.empty() && !ramdir_.empty()) { std::lock_guard<std::mutex> lk(rmu_); std::error_code ec; fs::remove_all(ramdir_, ec); ramdir_.clear(); }   // our own default directory goes away with its content
   }
@@ -348,6 +377,7 @@ class Worker {
       if (!(err = write_atomic(base + ".bin", w)).empty()) return err;
       if (!o.empty() && !(err = write_atomic(base + ".opt", o)).empty()) return err;
       if (!(err = write_atomic(base + ".meta", std::to_string(v) + " " + std::to_string(step) + " " + (o.empty() ? "0" : "1") + "\n")).empty()) return err;
+      cache_.invalidate(s + "@" + std::to_string(v));   // a cached "shard@version" from an earlier set of the same version (a replayed run) must not shadow this one
       done += (done.empty() ? "" : " ") + s;
     }
     return "";
@@ -363,14 +393,31 @@ class Worker {
     }
     return r;
   }
-  void snap_gc(long below) {   // delete every set older than `below`
-    std::error_code ec;
+  // Delete every set older than `below`, except those a live session is pinned to and, with grace_s, those younger than that: the master's view of this node
+  // is a heartbeat old, so a set it has just decided to serve must not vanish under it.
+  int snap_gc(long below, long grace_s = 0) {   // returns how many old sets it had to keep (pinned by a session or too young): they go later (snap_gc_pending)
+    std::error_code ec; std::set<long> keep, kept_old; { const auto inuse = epochs_in_use(); for (auto& [sn, st, v] : snap_list()) if (inuse.count(v)) keep.insert(st); }
+    if (grace_s > 0) {
+      const auto t_now = fs::file_time_type::clock::now();
+      for (auto& e : fs::directory_iterator(o_.dir + "/shards", ec)) {
+        if (e.path().extension() != ".meta") continue;
+        const std::string st = e.path().stem().string(); const size_t d2 = st.rfind(".s"); if (d2 == std::string::npos) continue;
+        std::error_code ec2; const auto age = t_now - fs::last_write_time(e.path(), ec2); if (!ec2 && age < std::chrono::seconds(grace_s)) keep.insert(atol(st.c_str() + d2 + 2));
+      }
+    }
     for (auto& e : fs::directory_iterator(o_.dir + "/shards", ec)) {
       const std::string n = e.path().filename().string(), st = e.path().stem().string(); const size_t d = n.find(".s"); if (d == std::string::npos || d + 2 >= n.size() || !isdigit((unsigned char)n[d + 2])) continue;
       const std::string ext = e.path().extension().string(); if (ext != ".bin" && ext != ".opt" && ext != ".meta") continue;
       const size_t d2 = st.rfind(".s"); if (d2 == std::string::npos) continue;
-      if (atol(st.c_str() + d2 + 2) < below) fs::remove(e.path(), ec);
+      const long step_ = atol(st.c_str() + d2 + 2);
+      if (step_ < below) { if (keep.count(step_)) kept_old.insert(step_); else fs::remove(e.path(), ec); }
     }
+    return (int)kept_old.size();
+  }
+  std::atomic<long> snap_floor_{0}, snap_grace_{0}; std::atomic<bool> snap_pending_{false};
+  void snap_gc_pending() {   // sets that were kept for a session or for a grace period are deleted once that is over
+    if (!snap_pending_) return;
+    std::lock_guard<std::mutex> lk(mu_); snap_pending_ = snap_gc(snap_floor_, snap_grace_) > 0;
   }
   std::string snap_restore(long step, std::string& done) {   // make the snapshot of `step` the live disk state and leave RAM mode (step < 0: just leave)
     std::set<std::string> ramv; { std::lock_guard<std::mutex> lk(rmu_); ramv = ramset_; }
@@ -381,9 +428,9 @@ class Worker {
       if (!(err = write_atomic(dpath(s, ".bin"), w)).empty()) return err;
       if (!o.empty()) { if (!(err = write_atomic(dpath(s, ".opt"), o)).empty()) return err; } else fs::remove(dpath(s, ".opt"));
       { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
-      cache_.invalidate(s); done += (done.empty() ? "" : " ") + s;
+      cache_.invalidate_family(s); done += (done.empty() ? "" : " ") + s;
     }
-    ram_drop_all(); clear_staged(); for (auto& s : ramv) cache_.invalidate(s);
+    ram_drop_all(); clear_staged(); for (auto& s : ramv) cache_.invalidate_family(s);
     return "";
   }
   long version(const std::string& s) { std::ifstream f(path(s, ".ver")); long v; return (f >> v) ? v : -1; }
@@ -446,21 +493,23 @@ class Worker {
     }
   }
 
-  std::string run(const Config& cf, uint64_t sid, int pos, int n, const std::string& list, const std::string& in, std::string& out) {
+  std::string run(const Config& cf, uint64_t sid, int pos, int n, const std::string& list, const std::string& in, std::string& out, long epoch = -1) {
+    auto acq = [epoch](const std::string& nm) { return epoch >= 0 ? nm + "@" + std::to_string(epoch) : nm; };   // the cache key of a shard at this epoch
     if (n < 1 || pos < 0 || pos + n > cf.ctx) return "bad position range";
     std::vector<std::string> names; { std::istringstream ls(list); std::string t; while (std::getline(ls, t, ',')) if (!t.empty()) names.push_back(t); }
     if (names.empty()) return "no shards";
     const int d = cf.d, ring = cf.layers + 2;
     std::shared_ptr<Sess> sp; std::unique_lock<std::mutex> sl;
-    if (sid) { sp = get_session(sid, cf); sl = std::unique_lock<std::mutex>(sp->m); }
+    if (sid) { sp = get_session(sid, cf); sl = std::unique_lock<std::mutex>(sp->m);
+      if (sp->epoch != epoch) { if (pos > 0) return "nocache: the session was started on another epoch"; sp->epoch = epoch; } }   // KV caches only mean something for the model they were computed with
     KVLayer tmpkv;   // sid == 0: stateless call, throwaway cache
     std::vector<float> x((size_t)n * d); size_t i = 0; std::string err;
-    if (names.size() > 1) cache_.prefetch(names[1], ring);
+    if (names.size() > 1) cache_.prefetch(acq(names[1]), ring);
     if (names[0] == "emb") {
       if (in.size() != (size_t)n * 4) return "bad token payload";
       std::vector<int32_t> tok(n); memcpy(tok.data(), in.data(), in.size());
       for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range";
-      auto ls = cache_.acquire("emb", ring, err); if (!ls) return err;
+      auto ls = cache_.acquire(acq("emb"), ring, err); if (!ls) return acquire_err(err, "emb", epoch);
       embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), tok.data(), n, x.data(), pos); i = 1;
     } else {
       if (in.size() != (size_t)n * d * 4) return "bad activation payload";
@@ -468,8 +517,8 @@ class Worker {
     }
     for (; i < names.size(); i++) {
       const std::string& nm = names[i];
-      if (i + 1 < names.size()) cache_.prefetch(names[i + 1], ring);   // overlap the next shard's disk read with this one's compute
-      auto ls = cache_.acquire(nm, ring, err); if (!ls) return err;
+      if (i + 1 < names.size()) cache_.prefetch(acq(names[i + 1]), ring);   // overlap the next shard's disk read with this one's compute
+      auto ls = cache_.acquire(acq(nm), ring, err); if (!ls) return acquire_err(err, nm, epoch);
       { const std::string se = shape_err(*ls.ws, cf, nm); if (!se.empty()) return se; }
       auto& ws = *ls.ws;
       if (nm == "head") {
@@ -493,7 +542,8 @@ class Worker {
   // i32 n}, then the rows of all sequences back to back (int32 tokens if the first shard is "emb", else float
   // activations). Reply = logits [B, vocab] (last position of each sequence) if the chain ends with "head",
   // else the rows [sum n, d]. Each layer's weights are acquired ONCE for the whole batch.
-  std::string run_batch(const Config& cf, const std::string& list, int B, const std::string& in, std::string& out) {
+  std::string run_batch(const Config& cf, const std::string& list, int B, const std::string& in, std::string& out, long epoch = -1) {
+    auto acq = [epoch](const std::string& nm) { return epoch >= 0 ? nm + "@" + std::to_string(epoch) : nm; };
     struct Q { uint64_t sid; int32_t pos, n; };
     static_assert(sizeof(Q) == 16, "batch table entry must be 16 bytes");
     const size_t tab = (size_t)B * sizeof(Q);
@@ -511,14 +561,15 @@ class Worker {
     std::vector<std::shared_ptr<Sess>> ss(B); for (int i = 0; i < B; i++) ss[i] = get_session(q[i].sid, cf);
     std::vector<int> ord(B); std::iota(ord.begin(), ord.end(), 0); std::sort(ord.begin(), ord.end(), [&](int a, int b) { return q[a].sid < q[b].sid; });
     std::vector<std::unique_lock<std::mutex>> locks; for (int i : ord) locks.emplace_back(ss[i]->m);   // sid order: no deadlock between overlapping batches
+    for (int i = 0; i < B; i++) if (ss[i]->epoch != epoch) { if (q[i].pos > 0) return "nocache: a session was started on another epoch"; ss[i]->epoch = epoch; }
     std::vector<float> x((size_t)total * d); std::string err; size_t i = 0;
     const char* rows = in.data() + tab; const size_t rowbytes = in.size() - tab;
-    if (names.size() > 1) cache_.prefetch(names[1], ring);
+    if (names.size() > 1) cache_.prefetch(acq(names[1]), ring);
     if (names[0] == "emb") {
       if (rowbytes != (size_t)total * 4) return "bad token payload";
       std::vector<int32_t> tok(total); memcpy(tok.data(), rows, rowbytes);
       for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range";
-      auto ls = cache_.acquire("emb", ring, err); if (!ls) return err;
+      auto ls = cache_.acquire(acq("emb"), ring, err); if (!ls) return acquire_err(err, "emb", epoch);
       for (int k = 0; k < B; k++) embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[row0[k]], q[k].n, &x[(size_t)row0[k] * d], q[k].pos);
       i = 1;
     } else {
@@ -527,8 +578,8 @@ class Worker {
     }
     for (; i < names.size(); i++) {
       const std::string& nm = names[i];
-      if (i + 1 < names.size()) cache_.prefetch(names[i + 1], ring);
-      auto ls = cache_.acquire(nm, ring, err); if (!ls) return err;
+      if (i + 1 < names.size()) cache_.prefetch(acq(names[i + 1]), ring);
+      auto ls = cache_.acquire(acq(nm), ring, err); if (!ls) return acquire_err(err, nm, epoch);
       { const std::string se = shape_err(*ls.ws, cf, nm); if (!se.empty()) return se; }
       auto& ws = *ls.ws;
       if (nm == "head") {
@@ -556,7 +607,8 @@ class Worker {
   void hello() {
     std::string pl; size_t u; size_t kvb;
     { std::lock_guard<std::mutex> lk(mu_);
-      for (auto& sn : present_shards()) { long v = version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }
+      for (auto& sn : present_shards()) { long v = disk_version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }   // serving truth: the disk copies (the RAM training state is for the trainer: TVER)
+      for (auto& [sn, st, v] : snap_list()) pl += sn + "@" + std::to_string(v) + " " + std::to_string(v) + "\n";   // published epochs: "shard@version"
       u = used(); }
     kvb = kv_bytes_.load();
     auto st = cache_.stats();
@@ -584,7 +636,7 @@ class Worker {
     std::string err = write_atomic(path(s, ".bin"), w); if (!err.empty()) return err;
     if (bundled && !o.empty()) { err = write_atomic(path(s, ".opt"), o); if (!err.empty()) return err; }
     else fs::remove(path(s, ".opt"));   // new weights without optimizer state (push): the old moments no longer apply
-    write_ver(s, ver); cache_.invalidate(s); return "";
+    write_ver(s, ver); invalidate_state(s); return "";
   }
   std::string init(const std::string& s, uint64_t seed, const Config& cf, long ver = 0, bool zero = false, long ostep = -1) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -598,7 +650,7 @@ class Worker {
       } }
     sync_drop(tmp); note_written(shard_bytes(cf, s));
     if (ostep >= 0) { const size_t nf = shard_numel(cf, s); std::string err = write_atomic(path(s, ".opt"), make_opt(ostep, std::vector<float>(nf, 0.f), std::vector<float>(nf, 0.f))); if (!err.empty()) return err; }   // zero moments at the swarm's optimizer step
-    fs::rename(tmp, path(s, ".bin")); write_ver(s, ver); cache_.invalidate(s); return "";
+    fs::rename(tmp, path(s, ".bin")); write_ver(s, ver); invalidate_state(s); return "";
   }
 
   // ---- growing the model while the swarm runs (Master::grow) --------------------------------------------------------------------------------
@@ -639,7 +691,7 @@ class Worker {
     if (!(f >> nv >> resize) || nv != newver) return "nothing is staged for version " + std::to_string(newver);
     f.close();
     if (resize) { fs::rename(path(shard, ".bin.grow"), path(shard, ".bin")); if (fs::exists(path(shard, ".opt.grow"))) fs::rename(path(shard, ".opt.grow"), path(shard, ".opt")); }
-    write_ver(shard, newver); fs::remove(path(shard, ".stg.grow")); cache_.invalidate(shard); return "";
+    write_ver(shard, newver); fs::remove(path(shard, ".stg.grow")); invalidate_state(shard); return "";
   }
   // A replica of another model shape (not repaired yet after growth) must never compute: refuse instead of reading out of bounds.
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
@@ -696,23 +748,23 @@ class Worker {
     std::vector<float> outx((mode == 0 || !has_emb) ? rows * d : 0), losses(mode == 2 ? S : 0);
     for (int s = 0; s < S; s++) {
       std::vector<float> x((size_t)T * d);
-      if (has_emb) { auto ls = cache_.acquire("emb", ring, err); if (!ls) return err; embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[(size_t)s * T], T, x.data(), 0); }
+      if (has_emb) { auto ls = cache_.acquire("emb#t", ring, err); if (!ls) return err; embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[(size_t)s * T], T, x.data(), 0); }
       else memcpy(x.data(), &xin[(size_t)s * T * d], (size_t)T * d * 4);
       std::vector<LayerAct> acts(mode == 0 ? 1 : k1 - k0);   // forward-only keeps nothing; backward modes keep this sequence's activations
       for (size_t k = k0; k < k1; k++) {
-        auto ls = cache_.acquire(names[k], ring, err); if (!ls) return err;
+        auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
         layer_forward(cf, layer_weights(*ls.ws, atoi(names[k].c_str() + 1)), x.data(), T, acts[mode == 0 ? 0 : k - k0]);
       }
       if (mode == 0) { memcpy(&outx[(size_t)s * T * d], x.data(), (size_t)T * d * 4); continue; }
       std::vector<float> dx((size_t)T * d);
       if (mode == 2) {
-        auto ls = cache_.acquire("head", ring, err); if (!ls) return err;
+        auto ls = cache_.acquire("head#t", ring, err); if (!ls) return err;
         losses[s] = head_loss_backward(cf, ls.ws->data("final_norm"), ls.ws->data("lm_head"), grad("final_norm", ls.ws->numel("final_norm")), grad("lm_head", ls.ws->numel("lm_head")),
                                        x.data(), &tg[(size_t)s * T], T, scale, dx.data());
       } else memcpy(dx.data(), &dy[(size_t)s * T * d], (size_t)T * d * 4);
       for (size_t k = k1; k-- > k0;) {
-        auto ls = cache_.acquire(names[k], ring, err); if (!ls) return err;
+        auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
         int l = atoi(names[k].c_str() + 1);
         layer_backward(cf, layer_weights(*ls.ws, l), layer_grads(*ls.ws, l), acts[k - k0], dx.data(), T);
@@ -797,7 +849,7 @@ class Worker {
       std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0; if (!(mf >> base >> st) || st != step) continue;
       mf.close(); if (version(sh_) != base) { for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
       fs::rename(path(sh_, ".opt.next"), path(sh_, ".opt")); fs::rename(path(sh_, ".bin.next"), path(sh_, ".bin"));
-      write_ver(sh_, base + 1); fs::remove(path(sh_, ".stg.next")); cache_.invalidate(sh_);
+      write_ver(sh_, base + 1); fs::remove(path(sh_, ".stg.next")); invalidate_state(sh_);
       for (auto it = tgrad_.begin(); it != tgrad_.end();) it = (shard_of(it->first) == sh_) ? tgrad_.erase(it) : std::next(it);
       done += (done.empty() ? "" : " ") + sh_;
     }
@@ -862,21 +914,21 @@ class Worker {
       if (!r.ok) return reply("ERR fetch from " + h + ":" + std::to_string(p) + " failed: " + r.line);
       long v = atol(r.line.c_str() + 2); return status(store(shard, v, r.payload), std::to_string(v));
     }
-    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); ram_forget(shard); for (const char* e : {".ver", ".bin", ".opt"}) fs::remove(dpath(shard, e)); cache_.invalidate(shard); ram_account(); return reply("OK"); }
+    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); ram_forget(shard); for (const char* e : {".ver", ".bin", ".opt"}) fs::remove(dpath(shard, e)); cache_.invalidate_family(shard); ram_account(); return reply("OK"); }
     if (cmd == "END") { end_session(strtoull(shard.c_str(), nullptr, 10)); return reply("OK"); }
     if (cmd == "RUN") {
       uint64_t sid = strtoull(shard.c_str(), nullptr, 10); int pos, n; Config cf; std::string list;
-      is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list;
+      long epoch = -1; is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> epoch;   // epoch: the version of the model to compute with (absent: the live one)
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
-      try { err = run(cf, sid, pos, n, list, payload, out); } catch (std::exception& e) { err = e.what(); }
+      try { err = run(cf, sid, pos, n, list, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
       return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);   // OK reply carries compute time (us)
     }
     if (cmd == "RUNB") {
       Config cf; cf.vocab = atoi(shard.c_str()); int B = 0; std::string list;
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> B;
+      long epoch = -1; is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> B >> epoch;
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
-      try { err = run_batch(cf, list, B, payload, out); } catch (std::exception& e) { err = e.what(); }
+      try { err = run_batch(cf, list, B, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
       return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);
     }
@@ -924,7 +976,7 @@ class Worker {
       std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_write(atol(shard.c_str()), done, fin == "final");
       return err.empty() ? reply("OK", done) : reply("ERR " + err);
     }
-    if (cmd == "TSNAPGC") { std::lock_guard<std::mutex> lk(mu_); snap_gc(atol(shard.c_str())); return reply("OK"); }   // delete the sets older than <step>
+    if (cmd == "TSNAPGC") { long grace = 0; is >> grace; std::lock_guard<std::mutex> lk(mu_); snap_floor_ = atol(shard.c_str()); snap_grace_ = grace; snap_pending_ = snap_gc(snap_floor_, grace) > 0; return reply("OK"); }   // TSNAPGC <step> [<grace s>]: delete the sets older than <step>, except the younger than <grace> seconds
     if (cmd == "TSNAPS") { std::lock_guard<std::mutex> lk(mu_); std::string o; for (auto& [sn, st, v] : snap_list()) o += sn + " " + std::to_string(st) + " " + std::to_string(v) + "\n"; return reply("OK", o); }
     if (cmd == "TRESTORE") {   // TRESTORE <step>: that snapshot becomes the live disk state and RAM mode ends (step -1: just end it)
       std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); std::string done; const std::string err = snap_restore(atol(shard.c_str()), done);
