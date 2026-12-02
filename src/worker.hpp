@@ -47,6 +47,9 @@
 #include "gemm.hpp"
 #include "gateway.hpp"
 #include "grow.hpp"
+#include "intent.hpp"
+#include "json.hpp"
+#include "signals.hpp"
 #include "net.hpp"
 #include "ramtier.hpp"
 #include "shards.hpp"
@@ -83,6 +86,7 @@ class Worker {
     // are 28 MB: ~200 MB resident for ever, of which 0.7 MB was in use. With ONE arena (the main one: its top is trimmed by malloc_trim) an idle node is back to its
     // 6 MB, the peak during training is a third of what it was, and neither training nor serving is slower (docs/DESIGN.md, "Space"). SWARMLLM_MALLOC=default: glibc's own.
     if (!getenv("SWARMLLM_MALLOC")) mallopt(M_ARENA_MAX, 1);
+    install_stop_handler();   // (before any thread of the node exists)
     fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
     lock_dir(); identity(); node_identity();
     if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
@@ -98,7 +102,7 @@ class Worker {
     int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
     o_.port = net::bound_port(ls);
-    init_election(); init_write_budget(); measure_speed();
+    init_election(); init_write_budget(); measure_speed(); supervise_trainer();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
@@ -213,7 +217,7 @@ class Worker {
     if (http_hint == "0" && !o_.http_hint.empty()) http_hint = o_.http_hint;   // a swarm created here has no API port yet: the conventional one
     const pid_t pid = fork();
     if (pid < 0) { perror("fork"); return; }
-    if (pid == 0) { execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--node-id", o_.name.c_str(), "--announce", af.c_str(), (char*)nullptr); _exit(127); }
+    if (pid == 0) { sig::unblock_all(); execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--node-id", o_.name.c_str(), "--announce", af.c_str(), (char*)nullptr); _exit(127); }
     int ctl = 0, http = 0;
     for (int i = 0; i < 100; i++) { std::ifstream f(af); if (f >> ctl >> http) break; ctl = 0; if (waitpid(pid, nullptr, WNOHANG) == pid) { fprintf(stderr, "[worker] the master role could not start\n"); return; } usleep(100000); }
     if (!ctl) { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); fprintf(stderr, "[worker] the master role did not come up in time\n"); return; }
@@ -245,6 +249,87 @@ class Worker {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
       }
     }).detach();
+  }
+  // ---- the swarm trains by itself (docs/DESIGN.md, "A living model that hibernates") -----------------------------------------------------------------------------
+  // A node that holds the owner's key (<dir>/owner.key) can train the swarm. When the swarm's state says that it should train by itself (`swarmllm ctl train on`), such a node keeps ONE
+  // trainer running as a child process (`swarmllm dtrain --steps 0 ...`): it starts it when the model is whole and nobody else trains, starts it again when it ends or when the options
+  // change, and stops it - cleanly, with a final snapshot - when the intent is turned off or when this node is told to stop (SIGTERM / SIGINT). So when the first nodes come back after
+  // the whole swarm was off, training goes on from the last snapshot by itself; nobody starts anything. (The trainer needs the owner's key and nothing else is special about the node.)
+  std::atomic<int> trainer_state_{0};   // sent with every heartbeat: 0 no owner key here, 1 this node can run the trainer, 2 it does
+  std::mutex trmu_; pid_t trainer_pid_ = -1; bool shutting_down_ = false;
+  std::string trainer_id() const { return "auto-" + o_.name.substr(0, 8); }
+  bool read_intent(std::string& args) {   // the replicated state says: does the swarm train by itself (it does, unless the owner turned it off), and with which options
+    args.clear(); std::ifstream f(state_dir() + "/master.txt"); if (!f) return false;   // (no state yet: nothing to go by)
+    std::string line;
+    while (std::getline(f, line)) if (line.rfind("train_intent", 0) == 0) {
+      std::istringstream ls(line.substr(12)); std::string st; ls >> st; std::string rest; std::getline(ls, rest); args = intent::normalize(rest); std::string why; if (!intent::valid(args, why)) args.clear();
+      return st != "off";
+    }
+    return true;   // an older state without the line: the default
+  }
+  bool swarm_ready_for_trainer(std::string& why) {   // the model is whole (every shard has a live copy) and nobody else trains it
+    std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; }
+    if (http.empty()) { why = "no leader known"; return false; }
+    try {
+      const Json st = Json::parse(net::http_call(http, "GET", "/status"));
+      if (st.get("health").s == "red") { why = "the model is not complete yet (some shard has no live copy)"; return false; }
+      if (st.get("data").get("shards").num() == 0) { why = "the swarm holds no corpus yet (swarmllm data add FILE)"; return false; }
+      if (st.get("training").get("active").b && st.get("training").get("trainer").s != trainer_id()) { why = "another trainer is running (" + st.get("training").get("trainer").s + ")"; return false; }
+      return true;
+    } catch (std::exception& e) { why = e.what(); return false; }
+  }
+  pid_t spawn_trainer(const std::string& args) {
+    std::error_code ec; const std::string exe = fs::read_symlink("/proc/self/exe", ec).string(); if (ec) return -1;
+    std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; }
+    std::vector<std::string> v = {"swarmllm", "dtrain"}; for (auto& t : intent::split(args)) v.push_back(t);   // (the first occurrence of an option wins: the owner's own come first)
+    for (const char* t : {"--steps", "0", "--master", "", "--owner-key", "", "--trainer-id", "", "--supervised", "--log-every", "50"}) v.push_back(t);
+    for (size_t i = 0; i < v.size(); i++) { if (v[i] == "--master") v[i + 1] = http; else if (v[i] == "--owner-key") v[i + 1] = o_.dir + "/owner.key"; else if (v[i] == "--trainer-id") v[i + 1] = trainer_id(); }
+    std::vector<char*> av; for (auto& s : v) av.push_back(const_cast<char*>(s.c_str())); av.push_back(nullptr);
+    const std::string logf = o_.dir + "/trainer.log";
+    const pid_t pid = fork();
+    if (pid == 0) { const int fd = ::open(logf.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+      sig::unblock_all(); for (int f = 3; f < 1024; f++) close(f);   // (not the node's sockets and directory lock: they must end with the node, not with a trainer that outlives it)
+      execv(exe.c_str(), av.data()); _exit(127); }
+    return pid;
+  }
+  void supervise_trainer() {
+    if (!fs::exists(o_.dir + "/owner.key")) return;   // only a node that holds the owner's key can train
+    trainer_state_ = 1;
+    fprintf(stderr, "[worker %s] this node holds the owner's key: it keeps the swarm's trainer running whenever the model is whole and the swarm has a corpus (swarmllm ctl train off stops that)\n", net::disp(o_.name).c_str()); fflush(stderr);
+    std::thread([this] {
+      std::string running; double next_try = 0, backoff = 5, started = 0, last_note = 0; bool told = false;
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::string args; const bool on = read_intent(args); pid_t child; bool down; { std::lock_guard<std::mutex> lk(trmu_); child = trainer_pid_; down = shutting_down_; }
+        if (child > 0) {
+          int st = 0; const pid_t r = waitpid(child, &st, WNOHANG);
+          if (r == child || (r < 0 && errno == ECHILD)) {
+            { std::lock_guard<std::mutex> lk(trmu_); trainer_pid_ = -1; } trainer_state_ = 1; told = false;
+            const int rc = r == child ? (WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st)) : -1;
+            backoff = (now_s() - started > 120) ? 5 : std::min(30.0, backoff * 2); next_try = now_s() + (rc == 0 ? 2.0 : backoff);
+            fprintf(stderr, "[worker %s] the swarm's trainer has ended (exit %d, log: %s/trainer.log)%s\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str(), on && !down ? "; it will be started again" : ""); fflush(stderr);
+          } else if ((!on || args != running) && !told) { kill(child, SIGTERM); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
+          continue;
+        }
+        if (!on || down || now_s() < next_try) continue;
+        std::string why;
+        if (!swarm_ready_for_trainer(why)) { next_try = now_s() + 3; if (now_s() - last_note > 30) { last_note = now_s(); fprintf(stderr, "[worker %s] the swarm should train by itself; waiting: %s\n", net::disp(o_.name).c_str(), why.c_str()); fflush(stderr); } continue; }
+        const pid_t pid = spawn_trainer(args);
+        if (pid < 0) { next_try = now_s() + 30; continue; }
+        { std::lock_guard<std::mutex> lk(trmu_); trainer_pid_ = pid; } running = args; started = now_s(); told = false; trainer_state_ = 2;
+        fprintf(stderr, "[worker %s] the swarm trains by itself: started the trainer (pid %d%s%s; log: %s/trainer.log)\n", net::disp(o_.name).c_str(), (int)pid, args.empty() ? "" : ", ", args.c_str(), o_.dir.c_str()); fflush(stderr);
+      }
+    }).detach();
+  }
+  void stop_trainer_for_shutdown(int wait_s) {   // the trainer ends with a final snapshot, while this node (and the others) still work
+    pid_t child; { std::lock_guard<std::mutex> lk(trmu_); shutting_down_ = true; child = trainer_pid_; }
+    if (child <= 0) return;
+    kill(child, SIGTERM); fprintf(stderr, "[worker %s] stopping: the trainer ends with a final snapshot first\n", net::disp(o_.name).c_str()); fflush(stderr);
+    for (int i = 0; i < wait_s * 10; i++) { int st; const pid_t r = waitpid(child, &st, WNOHANG); if (r == child || (r < 0 && errno == ECHILD)) return; usleep(100000); }
+    kill(child, SIGKILL);
+  }
+  void install_stop_handler() {   // SIGTERM / SIGINT end a node cleanly: first the trainer it runs (with its final snapshot), then the node. One thread takes the signal (src/signals.hpp): no worker thread is interrupted.
+    sig::on_stop([this] { stop_trainer_for_shutdown(180); fflush(stdout); fflush(stderr); _exit(0); });
   }
   std::string node_assertion(const std::string& conn) { return auth::make_assertion(node_key_, o_.name, conn); }   // X-Swarm-Node value for a request from this machine
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
@@ -772,7 +857,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10);   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load();   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) on_leader_reply(r);
     static double last_warn = 0; double t = now_s();

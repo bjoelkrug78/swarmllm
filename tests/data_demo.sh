@@ -60,6 +60,7 @@ node 1 --new $DIMS --replication 2; node 2; node 3; node 4
 for i in $(seq 1 90); do [ "$($T ctl health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl health)" = green ] && ok "green with 4 nodes" || { bad "not green"; exit 1; }
 export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API=$(LEADER)
+$T ctl train off > /dev/null 2>&1   # (a swarm with a corpus trains by itself: this test runs its own training, so the swarm's is switched off)
 OUT=$(env -u SWARMLLM_OWNER_KEY HOME=$D/nohome $T data add $D/corpus --chunk 2K 2>&1); RC=$?
 [ $RC != 0 ] && echo "$OUT" | grep -q "HTTP 401" && ok "without the owner's key: refused ($(echo "$OUT" | grep -m1 'HTTP 401' | cut -c1-90))" || bad "data add without a key: rc $RC '$OUT'"
 OUT=$($T data list); echo "$OUT" | grep -q "no corpus" && ok "and nothing was stored: $OUT" || bad "data list after the refused add: $OUT"

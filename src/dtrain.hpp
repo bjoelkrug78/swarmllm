@@ -26,6 +26,7 @@
 #include "json.hpp"
 #include "net.hpp"
 #include "shards.hpp"
+#include "signals.hpp"
 #include "train.hpp"
 
 namespace swarm {
@@ -41,19 +42,23 @@ struct DTrainOpts {
   bool constant_lr = false;   // a warm-up and then a constant learning rate instead of a cosine decay over --steps (a run of --steps 0 always does)
   int rescan_s = 60;          // a standing run (--steps 0) looks for new or changed corpus files this often (checked when a snapshot is published); 0 = never
   bool grow = false; int grow_max_layers = 0, grow_every = 500; double grow_free = 0.35;   // a standing run grows the model by a block when the swarm has room: at a publish, if at least grow_every steps passed since the last growth, the model has fewer than grow_max_layers layers (0 = no limit) and at least grow_free of the disks' quota would still be free afterwards
+  bool yield = true;   // a standing run gives way to the swarm's users: while requests are served it takes only the share of the time the owner's policy reserves for training (--no-yield: always full speed)
+  std::string trainer;   // this run's name: the leader lets ONE trainer train the model at a time (the swarm's own trainer is `auto-<node>`)
   bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
 };
 
 class DistTrainer {
  public:
   explicit DistTrainer(DTrainOpts o) : o_(std::move(o)) {}
+  // What the thread that takes SIGINT / SIGTERM (src/signals.hpp) calls: a run in progress finishes its step and ends with a final snapshot; before one has started the process just ends.
+  static void request_stop() { if (g_active.load()) g_stop.store(true); else _exit(130); }
 
   int run() {
     // --steps 0: a STANDING run. It has no end: the learning rate is constant after the warm-up, new corpus files are picked up while it runs, a step that cannot
     // be completed (too few workers for a while) is waited out instead of ending the run, and it stops - cleanly, with a final snapshot - on SIGINT / SIGTERM.
     const bool standing = o_.steps <= 0;
     if (standing && !o_.ram) { fprintf(stderr, "--steps 0 (a standing run) needs the training state in RAM: drop --no-ram\n"); return 1; }
-    g_stop.store(false); signal(SIGINT, on_stop_signal); signal(SIGTERM, on_stop_signal);
+    g_stop.store(false); g_active.store(true); struct Active { ~Active() { g_active.store(false); } } active;   // (a standing run is ended by SIGINT / SIGTERM, taken by one thread - see request_stop())
     swarm_data_ = o_.data.empty();   // no --data: train on the corpus that lives in the swarm; the workers fetch the windows, this process never holds the text
     std::string data, corpus_sig; if (!swarm_data_) { data = load_corpus(o_.data); corpus_sig = corpus_signature(o_.data); }
     Json st; try { st = status(); } catch (LeaderLost& e) { fprintf(stderr, "cannot reach the master: %s\n", e.what()); return 1; }
@@ -78,6 +83,10 @@ class DistTrainer {
     if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
     if (standing) printf("a standing run: no end, constant learning rate %g after the warm-up; stop it with SIGINT or SIGTERM (it ends with a final snapshot)\n", (double)o_.lr);
     take_hold(true);
+    if (refused_) { fprintf(stderr, "cannot train: %s\n(`swarmllm ctl train` says which trainer it is; `ctl train off` ends the swarm's own)\n", refusal_.c_str()); return 3; }
+    { std::lock_guard<std::mutex> lk(ka_mu_); ka_master_ = o_.master; }
+    struct Beat { DistTrainer* t; ~Beat() { t->ka_stop_ = true; if (t->ka_.joinable()) t->ka_.join(); } } beat{this};   // (destroyed before `resume`: the leader hears that this trainer is alive until it lets go)
+    ka_ = std::thread([this] { while (!ka_stop_.load()) { for (int i = 0; i < 50 && !ka_stop_.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); std::string m; { std::lock_guard<std::mutex> lk(ka_mu_); m = ka_master_; } if (!ka_stop_.load()) try { auth::admin_call(m, "/admin/train", "{\"keepalive\":true}"); } catch (...) {} } });
     auto t0 = std::chrono::steady_clock::now(); long cur = done, base = done; snap_every_ = o_.snapshot_every; long next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0;   // snapshots sit on multiples of the interval, also after a resume
     // A change of leader (or a master that is gone for a while) does not end the run: the trainer waits for the swarm's new leader, finds where training stands
     // (the shards' own state - exactly what running the same command again does) and goes on.
@@ -86,9 +95,11 @@ class DistTrainer {
       std::string lost;
       try {
         for (int step = (int)cur + 1; step <= last; step++) {
-          float gn = 0; double loss = run_step(step, data, ntr, gn); cur = step; stall_s_ = 5;
+          float gn = 0; const auto ts0 = std::chrono::steady_clock::now(); double loss = run_step(step, data, ntr, gn); cur = step; stall_s_ = 5;
+          const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
           double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load());
+          pace(step_s);
           if (step % o_.log_every == 0 || step == (int)base + 1 || step == last) {
             printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, (double)lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs); fflush(stdout);
           }
@@ -162,8 +173,8 @@ class DistTrainer {
   // Every command carries the term of the leader this trainer started under ("@term"): a worker that follows a NEWER leader refuses it, so a trainer that
   // outlived a failover stops instead of working against a stale view of the swarm (a new run resumes from the shards' own state).
   long term_ = 0;
+  static inline std::atomic<bool> g_active{false};   // a run is going on (before it starts a stop signal simply ends the process)
   static inline std::atomic<bool> g_stop{false};   // a standing run is ended by SIGINT / SIGTERM: it finishes the step in progress and ends with a final snapshot (a second signal ends it at once)
-  static void on_stop_signal(int) { if (g_stop.exchange(true)) _exit(130); }
   int lr_steps() const { return (o_.constant_lr || o_.steps <= 0) ? 0 : o_.steps; }   // what lr_at() gets: 0 = constant after the warm-up
   double last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0;
   // Is there room to grow by one block? The swarm's disks must keep grow_free of their quota free once every replica of the new block (live copy plus the previous
@@ -242,7 +253,7 @@ class DistTrainer {
         try {
           Json j = Json::parse(net::http_call(c, "GET", "/status")); const long t = (long)j.get("master").get("term").num(0);
           if (t < best) continue;   // a deposed leader that still answers
-          o_.master = c; term_ = t;
+          o_.master = c; term_ = t; { std::lock_guard<std::mutex> lk(ka_mu_); ka_master_ = c; }
           const size_t want = known_.size(); const double ready = now() + 30;   // the new leader learns the swarm from heartbeats: give it a moment
           for (;;) { Json k = Json::parse(net::http_call(c, "GET", "/status")); if ((size_t)k.get("nodes_alive").num(0) >= want || now() > ready) { status(); break; } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
           fprintf(stderr, "found the leader at %s (term %ld)\n", c.c_str(), term_); return true;
@@ -288,6 +299,7 @@ class DistTrainer {
   // Also called again after a change of leader: the new master knows nothing of this run yet.
   void take_hold(bool first) {
     hold_ = (o_.ram && set_training(true)) ? Hold::Serving : Hold::None;
+    if (refused_) return;   // another trainer holds the model: this run does not touch it (not even maintenance mode)
     if (o_.ram) {
       ram_ = enter_ram_mode();
       if (first) {
@@ -298,6 +310,21 @@ class DistTrainer {
     if (hold_ == Hold::Serving && !ram_) { set_training(false); hold_ = Hold::None; }
     if (hold_ == Hold::None) { set_maintenance(true); hold_ = Hold::Maintenance; }
   }
+  // SPARE CYCLES. The swarm's users come first and training takes what they leave: while requests are being served (one is running, or one ended within the last two seconds) a standing
+  // run takes only the share of the time that the owner's policy reserves for training (`train_reserve`, 25% by default) - after a step of t seconds it waits t x (1 - f) / f - and when nobody
+  // asks, it takes everything. It only changes WHEN steps run, never what they compute. (A run with an end, started by hand, is not paced: it is asked for its full speed.)
+  void pace(double step_s) {
+    if (o_.steps > 0 || !o_.yield) return;
+    if (now() - pace_checked_ >= 1.0) {
+      pace_checked_ = now();
+      try { const Json st = status(); busy_ = !st.get("requests").get("active").a.empty() || st.get("requests").get("idle_s").num(1e9) < 2.0; reserve_ = st.get("budget").get("train_reserve").num(0.25); } catch (...) {}
+    }
+    if (!busy_) return;
+    const double f = std::min(0.9, std::max(0.02, reserve_)), wait = std::min(30.0, step_s * (1 - f) / f);
+    for (double w = 0; w < wait && !g_stop.load(); w += 0.05) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    paced_s_ += wait;
+  }
+  double pace_checked_ = 0, reserve_ = 0.25, paced_s_ = 0; bool busy_ = false;
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active) {   // progress for `ctl status` and the dashboard (best effort)
     char b[320]; snprintf(b, sizeof b, "{\"active\":%s,\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
     try { auth::admin_call(o_.master, "/admin/train", b); } catch (...) {}
@@ -310,12 +337,15 @@ class DistTrainer {
   // Training mode of the master: the model stays in service and is served at published versions. false = the master refused (or is an older one):
   // the caller falls back to maintenance mode.
   bool set_training(bool on) {
-    try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/training", on ? "{\"on\":true}" : "{\"on\":false}"));
-      if (!r.get("ok").b) { fprintf(stderr, "master: %s%s\n", r.get("message").s.c_str(), on ? " (the model is out of service during this run)" : ""); return false; }
+    try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/training", std::string("{\"on\":") + (on ? "true" : "false") + ",\"trainer\":\"" + o_.trainer + "\"}"));
+      if (!r.get("ok").b) { if (on && r.get("message").s.rfind("another trainer", 0) == 0) { refused_ = true; refusal_ = r.get("message").s; return false; }
+        fprintf(stderr, "master: %s%s\n", r.get("message").s.c_str(), on ? " (the model is out of service during this run)" : ""); return false; }
       return true; }
     catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s\n", e.what()); return false; }
   }
   enum class Hold { None, Serving, Maintenance }; Hold hold_ = Hold::None;
+  bool refused_ = false; std::string refusal_;   // the leader refused this run's claim: another trainer is training the model
+  std::mutex ka_mu_; std::string ka_master_; std::atomic<bool> ka_stop_{false}; std::thread ka_;   // keepalives to the leader while a step takes long
   void release() {   // give the model back to the master's normal mode (once)
     const Hold h = hold_; hold_ = Hold::None;
     if (h == Hold::Serving) set_training(false); else if (h == Hold::Maintenance) set_maintenance(false);

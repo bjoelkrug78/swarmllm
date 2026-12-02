@@ -30,6 +30,7 @@
 #include "budget.hpp"
 #include "crypto.hpp"
 #include "data.hpp"
+#include "intent.hpp"
 #include "shards.hpp"
 
 namespace swarm {
@@ -37,7 +38,7 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
-              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; std::string pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; };   // data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
+              size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; std::string pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; int trainer = 0; };   // trainer: 0 = no owner key on this node, 1 = it can run the swarm's trainer, 2 = it does; data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
@@ -118,11 +119,12 @@ class Master {
   std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
   // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
   // disk copies alone and publishes snapshot sets; the model is then served at an EPOCH = a version every shard can be read at (live copy or set).
-  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1;   // epoch_ (under mu_): the version new sessions are served at while training_
+  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static bool alive(const Node& n) { return now() - n.last < 4.0; }
+  static constexpr double kTrainerFreshS = 45;   // a trainer that has not reported (every few seconds, also while a step is running) for this long is gone
   static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SWARMLLM_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
   net::Reply rpcm(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
     return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);   // "@term" lets a worker refuse a deposed leader
@@ -139,7 +141,7 @@ class Master {
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
-      f << "budget2 " << policy_.line() << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
@@ -158,6 +160,7 @@ class Master {
       else if (k == "next_data") f >> next_data_;
       else if (k == "data") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) data_.push_back(d); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
+      else if (k == "train_intent") { std::string st, rest; f >> st; std::getline(f, rest); std::string why; rest = intent::normalize(rest); intent_on_ = st != "off"; intent_args_ = intent::valid(rest, why) ? rest : ""; }
       else if (k == "budget2") { std::string rest; std::getline(f, rest); BudgetPolicy q; if (q.parse(rest)) { q.clamp(); policy_ = q; } }
       else if (k == "grown") { std::string n; uint64_t gs = 0; long os = -1; f >> n >> gs >> os; Sh& g = sh[n]; g.zero = true; g.gseed = gs; g.ostep = os; }
       else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
@@ -170,8 +173,8 @@ class Master {
   void handle_ctl(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 3000);
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
-    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk; long bench10 = 10;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10;
+    std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk; long bench10 = 10; int trn = 0;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn;
     if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
       if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
       net::send_msg(c, "OK ignored"); return;
@@ -193,7 +196,7 @@ class Master {
         if (b != bound_pk_.end() && b->second != pk) { static double lw = 0; if (now() - lw > 10) { log("refused a node claiming the identity '%s' with another key (an owner can reset it: ctl unbind)", net::disp(name).c_str()); lw = now(); } net::send_msg(c, "ERR identity: node '" + name + "' is bound to another key"); return; }
         if (b == bound_pk_.end()) { bound_pk_[name] = pk; dirty_ = true; }
       }
-      Node& n = nodes[name]; n.name = name; n.pk = pk; n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
+      Node& n = nodes[name]; n.name = name; n.pk = pk; n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -381,17 +384,18 @@ class Master {
  public:
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
-    training_beat_ = now(); std::lock_guard<std::mutex> lk(trmu_); int step = (int)j.get("step").num();
+    training_beat_ = now(); if (j.get("keepalive").b) return;   // (a trainer says that it is alive, also while one step takes long)
+    std::lock_guard<std::mutex> lk(trmu_); int step = (int)j.get("step").num();
     if (step <= train_.step) train_.hist.clear();   // a new run (or a redone step) starts the curve again
     train_.active = j.get("active").b; train_.step = step; train_.steps = (int)j.get("steps").num(); train_.loss = j.get("loss").num(); train_.gnorm = j.get("gnorm").num();
     train_.lr = j.get("lr").num(); train_.tok_s = j.get("tok_s").num(); train_.updated = now();
     train_.hist.push_back(train_.loss); while (train_.hist.size() > 200) train_.hist.pop_front();
   }
-  void req_begin(uint64_t id, int prompt_tokens) { std::lock_guard<std::mutex> lk(rmu_); ReqInfo r; r.id = id; r.start = now(); r.prompt_tokens = prompt_tokens; active_reqs_[id] = r; }
+  void req_begin(uint64_t id, int prompt_tokens) { std::lock_guard<std::mutex> lk(rmu_); last_req_t_ = now(); ReqInfo r; r.id = id; r.start = now(); r.prompt_tokens = prompt_tokens; active_reqs_[id] = r; }
   void req_version(uint64_t id, long v) { std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return; if (it->second.version >= 0 && it->second.version != v) it->second.moves++; it->second.version = v; }
   void req_progress(uint64_t id, int new_tokens) { std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it != active_reqs_.end()) it->second.new_tokens = new_tokens; }
   void req_end(uint64_t id, const std::string& err) {
-    std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return;
+    std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return; last_req_t_ = now();
     ReqInfo r = it->second; r.end = now(); r.error = err; active_reqs_.erase(it); recent_reqs_.push_back(r); while (recent_reqs_.size() > 20) recent_reqs_.pop_front();
   }
   // Every shard must exist, have a live copy at its latest version, and ALL shards must be at the
@@ -428,11 +432,13 @@ class Master {
   // Training mode: a trainer that keeps its working state in the workers' RAM does not touch the disk copies; the model stays in service and is served at
   // an epoch (see update_epoch_locked): the live version at first, then every snapshot the trainer publishes. Turning it off waits (like maintenance off)
   // until every live node has reported after the request and the model is consistent, so the version the sessions move to is the one the workers hold.
-  bool set_training(bool on, std::string& msg) {
+  bool set_training(bool on, std::string& msg, const std::string& trainer = "") {
     if (on) {
       if (maintenance_) { msg = "the model is in maintenance mode"; return false; }
+      { std::lock_guard<std::mutex> lk(mu_);   // ONE trainer at a time: a second one is refused while the first keeps reporting (a silent one - crashed, cut off - can be replaced)
+        if (training_ && !trainer.empty() && !trainer_id_.empty() && trainer != trainer_id_ && now() - training_beat_.load() < kTrainerFreshS) { msg = "another trainer (" + trainer_id_ + ") is running: only one run may train the model at a time (it reported " + std::to_string((int)(now() - training_beat_.load())) + " s ago; one that stays silent for " + std::to_string((int)kTrainerFreshS) + " s is taken to be gone)"; return false; } }
       if (!consistent(msg)) return false;   // there must be a complete model to keep serving
-      { std::lock_guard<std::mutex> lk(mu_); training_beat_ = now(); training_ = true; update_epoch_locked(); msg = "training mode on: serving version " + std::to_string(epoch_); }
+      { std::lock_guard<std::mutex> lk(mu_); trainer_id_ = trainer; training_beat_ = now(); training_ = true; update_epoch_locked(); msg = "training mode on: serving version " + std::to_string(epoch_); }
       log("TRAINING on: the model stays in service (%s)", msg.c_str()); return true;
     }
     if (!training_) { msg = "training mode was not on"; return true; }
@@ -574,6 +580,15 @@ class Master {
     if (!b.get("ramp_s").is_null()) q.ramp_s = b.get("ramp_s").num(); if (!b.get("prompt_cost").is_null()) q.prompt_cost = b.get("prompt_cost").num();
     q.clamp(); policy_ = q; dirty_ = true; rates_t_ = 0; update_budget_locked(); log("BUDGET policy: %s", policy_.line().c_str());
     return Json::object().set("capacity", policy_.capacity).set("train_reserve", policy_.train_reserve).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost);
+  }
+  // The owner says that the swarm trains by itself (POST /admin/intent {"on":true,"args":"--batch 8 --lr 3e-3"}) or no longer does ({"on":false}). It is part of the replicated state:
+  // a node that holds the owner's key runs the trainer whenever the swarm is awake, also after everything was stopped and started again (docs/DESIGN.md, "A living model that hibernates").
+  Json set_intent(const Json& b, int& code) {
+    const bool on = b.get("on").b; std::string args = intent::normalize(b.get("args").s), why;
+    if (on && !intent::valid(args, why)) { code = 400; return Json::object().set("ok", false).set("message", "not a standing run's options: " + why); }
+    { std::lock_guard<std::mutex> lk(mu_); intent_on_ = on; intent_args_ = on ? args : ""; dirty_ = true; }
+    log("TRAINING by itself: %s%s", on ? "on" : "off", on && !args.empty() ? (" (" + args + ")").c_str() : "");
+    return Json::object().set("ok", true).set("on", on).set("args", on ? args : "");
   }
   bool unbind(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); const bool had = bound_pk_.erase(id) > 0; if (had) { dirty_ = true; log("node %s was unbound from its key by the owner", net::disp(id).c_str()); } return had; }
 
@@ -767,7 +782,7 @@ class Master {
         if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
       Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
-      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("address", n.host + ":" + std::to_string(n.port))
+      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
           .set("last_seen_s_ago", now() - n.last).set("shards", shs).set("snapshot_sets", sts)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
@@ -811,10 +826,10 @@ class Master {
         Json j = Json::object(); j.set("id", std::string(idb)).set("version", r.version).set("moved", r.moves).set("prompt_tokens", r.prompt_tokens).set("new_tokens", r.new_tokens).set("seconds", secs).set("tok_per_s", secs > 0 ? r.new_tokens / secs : 0.0).set("error", r.error); return j; };
       for (auto& kv : active_reqs_) ra.push(one(kv.second, false));
       for (auto& r : recent_reqs_) rr.push(one(r, true)); }
-    reqs.set("active", ra).set("recent", rr);
-    Json tr = Json::object();
-    { std::lock_guard<std::mutex> lk2(trmu_); bool act = train_.active && now() - train_.updated < 60; Json h = Json::array(); for (double v : train_.hist) h.push(v);
-      tr.set("active", act).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
+    reqs.set("active", ra).set("recent", rr).set("idle_s", last_req_t_ > 0 ? now() - last_req_t_ : 1e9);   // idle_s: seconds since a request last started or ended (the trainer paces itself by it)
+    Json tr = Json::object(); bool train_act = false;
+    { std::lock_guard<std::mutex> lk2(trmu_); bool act = train_.active && now() - train_.updated < 60; train_act = act; Json h = Json::array(); for (double v : train_.hist) h.push(v);
+      tr.set("active", act).set("trainer", trainer_id_).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
     { std::lock_guard<std::mutex> lk2(tpmu_); Json th = Json::array(); for (double v : tput_) th.push(v); perf.set("tok_s_history", th).set("tok_s_now", tput_.empty() ? 0.0 : tput_.back()); }
     Json bj = Json::object();   // the fair-use budget: what the swarm can serve, what is reserved for training, and every node's entitlement and bucket
     { const auto snap = ledger_.snapshot(now()); Json nl = Json::array();
@@ -825,8 +840,14 @@ class Master {
     size_t data_total = 0; for (auto& d : data_) data_total += d.size;
     Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans);
     any_deg |= dstats_.under > 0 || dstats_.lost > 0;   // a corpus that is not fully replicated is a degraded swarm
+    Json life = Json::object();   // the organism's state (docs/DESIGN.md, "A living model that hibernates"): awake when the whole model can be served; trainer = who trains it, and why not
+    { int able = 0, running = 0; for (auto& [nm, n] : nodes) if (alive(n)) { if (n.trainer >= 1) able++; if (n.trainer >= 2) running++; }
+      const bool awake = !any_lost; const char* tstate = train_act ? (trainer_id_.rfind("auto-", 0) == 0 ? "auto" : "manual") : (intent_on_ ? "waiting" : "off");   // "auto": the swarm's own trainer; "manual": a dtrain somebody started
+      std::string note;
+      if (intent_on_ && !train_act) note = owner_pk_.empty() ? "this swarm has no owner key: nothing can run its trainer" : data_.empty() ? "the swarm holds no corpus yet (swarmllm data add FILE): training starts by itself as soon as there is one" : !awake ? "the model is not complete yet: it waits for more nodes" : able == 0 ? "no running node holds the owner's key: start the owner's node and training goes on" : "a node that holds the owner's key is starting the trainer";
+      life.set("state", awake ? "awake" : "waking").set("training", tstate).set("train_intent", intent_on_).set("train_args", intent_args_).set("trainer_nodes", able).set("trainers_running", running).set("note", note); }
     Json out = Json::object();
-    out.set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -886,8 +907,9 @@ class DistBackend : public Backend {
       try { const std::string id = Json::parse(body).get("node").s; const bool had = m_.unbind(id); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
+    if (method == "POST" && path == "/admin/intent") { try { int cd = 200; out = m_.set_intent(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/training") {
-      try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_training(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      try { Json bj = Json::parse(body); bool on = bj.get("on").b; std::string msg; bool ok = m_.set_training(on, msg, bj.get("trainer").s); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }

@@ -14,7 +14,10 @@
 #include "client.hpp"
 #include "crypto.hpp"
 #include "dtrain.hpp"
+#include "backup.hpp"
 #include "grow.hpp"
+#include "intent.hpp"
+#include "signals.hpp"
 #include "train.hpp"
 #include "worker.hpp"
 
@@ -23,6 +26,8 @@ static std::vector<std::string> A;
 static std::string opt(const char* k, const char* def) { for (size_t i = 0; i + 1 < A.size(); i++) if (A[i] == k) return A[i + 1]; return def; }
 static std::string opt(const char* k, const std::string& def) { return opt(k, def.c_str()); }
 static double optd(const char* k, double def) { return atof(opt(k, std::to_string(def).c_str()).c_str()); }
+static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
+static std::string resolve_http(const std::string& given);   // (below: the leader's API address, from any node's, or found on the network)
 
 static size_t parse_size(const std::string& t) {
   double v = atof(t.c_str()); char u = t.empty() ? 0 : toupper(t.back());
@@ -31,10 +36,175 @@ static size_t parse_size(const std::string& t) {
 static std::string hs(double b) { const char* u[] = {"B", "KB", "MB", "GB", "TB"}; int i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } char buf[32]; snprintf(buf, 32, i ? "%.1f %s" : "%.0f %s", b, u[i]); return buf; }
 using net::http_call;
 
+
+// ---- pausing the swarm's own training while the model is copied or replaced ---------------------------------------------------------------------------------------------------
+// A swarm with an owner trains by itself (docs/DESIGN.md, "A living model that hibernates"). A copy of the model must be taken - and a model pushed or restored must be put - while the weights
+// are not changing, so these commands switch the intent off, wait until the trainer has ended with its final snapshot and the model is back to its live version, and switch it on again at the end.
+struct TrainPause {
+  std::string http, args; bool paused = false;
+  bool pause(bool allow_unpaused, std::string& err) {
+    Json st = Json::parse(http_call(http, "GET", "/status")); const Json& lf = st.get("life");
+    if (lf.is_null()) return true;   // (a leader that knows nothing of it)
+    if (lf.get("training").s == "manual") { err = "a trainer started by hand is running: stop it first (its run changes the model while this command works on it)"; return false; }
+    if (lf.get("train_intent").b) {
+     try { Json r = Json::parse(auth::admin_call(http, "/admin/intent", "{\"on\":false}")); if (!r.get("ok").b) throw std::runtime_error(r.get("message").s); paused = true; args = lf.get("train_args").s; fprintf(stderr, "the swarm's own training is paused while this runs (it goes on afterwards)\n"); }
+     catch (std::exception& e) {
+      if (allow_unpaused) return true;
+      err = std::string("the swarm trains by itself and the model must not change while this command works on it: pausing that needs the owner's key (") + e.what() + "). Run `swarmllm ctl train off` first, or give --no-pause to go on anyway (it fails if the model changes meanwhile)"; return false; }
+    }
+    for (int i = 0; i < 360; i++) {   // (also when it was already switched off a moment ago: its trainer may still be writing its final snapshot)
+      Json s2 = Json::parse(http_call(http, "GET", "/status"));
+      if (!s2.get("training").get("active").b && s2.get("serving").get("mode").s == "live") return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    err = "the swarm's trainer did not stop within three minutes"; return false;
+  }
+  void resume() { if (!paused) return; paused = false; try { auth::admin_call(http, "/admin/intent", Json::object().set("on", true).set("args", args).dump()); fprintf(stderr, "the swarm trains by itself again\n"); } catch (std::exception& e) { fprintf(stderr, "could not switch the swarm's training back on (%s): swarmllm ctl train on %s\n", e.what(), args.c_str()); } }
+  ~TrainPause() { resume(); }
+};
+
+// Chunks of the corpus into the swarm (what `data add` does for the text it cuts, and what restore does for the chunks of a backup): a place named by the leader, the bytes with the owner's lease, a commit in batches.
+struct ChunkUploader {
+  std::string http; std::vector<Json> batch; size_t total = 0, n = 0; std::string first, last;
+  void commit() { if (batch.empty()) return; Json arr = Json::array(); for (auto& e : batch) arr.push(e); Json b = Json::object(); b.set("shards", arr); batch.clear();
+    Json r = Json::parse(auth::admin_call(http, "/admin/data/commit", b.dump())); if (!r.get("ok").b) throw std::runtime_error("the leader refused the chunks: " + r.get("message").s); }
+  void upload(const std::string& part) {
+    Json pl = Json::parse(auth::admin_call(http, "/admin/data/place", "{\"bytes\":" + std::to_string(part.size()) + "}")); if (!pl.get("ok").b) throw std::runtime_error(pl.get("message").s.empty() ? "no node to store the chunk" : pl.get("message").s);
+    const std::string name = pl.get("name").s, hash = data::content_hash(part);
+    auto r = net::rpc(pl.get("host").s, (int)pl.get("port").num(), auth::lease_prefix() + "TDPUT " + name + " " + hash, &part, 2000, 120000);
+    if (!r.ok) throw std::runtime_error("storing " + name + " on node " + net::disp(pl.get("node").s) + " failed: " + r.line.substr(0, 100) + (r.line.find("forbidden") != std::string::npos ? " (the owner's key is needed)" : ""));
+    batch.push_back(Json::object().set("name", name).set("size", part.size()).set("hash", hash)); if (first.empty()) first = name; last = name; total += part.size(); n++;
+    if (batch.size() >= 16) commit();
+    if (n % 25 == 0) fprintf(stderr, "  %zu chunks, %s stored\n", n, hs((double)total).c_str());
+  }
+};
+
+// ---- backups to drives you can unplug: swarmllm backup DRIVE... | restore DRIVE... | backup --verify DRIVE... | backup --info DRIVE...  (docs/DESIGN.md, "Backups to drives you can unplug") ----------------
+static std::vector<std::string> positional_args(size_t from) {
+  static const std::set<std::string> valued = {"--name", "--max-volume-bytes", "--master", "--owner-key"};
+  std::vector<std::string> v; for (size_t i = from; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { if (valued.count(A[i])) i++; continue; } v.push_back(A[i]); }
+  return v;
+}
+static std::string volume_dir(const std::string& drive, const std::string& name) { return std::filesystem::exists(drive + "/volume.txt") ? drive : drive + "/" + name; }   // (a volume directory itself, or the drive it is on)
+static int cmd_backup() {
+  const std::string name = opt("--name", "swarmllm-backup"); const std::vector<std::string> drives = positional_args(1);
+  if (has_flag("--verify") || has_flag("--info")) {
+    if (drives.empty()) { fprintf(stderr, "usage: swarmllm backup --verify DRIVE... | --info DRIVE...   (the drives, or the directories with a volume.txt, of a backup)\n"); return 2; }
+    std::vector<std::string> vd; for (auto& d : drives) vd.push_back(volume_dir(d, name));
+    const bool hashes = has_flag("--verify"); backup::Check c = backup::check(vd, hashes, [](const std::string& s) { printf("  %s\n", s.c_str()); });
+    if (c.id.empty()) { for (auto& p : c.problems) fprintf(stderr, "  %s\n", p.c_str()); return 1; }
+    std::istringstream cs(c.h.config); Config cf; cs >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff;
+    char when[40] = ""; time_t t = (time_t)c.h.created; struct tm tmv; if (localtime_r(&t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+    printf("backup %s of swarm %.8s, made %s: model d=%d, %d layers, %d heads, context %d, ff %d (%zu parameters), version %ld, optimizer step %ld%s%s\n", c.id.c_str(), c.h.swarm_id.c_str(), when, cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, count_params(cf), c.h.version, c.h.step,
+           c.h.weights_only ? ", weights only" : ", with the Adam state", c.h.corpus ? ", with the corpus" : "");
+    printf("  %d volume(s), %zu files, %s%s\n", c.volumes ? c.volumes : (int)vd.size(), c.items, hs((double)c.bytes).c_str(), c.complete ? " - COMPLETE" : "");
+    for (auto& p : c.problems) printf("  PROBLEM: %s\n", p.c_str());
+    if (c.complete) printf("  into a swarm of this shape: swarmllm node --new --d %d --layers %d --heads %d --ctx %d --ff %d ... and then swarmllm restore %s\n", cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, drives[0].c_str());
+    return c.complete ? 0 : 1;
+  }
+  if (drives.empty()) { fprintf(stderr, "usage: swarmllm backup DRIVE [DRIVE...] [--max-volume-bytes N] [--corpus] [--weights-only] [--name DIR] [--master HOST:PORT]\n  DRIVE: a directory on a drive you can unplug (more of them if the model does not fit on one: the backup goes on on the next)\n"); return 2; }
+  const size_t maxv = parse_size(opt("--max-volume-bytes", "0")); const bool weights_only = has_flag("--weights-only"), corpus = has_flag("--corpus");
+  for (auto& d : drives) { std::error_code ec; if (!std::filesystem::is_directory(d, ec)) { fprintf(stderr, "%s is not a directory (is the drive connected?)\n", d.c_str()); return 1; }
+    if (std::filesystem::exists(d + "/" + name + "/volume.txt", ec)) { fprintf(stderr, "%s/%s already holds a finished backup volume: choose another drive, or another --name\n", d.c_str(), name.c_str()); return 1; } }   // (before anything is paused or copied)
+  const std::string http = resolve_http(opt("--master", ""));
+  std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config"); if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num();
+  if (st.get("health").s == "red") throw std::runtime_error("the model is not complete (health RED): wake the swarm first - start more nodes");
+  backup::Header h; h.id = net::random_id().substr(0, 16); h.swarm_id = st.get("master").get("swarm_id").s; h.created = (long)time(nullptr); h.replication = (int)st.get("replication").num(2); h.weights_only = weights_only; h.corpus = corpus;
+  h.config = std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff);
+  std::vector<std::string> given; for (auto& d : drives) given.push_back(d);
+  backup::Writer w(h, name, given, maxv, [&](int n) -> std::string {   // the volume is full: ask for the next drive (when there is somebody to ask)
+    if (!isatty(0)) return ""; fprintf(stderr, "\nvolume %d is full. Connect the next drive and type its directory (q to stop): ", n - 1); fflush(stderr);
+    std::string l; if (!std::getline(std::cin, l) || l == "q" || l.empty()) return ""; return l; });
+  std::map<std::string, std::pair<std::string, int>> addr;   // alive nodes
+  for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; const auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
+  long version = -1, step = -1; size_t shard_bytes = 0; int nshards = 0;
+  for (auto& s : st.get("shards").a) {
+    const std::string shard = s.get("name").s; net::Reply r; bool got = false;
+    for (auto& cp : s.get("copies").a) { auto it = addr.find(cp.get("node").s); if (it == addr.end() || !cp.get("fresh").b) continue;
+      r = net::rpc(it->second.first, it->second.second, "GET " + shard, nullptr, 2000, 300000); if (r.ok) { got = true; break; } }
+    if (!got) throw std::runtime_error("no live fresh copy of shard " + shard);
+    const long v = atol(r.line.c_str() + 3); if (version < 0) version = v; else if (v != version) throw std::runtime_error("shard " + shard + " is at version " + std::to_string(v) + " but others are at " + std::to_string(version) + ": the model changed while it was copied (pause its training: swarmllm ctl train off)");
+    std::string wimg, oimg; split_bundle(r.payload, wimg, oimg);
+    if (nshards == 0) { long s0 = -1; if (!weights_only && oimg.size() >= 16 && memcmp(oimg.data(), "SWOPT001", 8) == 0) { uint64_t sv = 0; memcpy(&sv, oimg.data() + 8, 8); s0 = (long)sv; } w.set_model(version, s0); }
+    if (!w.put("shard", shard + ".bin", wimg, err)) throw std::runtime_error(err);
+    if (!weights_only && !oimg.empty()) { if (!w.put("shard", shard + ".opt", oimg, err)) throw std::runtime_error(err); if (oimg.size() >= 16 && memcmp(oimg.data(), "SWOPT001", 8) == 0) { uint64_t sv = 0; memcpy(&sv, oimg.data() + 8, 8); step = std::max<long>(step, (long)sv); } }
+    shard_bytes += wimg.size() + (weights_only ? 0 : oimg.size()); nshards++; fprintf(stderr, "  %-5s %9s\n", shard.c_str(), hs((double)(wimg.size() + (weights_only ? 0 : oimg.size()))).c_str());
+  }
+  size_t chunks = 0, chunk_bytes = 0;
+  if (corpus) {
+    Json m = Json::parse(http_call(http, "GET", "/data/manifest")); const auto& sh = m.get("shards").a;
+    for (size_t i = 0; i < sh.size(); i += 64) {
+      Json req = Json::object(), names = Json::array(); for (size_t j = i; j < std::min(sh.size(), i + 64); j++) names.push(sh[j].a[0].s); req.set("names", names);
+      Json hh = Json::parse(http_call(http, "POST", "/data/holders", req.dump()));
+      for (size_t j = i; j < std::min(sh.size(), i + 64); j++) {
+        data::Segment sg; sg.shard = sh[j].a[0].s; sg.off = 0; sg.len = (size_t)sh[j].a[1].num(); for (auto& x : hh.get(sg.shard).a) sg.holders.push_back(x.s);
+        std::string bytes, e2; if (!data::fetch_segment(sg, nullptr, bytes, e2)) throw std::runtime_error(e2);
+        if (data::content_hash(bytes) != sh[j].a[2].s) throw std::runtime_error("chunk " + sg.shard + " is damaged: its hash does not match the manifest");
+        if (!w.put("data", sg.shard, bytes, err)) throw std::runtime_error(err);
+        chunks++; chunk_bytes += bytes.size(); if (chunks % 25 == 0) fprintf(stderr, "  %zu chunks, %s\n", chunks, hs((double)chunk_bytes).c_str());
+      }
+    }
+  }
+  { Json s2 = Json::parse(http_call(http, "GET", "/status")); for (auto& s : s2.get("shards").a) if ((long)s.get("version").num() != version) throw std::runtime_error("the model changed while it was copied (shard " + s.get("name").s + " is at version " + std::to_string((long)s.get("version").num()) + ", the copy is of version " + std::to_string(version) + "): try again with the swarm's training paused (swarmllm ctl train off)"); }
+  if (!w.finish(err)) throw std::runtime_error(err);
+  printf("backup %s done: version %ld, optimizer step %ld, %d shards (%s)%s on %zu volume(s):\n", h.id.c_str(), version, step, nshards, hs((double)shard_bytes).c_str(), corpus ? (", corpus " + std::to_string(chunks) + " chunks (" + hs((double)chunk_bytes) + ")").c_str() : "", w.volume_dirs().size());
+  for (auto& d : w.volume_dirs()) printf("  %s\n", d.c_str());
+  printf("check it with: swarmllm backup --verify %s\n", drives[0].c_str());
+  return 0;
+}
+
+
+// swarmllm restore DRIVE...: put a backup back into a running swarm of the same shape - the weights AND the Adam state, so training goes on exactly where the backup was taken - and the corpus, if the backup has one and the swarm has none.
+static int cmd_restore() {
+  const std::string name = opt("--name", "swarmllm-backup"); const std::vector<std::string> drives = positional_args(1);
+  if (drives.empty()) { fprintf(stderr, "usage: swarmllm restore DRIVE... [--no-corpus] [--weights-only] [--master HOST:PORT]   (every drive of the backup: swarmllm backup --info DRIVE says what it is)\n"); return 2; }
+  std::vector<std::string> vd; for (auto& d : drives) vd.push_back(volume_dir(d, name));
+  backup::Check c = backup::check(vd, true, [](const std::string& s) { printf("  %s\n", s.c_str()); });
+  if (!c.complete) { for (auto& p : c.problems) fprintf(stderr, "  PROBLEM: %s\n", p.c_str()); fprintf(stderr, "this is not the whole backup (or it is damaged): give every drive of it\n"); return 1; }
+  std::istringstream cs(c.h.config); Config bc; cs >> bc.vocab >> bc.d >> bc.layers >> bc.heads >> bc.ctx >> bc.ff;
+  const std::string http = resolve_http(opt("--master", "")); Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config");
+  if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
+  if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff) {
+    fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: swarmllm node --new --d %d --layers %d --heads %d --ctx %d --ff %d ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff); return 1; }
+  std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  std::map<std::string, std::pair<std::string, int>> addr; for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; const auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
+  long newv = 0; for (auto& s : st.get("shards").a) newv = std::max<long>(newv, (long)s.get("version").num()); newv++;
+  const bool weights_only = has_flag("--weights-only") || c.h.weights_only;
+  printf("restoring backup %s (version %ld, optimizer step %ld%s) as version %ld on %zu alive nodes\n", c.id.c_str(), c.h.version, c.h.step, weights_only ? ", weights only: Adam starts fresh" : "", newv, addr.size());
+  auth::admin_call(http, "/admin/maintenance", "{\"on\":true}");
+  size_t bytes = 0; int copies = 0;
+  for (auto& s : st.get("shards").a) {
+    const std::string shard = s.get("name").s; std::string wimg, oimg;
+    auto fw = c.files.find("shard/" + shard + ".bin"); if (fw == c.files.end() || !backup::read_file(fw->second, wimg)) throw std::runtime_error("the backup has no weights for shard " + shard + " (model left in maintenance mode)");
+    if (!weights_only) { auto fo = c.files.find("shard/" + shard + ".opt"); if (fo != c.files.end()) backup::read_file(fo->second, oimg); }
+    const std::string img = oimg.empty() ? wimg : make_bundle(wimg, oimg); int ok = 0;
+    for (auto& cp : s.get("copies").a) { auto it = addr.find(cp.get("node").s); if (it == addr.end()) continue;
+      auto r = net::rpc(it->second.first, it->second.second, auth::lease_prefix() + "PUT " + shard + " " + std::to_string(newv), &img, 2000, 300000);
+      if (!r.ok) throw std::runtime_error("PUT " + shard + " to " + cp.get("node").s + " failed: " + r.line + " (model left in maintenance mode)");
+      ok++; copies++; bytes += img.size(); }
+    if (!ok) throw std::runtime_error("shard " + shard + " has no live holder (model left in maintenance mode)");
+    printf("  %-5s %9s -> %d node(s)\n", shard.c_str(), hs((double)img.size()).c_str(), ok); fflush(stdout);
+  }
+  Json r = Json::parse(auth::admin_call(http, "/admin/maintenance", "{\"on\":false}"));
+  if (!r.get("ok").b) throw std::runtime_error("the leader refuses to resume serving: " + r.get("message").s + " (model left in maintenance mode)");
+  printf("model restored: %d shard copies written (%s); %s\n", copies, hs((double)bytes).c_str(), r.get("message").s.c_str());
+  if (c.h.corpus && !has_flag("--no-corpus")) {
+    if (st.get("data").get("bytes").num() > 0) printf("the swarm already holds a corpus (%s): the backup's corpus was not restored (swarmllm data clear, then restore again, to replace it)\n", hs(st.get("data").get("bytes").num()).c_str());
+    else { ChunkUploader up; up.http = http; size_t n = 0;
+      for (auto& m : c.manifest) if (m.kind == "data") { std::string b; auto f = c.files.find("data/" + m.name); if (f == c.files.end() || !backup::read_file(f->second, b)) throw std::runtime_error("the backup has no chunk " + m.name); up.upload(b); n++; }
+      up.commit(); printf("corpus restored: %zu chunks, %s (the leader copies every chunk to %d nodes)\n", n, hs((double)up.total).c_str(), (int)st.get("replication").num(2)); }
+  }
+  printf("the swarm goes on from here: %s\n", st.get("life").get("train_intent").b ? "its own training resumes from the restored step by itself" : "swarmllm ctl train on makes it train by itself");
+  return 0;
+}
+
 // Upload a (trained) local model into the running cluster: build each shard's file image from the local
 // weights and write it to EVERY node holding a copy, as one new version, while the master keeps the
 // model out of service so no request ever sees layers of two versions.
 static int cmd_push(const std::string& local_dir, const std::string& master_http) {
+  std::string perr; TrainPause tp; tp.http = master_http; if (!tp.pause(has_flag("--no-pause"), perr)) throw std::runtime_error(perr);   // (the swarm's own training goes on afterwards, from the model that was pushed)
   Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver()); const Config& c = cl.cfg;
   Json st = Json::parse(http_call(master_http, "GET", "/status"));
   const Json& cj = st.get("config");
@@ -162,6 +332,35 @@ static int cmd_pull(const std::string& local_dir, const std::string& master_http
   printf("pulled version %ld (%zu parameters) into %s\n", v0, count_params(c), local_dir.c_str()); return 0;
 }
 
+// The model while no node runs: "hibernating" (docs/DESIGN.md, "A living model that hibernates"). Everything a node stores stays on its disk - the shards, the optimizer state, the swarm's own state - so
+// the model is exactly where it was, ready; this says so from a node's data directory, with nothing awake (`swarmllm ctl status` when no swarm answers).
+static bool print_hibernation(const std::string& dir) {
+  std::ifstream f(dir + "/master-state/master.txt"); if (!f) return false;
+  std::string k, swarm_id, args; bool intent = false; long version = -1; int shards = 0, R = 0; Config c;
+  { std::ifstream g(dir + "/swarm.id"); g >> swarm_id; }
+  while (f >> k) {
+    if (k == "config") f >> c.vocab >> c.d >> c.layers >> c.heads >> c.ctx >> c.ff; else if (k == "replication") f >> R;
+    else if (k == "swarm_id") { std::string s; f >> s; if (swarm_id.empty()) swarm_id = s; }
+    else if (k == "train_intent") { std::string r; std::getline(f, r); args = intent::normalize(r); intent = true; }
+    else if (k == "shard") { std::string n; int created = 0; long v = 0; f >> n >> created >> v; shards++; version = std::max(version, v); }
+    else { std::string skip; std::getline(f, skip); }
+  }
+  std::vector<std::string> mine; long step = -1; size_t bytes = 0;
+  std::error_code ec; for (auto& e : std::filesystem::directory_iterator(dir + "/shards", ec)) {
+    if (e.path().stem().string().find('.') != std::string::npos) continue;   // a snapshot set (l0.s100.bin) is not a shard copy
+    if (e.path().extension() == ".bin") { mine.push_back(e.path().stem().string()); bytes += (size_t)e.file_size(); }
+    if (e.path().extension() == ".opt") { std::ifstream o(e.path(), std::ios::binary); char h[16]; if (o.read(h, 16) && memcmp(h, "SWOPT001", 8) == 0) { uint64_t s = 0; memcpy(&s, h + 8, 8); step = std::max<long>(step, (long)s); } }
+  }
+  std::sort(mine.begin(), mine.end());
+  std::string held; for (auto& s : mine) held += (held.empty() ? "" : " ") + s;
+  printf("HIBERNATING  no swarm is awake on this network. The model is stored in this machine's directory %s and ready: start a node and it wakes.\n", dir.c_str());
+  printf("  swarm %.8s | model d=%d, %d layers, %d heads, context %d (%zu parameters in %d shards) at version %ld%s | replication %d\n", swarm_id.c_str(), c.d, c.layers, c.heads, c.ctx, count_params(c), shards, version, step >= 0 ? (", optimizer step " + std::to_string(step)).c_str() : "", R);
+  printf("  this node keeps %zu of the %d shards (%s: %s)%s\n", mine.size(), shards, hs((double)bytes).c_str(), held.c_str(), (int)mine.size() < shards ? " - the others are on other nodes; the swarm is awake once every shard has a node" : "");
+  printf("  %s\n", intent ? ("the swarm trains by itself (" + (args.empty() ? std::string("default options") : args) + "): as soon as the model is whole again and a node that holds the owner's key is up, training goes on from the last snapshot").c_str() : "training: off (swarmllm ctl train on makes the swarm train by itself)");
+  return true;
+}
+static std::string node_dir_for_status() { const char* home = getenv("HOME"); return opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); }
+
 // What to show for a node/route/copy entry: its short label (random worker IDs are long), else the name.
 static std::string lab(const Json& j, const char* base) { std::string l = j.get("label").s; return l.empty() ? j.get(base).s : l; }
 static void print_cluster(const Json& s) {
@@ -186,6 +385,12 @@ static void print_cluster(const Json& s) {
       printf("MASTER  term %d  api %s  control :%d | up %s | rss %s | load %.1f on %d hw threads | state dir free %s\n", (int)ms.get("term").num(), ms.get("address").s.c_str(), (int)ms.get("control_port").num(), dur(ms.get("uptime_s").num()).c_str(),
              hs(ms.get("rss_bytes").num()).c_str(), ms.get("load1").num(), (int)ms.get("hw_threads").num(), hs(ms.get("state_dir_fs_free_bytes").num()).c_str());
       printf("OWNER   %s\n", ms.get("owner").s.empty() ? "none: an OPEN swarm - anyone who can reach it may train, push to and administer it" : ("key " + ms.get("owner").s + "...: only the owner's signature may train, push, grow or change replication; the model is used by running a node").c_str());
+      { auto& lf = s.get("life"); if (!lf.is_null()) {
+          const std::string ts = lf.get("training").s, note = lf.get("note").s; const auto& trn = s.get("training");
+          printf("LIFE    %s | %s%s%s\n", lf.get("state").s == "awake" ? "awake" : "waking (the model is not complete yet)",
+                 lf.get("train_intent").b ? "the swarm trains by itself" : "the swarm does not train by itself (ctl train on)",
+                 ts == "auto" ? (": running at step " + std::to_string((long)trn.get("step").num()) + ", loss " + std::to_string(trn.get("loss").num()).substr(0, 5)).c_str() : ts == "waiting" ? ": waiting" : ts == "manual" ? "; a trainer was started by hand" : "",
+                 note.empty() ? "" : (" - " + note).c_str()); } }
       printf("NETWORK %d/%d nodes alive on %d machine(s) | %d compute threads in use of %d hw threads | disk quota %s (used %s) | RAM quota %s (in use %s) | machine disks: %s free of %s\n",
              (int)nt.get("nodes_alive").num(), (int)nt.get("nodes_total").num(), (int)nt.get("machines").num(), (int)nt.get("threads_configured").num(), (int)nt.get("hw_threads_total").num(),
              nt.get("disk_quota_unlimited_nodes").b ? "unlimited+" : hs(nt.get("disk_quota_bytes").num()).c_str(), hs(nt.get("disk_used_bytes").num()).c_str(), hs(nt.get("ram_quota_bytes").num()).c_str(), hs(nt.get("ram_in_use_bytes").num()).c_str(),
@@ -274,7 +479,10 @@ static int cmd_grow(const std::string& src, const std::string& dst) {
 
 // Where is the swarm's leader? An explicit HOST:HTTPPORT that answers wins; otherwise ask the local network, where the leader announces itself.
 static std::string resolve_http(const std::string& given) {
-  if (!given.empty()) { try { http_call(given, "GET", "/status"); return given; } catch (std::exception&) {} }
+  if (!given.empty()) {   // ANY node's API address will do: the commands that change the swarm go to the leader, which the status of whichever node answers names
+    try { const Json st = Json::parse(http_call(given, "GET", "/status")); const std::string lead = st.get("master").get("address").s;
+      if (!lead.empty() && lead != given) { try { http_call(lead, "GET", "/health"); return lead; } catch (std::exception&) {} }
+      return given; } catch (std::exception&) {} }
   const auto m = beacon::discover(3.5);   // there is ONE swarm: whoever announces itself is its leader
   if (m.empty()) throw std::runtime_error(given.empty() ? "no swarm announced itself on this network - pass --master HOST:HTTPPORT" : "no answer from " + given + ", and no swarm announced itself on this network");
   if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + i.swarm_id.substr(0, 8); throw std::runtime_error("more than one swarm announces itself on this network (" + l.substr(1) + "): there must be only one - stop the others, or pass --master HOST:HTTPPORT to choose a leader"); }
@@ -296,7 +504,6 @@ static bool other_leader_alive(const std::string& mdir, const std::string& swarm
   return false;
 }
 
-static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
 // A new swarm gets an owner: a key pair whose PUBLIC half goes into the swarm's state; the private half is written to `path` (mode 0600) and is never sent anywhere.
 // Returns the public key (hex). Whoever holds the file can train, push to and administer the swarm.
 static std::string make_owner_key(const std::string& path) {
@@ -434,6 +641,7 @@ int main(int argc, char** argv) {
       m.run(host, (int)optd("--port", 7000)); return 0;
     }
     if (A[0] == "worker") {
+      sig::block_stop_signals();   // before any thread exists: the node's stop signals are taken by one thread (src/signals.hpp)
       // The whole interface of a volunteer worker: where the master is and what this machine offers. Everything else is automatic:
       // identity (a random ID kept in the data directory), data directory, port, address, priority.
       std::string mh = opt("--master", ""); auto cpos = mh.rfind(':');
@@ -488,16 +696,25 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "pull") return cmd_pull(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "dtrain") {   // distributed training over the worker pipeline
-      DTrainOpts o; o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
+      sig::block_stop_signals(); sig::on_stop([] { DistTrainer::request_stop(); });   // (a standing run is stopped by SIGINT / SIGTERM: taken by one thread, so no request of the run is interrupted)
+      if (has_flag("--supervised")) prctl(PR_SET_PDEATHSIG, SIGKILL);   // run by a node (the swarm trains by itself): it ends with that node
+      DTrainOpts o; o.trainer = opt("--trainer-id", "");
+      if (o.trainer.empty()) { char hn[128] = "host"; gethostname(hn, sizeof hn - 1); o.trainer = std::string("t-") + hn + "-" + std::to_string((long)getuid()); }
+      // (a run is named after its machine and user: running the same command again after a crash is the SAME trainer, it takes over at once; another machine's run waits for the first to be gone)
+      o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
       o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);
-      o.snapshot_every = (int)optd("--snapshot-every", 100); o.reattach_s = (int)optd("--reattach", 300); o.rescan_s = (int)optd("--rescan", 60); for (auto& a : A) if (a == "--grow") o.grow = true; o.grow_max_layers = (int)optd("--grow-max-layers", 0); o.grow_every = (int)optd("--grow-every", 500); o.grow_free = optd("--grow-free", 0.35); o.constant_lr = opt("--lr-schedule", "cosine") == "constant"; o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) { if (a == "--no-ram") o.ram = false; else if (a == "--no-chain") o.chain = false; }
+      o.snapshot_every = (int)optd("--snapshot-every", 100); o.reattach_s = (int)optd("--reattach", 300); o.rescan_s = (int)optd("--rescan", 60); for (auto& a : A) if (a == "--grow") o.grow = true; o.grow_max_layers = (int)optd("--grow-max-layers", 0); o.grow_every = (int)optd("--grow-every", 500); o.grow_free = optd("--grow-free", 0.35); o.constant_lr = opt("--lr-schedule", "cosine") == "constant"; o.microbatches = (int)optd("--microbatches", 1); o.dp = std::max(1, (int)optd("--dp", 1)); for (auto& a : A) { if (a == "--no-ram") o.ram = false; else if (a == "--no-chain") o.chain = false; else if (a == "--no-yield") o.yield = false; }
       return DistTrainer(o).run();
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
+    if (A[0] == "backup") return cmd_backup();
+    if (A[0] == "restore") return cmd_restore();
     if (A[0] == "ctl") {  // swarmllm ctl HOST:HTTPPORT status | health | replication N
       const bool has_addr = A[1].find(':') != std::string::npos; const size_t k = has_addr ? 2 : 1;   // "ctl status" finds the leader on the network by itself
-      std::string what = A.size() > k ? A[k] : "status"; const std::string addr = resolve_http(has_addr ? A[1] : "");
+      std::string what = A.size() > k ? A[k] : "status"; std::string addr;
+      try { addr = resolve_http(has_addr ? A[1] : ""); }
+      catch (std::exception&) { if (!has_addr && (what == "status" || what == "health") && print_hibernation(node_dir_for_status())) return what == "health" ? 3 : 0; throw; }   // nothing awake, but this machine keeps the model: hibernation
       if (what == "replication") { printf("%s\n", auth::admin_call(addr, "/admin/replication", "{\"replication\":" + A[k + 1] + "}").c_str()); return 0; }
       if (what == "budget") {   // swarmllm ctl [HOST:HTTP] budget [capacity N|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]: the fair-use policy (the owner's)
         Json b = Json::object(); bool any = false;
@@ -508,6 +725,28 @@ int main(int argc, char** argv) {
         }
         if (!any) { print_cluster(Json::parse(http_call(addr, "GET", "/status"))); return 0; }
         printf("%s\n", auth::admin_call(addr, "/admin/budget", b.dump()).c_str()); return 0;
+      }
+      if (what == "train") {   // swarmllm ctl [HOST:HTTP] train [on [OPTIONS] | off | status]: should the swarm train by itself?
+        const std::string sub = A.size() > k + 1 ? A[k + 1] : "status";
+        if (sub == "on" || sub == "off") {
+          std::string args; for (size_t i = k + 2; i < A.size(); i++) { if (A[i] == "--owner-key" || A[i] == "--master") { i++; continue; } args += (args.empty() ? "" : " ") + A[i]; }
+          std::string why; if (sub == "on" && !intent::valid(intent::normalize(args), why)) { fprintf(stderr, "ctl train on: %s\n", why.c_str()); return 2; }
+          Json r = Json::parse(auth::admin_call(addr, "/admin/intent", Json::object().set("on", sub == "on").set("args", intent::normalize(args)).dump()));
+          if (!r.get("ok").b) { fprintf(stderr, "%s\n", r.get("message").s.c_str()); return 1; }
+          if (sub == "off") { printf("the swarm no longer trains by itself: the trainer ends with a final snapshot and the model stays as it is\n"); return 0; }
+          Json st = Json::parse(http_call(addr, "GET", "/status")); const long able = (long)st.get("life").get("trainer_nodes").num();
+          printf("the swarm trains by itself from now on%s%s: whenever the model is whole, a node that holds the owner's key keeps one trainer running - also after the whole swarm was switched off and on again\n", args.empty() ? "" : " with ", intent::normalize(args).c_str());
+          if (!able) printf("note: no running node holds the owner's key (<dir>/owner.key): training starts when one is up\n");
+          if (st.get("data").get("shards").num() == 0) printf("note: the swarm holds no corpus yet: swarmllm data add FILE\n");
+          return 0;
+        }
+        Json st = Json::parse(http_call(addr, "GET", "/status")); const Json& lf = st.get("life"); const Json& tr = st.get("training");
+        printf("the swarm %s%s\n", lf.get("train_intent").b ? "trains by itself" : "does not train by itself", lf.get("train_intent").b ? (" (" + (lf.get("train_args").s.empty() ? std::string("default options") : lf.get("train_args").s) + ")").c_str() : " (swarmllm ctl train on)");
+        printf("state: %s | training: %s", lf.get("state").s.c_str(), lf.get("training").s.c_str());
+        if (tr.get("active").b) printf(" (trainer %s, step %ld, loss %.3f)", tr.get("trainer").s.c_str(), (long)tr.get("step").num(), tr.get("loss").num());
+        printf(" | nodes that can run the trainer: %ld, running one: %ld\n", (long)lf.get("trainer_nodes").num(), (long)lf.get("trainers_running").num());
+        if (!lf.get("note").s.empty()) printf("%s\n", lf.get("note").s.c_str());
+        return 0;
       }
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // swarmllm ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)

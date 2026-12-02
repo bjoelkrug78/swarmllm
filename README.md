@@ -25,11 +25,13 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 | distributed training: the model is split across the workers, which run forward and backward on the layers they hold and keep the gradients and replicated optimizer state; workers hand activations to each other, micro-batches keep them all busy, `--dp` adds data parallelism | works on the small model, tested with all processes on one machine. Bit-identical to single-machine training; survives a killed worker, a killed trainer and a change of leader. The model keeps answering while it trains (every published snapshot goes live); a *standing run* never ends and grows the model when the disks have room. It spreads the *model* so it can be larger than one machine; it is **not faster** than one machine (see [what "distributed" means here](#training)) |
 | privileges and fair use: the swarm has an **owner key**; only the owner may train, push or administer; only a node of the swarm may use the model (there are no guests), within a token budget per node that follows what the node contributes (and adds up to less than the swarm's compute); node identities are keys; rate and connection limits | works, tested on one machine (see [Owner key and fair use](#owner-key-and-fair-use)). **No encryption yet, and nothing checks that a volunteer computes honestly** (see [Security](#security)) |
 | the training text lives in the swarm: `data add` stores it in replicated chunks, `dtrain` needs no `--data`, the first hop fetches the windows; the result is bit-identical to training on the files | works (see [The corpus in the swarm](#the-corpus-in-the-swarm)); asynchronous training for slow links is **not** built |
+| **the model is one organism that hibernates**: the swarm trains by itself whenever it has a corpus and an owner node - with the cycles the users leave - stops cleanly, sleeps on the nodes' disks, and wakes when the first nodes return, training exactly where it stopped | works (see [The model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes)) |
+| backups of the whole model to drives you can unplug, spread over several drives when it has grown; restore into any swarm of the same shape | works (see [Backups](#backups-to-drives-you-can-unplug)) |
 | mixture of experts, thousands of nodes, nodes behind NAT, encrypted transport across the internet, a portable CPU build, admission of nodes, GPUs as a speed-up for training and inference, compact (bf16 / 8-bit) serving copies | not yet (roadmap: [docs/DESIGN.md](docs/DESIGN.md#roadmap)) |
 
 ## Contents
 [Build](#build) | [Quick start](#quick-start-a-swarm-on-one-machine) | [**Getting started**](#getting-started-from-nothing-to-a-model-you-can-talk-to) | [Several machines](#running-on-several-machines) |
-[Adding and removing workers](#adding-and-removing-workers) | [No fixed master](#no-fixed-master) | [Training](#training) | [Growing a model](#growing-a-model) | [Loading a pre-trained model](#loading-a-pre-trained-model) | [The corpus in the swarm](#the-corpus-in-the-swarm) |
+[Adding and removing workers](#adding-and-removing-workers) | [No fixed master](#no-fixed-master) | [Training](#training) | [Growing a model](#growing-a-model) | [Loading a pre-trained model](#loading-a-pre-trained-model) | [The corpus in the swarm](#the-corpus-in-the-swarm) | [Training by itself, sleeping and waking](#the-model-that-trains-by-itself-sleeps-and-wakes) | [Backups](#backups-to-drives-you-can-unplug) |
 [Using the API](#using-the-api) | [Owner key and fair use](#owner-key-and-fair-use) | [Monitoring](#monitoring) | [Screenshots](#screenshots) | [Command reference](#command-reference) | [Quotas](#quotas) | [A node's API port](#the-api-port-of-a-node) |
 [Tests](#tests) | [Troubleshooting](#troubleshooting) | [Security](#security) | [Layout](#project-layout)
 
@@ -146,6 +148,7 @@ The same view is a web page on every node: open `http://127.0.0.1:PORT/ui` with 
     export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
     ./build/swarmllm dtrain --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 50 --snapshot-every 100
 
+(This swarm holds no corpus yet, so it does not train by itself; `dtrain --data` trains on a file on this machine. Once a corpus is *in* the swarm, [the swarm trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes).)
 `dtrain` finds the leader the same way and prints a line every 50 steps:
 
     distributed training on 3 hops: 633167 bytes of data, 869504 parameters, batch 8 x ctx 128, steps 1..1500
@@ -217,14 +220,14 @@ another shape. It **replaces** what step 5 trained (the copy you pulled in step 
 The swarm now answers exactly like the model on its own, and what came out of the swarm is the fingerprint that was put in. The loaded model carries no optimizer state, so `dtrain` could go on training it from here (fresh Adam moments); see
 [Loading a pre-trained model](#loading-a-pre-trained-model) for what `push` needs and does.
 
-**9. Stop it and bring it back.** Press Ctrl-C in the three node terminals (or `kill` them). The model is on the nodes' disks. Start one node again with the same command line as before, without `--new`, and wait until it has taken over (it says
+**9. Stop it and bring it back.** Press Ctrl-C in the three node terminals (or `kill` them). The model is on the nodes' disks - it is *hibernating* (`swarmllm ctl status --dir /tmp/swarm/n1` says so and where the model stands). Start one node again with the same command line as before, without `--new`, and wait until it has taken over (it says
 `no swarm announces itself, but this node holds the state of one: it will lead it again`, then `election for term 2 got 1 of 1 votes` and `[master] control ...`); then start the others, which find it:
 
     ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
     ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2        # in another terminal; and the same for n3
     ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0                # the same answer as before the stop, byte for byte
 
-**10. Where next.** Leave it learning: `dtrain --data DIRECTORY --steps 0` is a standing run that never ends (SIGTERM stops it cleanly; `--grow` lets it add layers when the disks have room). Add a fourth node (the same command as nodes 2 and 3, with
+**10. Where next.** Leave it learning: put text into the swarm (`swarmllm data add DIRECTORY`) and the swarm trains by itself, for ever, with whatever the users leave of its compute, and picks up where it stopped after every sleep ([the model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes); `ctl train on --grow` lets it add layers when the disks have room). Add a fourth node (the same command as nodes 2 and 3, with
 its own `--dir`) and watch the dashboard spread the model onto it; kill a node during a request or a training run and watch the swarm repair itself. Put nodes on other machines: [Running on several machines](#running-on-several-machines). See what the
 owner key and the token budgets mean: [Owner key and fair use](#owner-key-and-fair-use). Every claim above is also checked by the scripts in `tests/` ([Tests](#tests)); if something does not work, see [Troubleshooting](#troubleshooting).
 
@@ -333,8 +336,7 @@ which wears an SSD for no benefit: it measured about 3 MB/s for a 44 MB model. T
     ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
     ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory (reading needs no key)
 
-`--master` is the leader's address (`swarmllm leader` prints it; with no `--master` the leader is found on the network). A node's own dashboard / API address will not do for `dtrain`, `push` and `ctl grow`:
-it forwards to the leader and refuses `/admin/` (unless the node was started with `--api-admin`). Without the owner's key `dtrain` and `push` stop at once and say so; the workers refuse their commands without it anyway.
+`--master` is the address of any node's API port or of the leader (`swarmllm leader` prints it; with no `--master` the leader is found on the network): the commands that change the swarm find the leader through whichever node answers, because a node's API port itself forwards to the leader and refuses `/admin/` (unless the node was started with `--api-admin`). Without the owner's key `dtrain` and `push` stop at once and say so; the workers refuse their commands without it anyway.
 
 **Training state lives in the workers' RAM.** Overwriting the weights and the Adam state at every step would wear the workers' SSDs (about 3x the
 model per replica per step), so `dtrain` keeps the working state in a RAM-backed directory on each worker and writes snapshots to disk every
@@ -349,7 +351,7 @@ trains" below). So a worker that restarts, or a leader that has just been electe
 directory whose files are picked up when new ones are added (`--rescan`, checked at every snapshot), a step that cannot be completed (too few workers for a while, three of four
 rebooted) is waited out - the run goes back to the newest snapshot every shard has and replays, bit-identically - and SIGTERM / SIGINT end it cleanly: the step in progress finishes, a final
 snapshot is written and becomes the live model. **A change of leader does not end a run** either: the trainer asks the workers who leads now, waits for the new leader and goes on from the
-shards' own state (`--reattach 300` seconds at most). `swarmllm train --lr-schedule constant` is the single-machine reference (`tests/standing_demo.sh`, `tests/failover_train_demo.sh`).
+shards' own state (`--reattach 300` seconds at most). `swarmllm train --lr-schedule constant` is the single-machine reference (`tests/standing_demo.sh`, `tests/failover_train_demo.sh`). A swarm with a corpus runs exactly this by itself: [the owner's node supervises one standing run](#the-model-that-trains-by-itself-sleeps-and-wakes), so a `dtrain` of your own is refused (`another trainer ... is running`) until you say `ctl train off`.
 
 **A standing run can grow the model by itself** when the swarm has room (`--grow --grow-max-layers N --grow-every 500 --grow-free 0.35`): at a publish, if enough steps have passed
 since the last growth, the model has fewer than N layers and at least that share of the disks' quota would still be free after storing a new block everywhere (live copy plus the
@@ -423,7 +425,8 @@ not at the 5.5 of random weights, with fresh Adam moments. To keep what a swarm 
     export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key            # putting text in is the owner's, like training
     ./build/swarmllm data add models/demo/corpus.txt              # files or directories; cut into 4 MB chunks (--chunk 64K for small tests); the swarm keeps every chunk on 2 nodes
     ./build/swarmllm data list                                    # size, chunks, copies (`ctl status` shows the same as its DATA line, the dashboard as a tile)
-    ./build/swarmllm dtrain --steps 1500 --batch 8 --lr 3e-3      # no --data: train on the swarm's corpus
+    # (nothing to do now: a swarm that has a corpus trains on it by itself - see the next chapter. A `dtrain` of your own needs `ctl train off` first.)
+    ./build/swarmllm ctl train off && ./build/swarmllm dtrain --steps 1500 --batch 8 --lr 3e-3      # a run of your own, with no --data: train on the swarm's corpus
     ./build/swarmllm data cat > back.txt                          # read the corpus back out, every chunk checked against its hash
     ./build/swarmllm data clear                                   # empty it (the nodes drop the chunks after ten minutes)
 
@@ -432,6 +435,55 @@ A training step does not send the text down the pipeline: the trainer only *desc
 at all, and its traffic does not grow with the batch. The result is the same as if the trainer had read the files: **bit-identical weights** to single-process `train` on the same files, also when a window straddles two chunks, when a node holding chunks dies in the middle of a run (the fetch falls back to the other copy, a failed step is redone, the swarm makes the lost copies again)
 and when a run starts on the swarm's corpus and goes on with `--data` (`tests/data_demo.sh`). Chunks count against the nodes' disk quotas; a corpus that is not fully replicated makes the swarm *yellow*. Whoever can reach a node's worker port can read the chunks (like the weights - see [Security](#security)); only the owner can add or clear them.
 The design and what is not built (no erasure coding or scrubbing of chunks at rest, no rebalancing onto new nodes, no removal of single chunks): [docs/DESIGN.md](docs/DESIGN.md#the-corpus-lives-in-the-swarm).
+
+## The model that trains by itself, sleeps and wakes
+The model is **one organism**. The swarm improves it whenever it can, keeps it safe when everything is switched off, and goes on from exactly where it stopped when the first nodes come back - with nobody starting anything. Three rules:
+
+**1. A swarm that has a corpus and an owner node trains by itself.** There is no command for it: put text in (`swarmllm data add DIRECTORY`) and within seconds the node that holds the owner's key (`<dir>/owner.key`, the first node) starts a trainer - a standing run, `dtrain --steps 0`, as a child process of the node - and keeps it going for ever. `ctl status` says what is happening:
+
+    LIFE    awake | the swarm trains by itself: running at step 1188, loss 2.686
+    LIFE    awake | the swarm trains by itself: waiting - the swarm holds no corpus yet (swarmllm data add FILE): training starts by itself as soon as there is one
+    LIFE    waking (the model is not complete yet) | the swarm trains by itself: waiting - the model is not complete yet: it waits for more nodes
+
+    ./build/swarmllm ctl train                      # the intent, the state and who trains
+    ./build/swarmllm ctl train off                  # the owner stops it (the trainer ends with a final snapshot); `ctl train on` starts it again
+    ./build/swarmllm ctl train on --batch 16 --lr 1e-3 --grow     # options of the standing run (batch, lr, seed, snapshot-every, microbatches, dp, grow ...); it is kept in the swarm's state
+
+Only one trainer trains at a time (the leader hands the training mode to one run and refuses a second: a `dtrain` of your own gets `another trainer (auto-...) is running` until you say `ctl train off`). `ctl train off` is also what `data_demo` and friends do to run their own training. Growth is *not* on by default (`--grow` adds a block when the disks have room: a decision of the owner). **Training needs a node that holds the owner's key**: to keep the swarm learning while your own machine is off, copy `owner.key` into the `--dir` of a node that runs around the clock (only onto machines you control: the key is the owner's whole power over the swarm; a narrower "may train" key for such nodes is on the roadmap).
+
+**2. Users first, training in the gaps.** The swarm's users are served first and training takes what they leave: while requests are running (or ended a moment ago) the trainer takes only the share of the time that the owner's policy reserves for training (`ctl budget train-reserve`, 25% by default) and when nobody asks it takes everything. On three nodes with the toy model, `tests/hibernation_demo.sh` measures 48 steps a second idle,
+8 while three clients ask all the time, 48 again afterwards. (It paces whole steps, so a model whose step takes minutes is slow to give way; `dtrain --no-yield` turns it off.)
+
+**3. Hibernation.** Stop the nodes (Ctrl-C or SIGTERM: a node that runs the trainer lets it finish with a final snapshot first, then exits) and nothing is left running - the model is *hibernating*, stationary on the nodes' disks: every shard, its Adam state, the swarm's own state (identity, owner key, shape, versions, options, budgets, the corpus list). On a machine with a node directory `ctl status` says so:
+
+    $ ./build/swarmllm ctl status --dir /tmp/swarm/n2
+    HIBERNATING  no swarm is awake on this network. The model is stored in this machine's directory /tmp/swarm/n2 and ready: start a node and it wakes.
+      swarm c5b284c5 | model d=64, 3 layers, 4 heads, context 32 (182720 parameters in 5 shards) at version 1100, optimizer step 1165 | replication 2
+      this node keeps 3 of the 5 shards (360.4 KB: emb head l1) - the others are on other nodes; the swarm is awake once every shard has a node
+      the swarm trains by itself (on): as soon as the model is whole again and a node that holds the owner's key is up, training goes on from the last snapshot
+
+Start any one node (the same command as before, without `--new`): it holds the swarm's state, leads it again, and the swarm is **waking** while some shard has no live copy - nothing can answer yet. When the missing nodes are back - with replication 2, any two of three nodes hold the whole model - it is **awake**: it answers at once, and the owner's node starts the trainer, which goes on at the stored step.
+In the test the model was whole 5 s after the owner's node was started, and training was running again 6 s after it. The result is one consistent model: the weights after *train, stop, hibernate, wake, train, stop* are **identical, bit for bit, to those of one uninterrupted single-process run** of the same number of steps (`tests/hibernation_demo.sh`). A node that never came back simply comes back later with outdated shards, which the leader repairs. If a node is killed rather than stopped, the run goes back to the newest snapshot
+(every `--snapshot-every` steps, 100 by default) and replays - the result is the same.
+Design, and what is not built (training needs the owner's node; no separate trainer keys yet): [docs/DESIGN.md](docs/DESIGN.md#a-living-model-that-hibernates).
+
+## Backups to drives you can unplug
+The living model cannot go into git: it changes every second and is spread over the nodes' disks. A **backup** copies the whole model through the swarm - every shard's weights *and* Adam state, so that training can go on exactly where it was, and with `--corpus` the training text - onto directories on drives you can take away. When the model has outgrown a drive the backup goes on on the next one; every volume describes itself and the last one lists the whole.
+
+    ./build/swarmllm backup /mnt/driveA /mnt/driveB --corpus       # DRIVE: a directory on the drive; the backup goes on on the next drive given when one is full
+    ./build/swarmllm backup /mnt/driveA --max-volume-bytes 2T      # limit a volume (otherwise the drive's free space is the limit); on a terminal it asks for the next drive when it runs out
+    ./build/swarmllm backup --verify /mnt/driveA /mnt/driveB       # read everything back against its hashes; names a damaged file or a missing volume
+    ./build/swarmllm backup --info   /mnt/driveA /mnt/driveB       # what it is: shape, version, optimizer step, size - and the `node --new ...` line for a swarm that can take it
+    ./build/swarmllm restore /mnt/driveA /mnt/driveB               # into a running swarm of the same shape (any swarm: new nodes, other initial weights; the owner's key)
+
+A backup is a copy of one published version, so the swarm's own training is **paused** while the model is copied (the trainer ends with its final snapshot, the backup runs, training goes on by itself afterwards; `--no-pause` copies anyway and fails if the model changed). It needs the swarm to be awake. **Restore** writes the weights and the Adam state into every node that holds a copy (the corpus too, if the backup has one and the swarm has none) and the swarm goes on at the backup's step:
+`tests/backup_demo.sh` restores a backup into a different swarm and checks that the weights are identical to what was backed up, that the corpus reads back byte for byte, and that K more steps end with the weights of one uninterrupted run - which only holds if the Adam state came back too.
+`backup --info` says what is on the drives:
+
+    backup 845e4b3a09d6d3d9 of swarm 1d1c11cc, made 2026-12-02 10:54: model d=64, 3 layers, 4 heads, context 32, ff 256 (182720 parameters), version 224, optimizer step 224, with the Adam state, with the corpus
+      4 volume(s), 28 files, 2.4 MB - COMPLETE
+
+What a backup is not: it does not contain **the owner key** (back that file up separately: it is small and cannot be recovered), it is not encrypted, it is a full copy every time, and one shard must fit on one volume. `--weights-only` skips the Adam state (a third of the size; training then starts with fresh moments). Design: [docs/DESIGN.md](docs/DESIGN.md#backups-to-drives-you-can-unplug).
 
 ## Using the API
 **Every node** serves an Anthropic-compatible and an OpenAI-compatible API on its API port (the `API gateway on http://...` line a node prints when it starts, remembered in `<dir>/api.port`; the leader's own port, 7080 by default, works too),
@@ -564,13 +616,15 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `node` (alias `worker`) | `--new` (create THE swarm if none is found - an error where one exists; with `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--http-port 7080` `--no-owner` `--owner-key-out DIR/owner.key`) `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--no-api` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
 | `ask "TEXT"` | continue TEXT with the swarm's model, streamed (`--chat` frames it as a conversation turn; `--max-tokens 200` `--temperature 0.8`; no TEXT: read stdin); `--node HOST:PORT` (default: the node on this machine - there is no other way in: you use the swarm by running a node); `--token T` (default `$SWARMLLM_TOKEN`: charge the request to a node's budget, from another machine) |
 | `chat` | a conversation in the terminal (`/quit` `/reset` `/temp T` `/max N`); same options |
-| `ctl [HOST:HTTP]` | `status` `watch` `health` (open to everybody); the owner's (signed): `replication N`, `grow ...`, `budget [capacity N\|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]`, `unbind NODE_ID`. Without an address the leader is found on the network |
+| `ctl [HOST:HTTP]` | `status` `watch` `health` (open to everybody); the owner's (signed): `replication N`, `grow ...`, `budget [capacity N\|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]`, `unbind NODE_ID`, `train [on [OPTIONS] \| off]` (should the swarm train by itself - it does unless told otherwise; with no argument: say what it does). Without an address the leader is found on the network; on a machine that keeps a node directory but with nothing awake, `status` says `HIBERNATING` (`--dir`) |
 | `owner` | `show` (the owner key this machine would use and its public key) or `init [--out FILE]` (make a key pair of its own) |
 | `token` | `--days 30` `--dir ~/.swarmllm/worker` - a bearer token for this node (made with its `node.key`): requests that carry it are charged to this node's budget |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm (the owner's key) |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
+| `backup DRIVE...` | `--corpus` `--weights-only` `--max-volume-bytes N` `--name swarmllm-backup` `--no-pause` `--master HOST:PORT`; `--verify DRIVE...` / `--info DRIVE...` - copy the whole model (weights and Adam state, the corpus) to drives you can unplug; goes on on the next drive when one is full (the swarm's own training is paused meanwhile) |
+| `restore DRIVE...` | `--no-corpus` `--weights-only` `--no-pause` `--master HOST:PORT` - put a backup into a running swarm of the same shape (the owner's key); training goes on at the backup's step |
 | `data` | `add PATH... [--chunk 4M]` (the owner's: put files or directories into the swarm as replicated chunks), `list`, `cat [FILE]` (read the corpus back, checking every chunk), `clear` (the owner's); `--master HOST:PORT` as for `ctl` |
-| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` (default: the corpus in the swarm, see `data`) `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` `--no-chain` `--microbatches 1` `--dp 1` `--lr-schedule cosine\|constant` `--rescan 60` `--reattach 300` `--grow` `--grow-max-layers N` `--grow-every 500` `--grow-free 0.35`; `--steps 0` = a standing run with no end (SIGTERM stops it cleanly); `--data` may be a directory - train across the swarm; run again to resume |
+| `dtrain` | `--master 127.0.0.1:7080` `--data FILE` (default: the corpus in the swarm, see `data`) `--steps 100` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 1` `--retries 6` `--stop-after N` `--snapshot-every 100` `--no-ram` `--no-chain` `--microbatches 1` `--dp 1` `--lr-schedule cosine\|constant` `--trainer-id NAME` `--no-yield` `--rescan 60` `--reattach 300` `--grow` `--grow-max-layers N` `--grow-every 500` `--grow-free 0.35`; `--steps 0` = a standing run with no end (SIGTERM stops it cleanly); `--data` may be a directory - train across the swarm; run again to resume |
 | `init DIR` | local model: `--nodes 1` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--seed 1` `--quota` |
 | `train DIR` | `--data FILE` `--steps 500` `--batch 8` `--lr 3e-3` `--seed 42` `--log-every 25` `--threads N` `--dp-groups 1` `--ckpt DIR` `--ckpt-every 200` `--val-every N` `--val-windows 64` `--prompt "The "` `--mmap-weights` `--stop-after N` (resumable, RAM-resident weights, see Training) |
 | `grow SRC NEW` | `--add-layers N` `--at POS` `--ff NEW_FF` `--ckpt DIR` `--out-ckpt DIR` `--seed 1` - a bigger model that computes the same function (see Growing a model) |
@@ -611,15 +665,17 @@ The port vouches for a request that comes from the machine it runs on - the node
 a request from another machine is served only if it carries a token of a node that is running. Admin requests need the owner's signature wherever they come from. There is no encryption; see [Security](#security).
 
 ## Tests
-`build/test_basic`, `build/test_model`, `build/test_kernels`, `build/test_growth`, `build/test_crypto`, `build/test_budget` and `build/test_data` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
+`build/test_basic`, `build/test_model`, `build/test_kernels`, `build/test_growth`, `build/test_crypto`, `build/test_budget`, `build/test_data` and `build/test_backup` are unit tests (GEMM, GELU, attention backward, gradients, KV cache, batching,
 UTF-8; the kernel tests also check that results do not depend on the number of threads; SHA-512 and Ed25519 against the FIPS / RFC 8032 vectors; the fair-use arithmetic: budgets follow contribution and add up to less than the serving capacity,
-buckets guarantee a share, borrow while idle and refund; a window cut out of a corpus held in chunks of any size is exactly the corpus' bytes, also across chunk boundaries). `tests/determinism_demo.sh`, `tests/resume_demo.sh` and `tests/crypto_demo.sh` need no ports. The other
+buckets guarantee a share, borrow while idle and refund; a window cut out of a corpus held in chunks of any size is exactly the corpus' bytes, also across chunk boundaries; a backup cut into volumes: rollover, hashes, a damaged file, a missing volume, another backup's volume, a drive that is already used; the options a standing run may be given). `tests/determinism_demo.sh`, `tests/resume_demo.sh` and `tests/crypto_demo.sh` need no ports. The other
 scripts in `tests/` start real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, the ones that start `node`s also free ports and a private announcement port; all write under `/tmp` and need `python3` and `curl`; **run one at a time**,
 and not next to a real swarm on the same ports; the ones that start `node`s use a private announcement port, so they never meet a real swarm). The scripts that start a swarm with `cluster-init` export its owner key (`SWARMLLM_OWNER_KEY`) the way you would:
 
 | script | what it checks |
 |---|---|
 | `tests/memory_demo.sh` | what a node keeps: with a 10.9M-parameter model and the working state in RAM, a node's process never holds more than 8x its weights while training, goes back to its pre-run size ten seconds after the run, and what is left on disk is exactly the weights and the two moments (3x) with nothing in `/dev/shm` |
+| `tests/hibernation_demo.sh` | the model as one organism: a swarm with a corpus trains by itself (no command) while it keeps answering and takes only its reserved share while it is asked; a manual `dtrain` is refused; the owner's node ends its trainer with a final snapshot when stopped; the whole swarm is stopped (`ctl status`: HIBERNATING), one node that does not hold the owner's key wakes it (waking: incomplete), the owner's node completes it, training goes on at the stored step, and the weights after stop - sleep - wake - go on are identical to one uninterrupted single-process run |
+| `tests/backup_demo.sh` | a backup of a swarm that trains by itself (paused and resumed) on several small volumes; `--verify` finds a damaged file and a missing volume; restore into a different swarm: identical weights and corpus, and K more steps end identical to one uninterrupted run (the Adam state came back) |
 | `tests/data_demo.sh` | the corpus in the swarm: `data add` refused without the owner's key; 100 chunks each on two nodes; `data cat` reads back the files' bytes; `dtrain` without `--data` (the files moved away from the trainer) ends bit for bit like single-process training, and so does a run that switches to `--data` in the middle; a node holding chunks is killed during a run (identical weights, the lost copies made again); a file is added and read back; TDPUT needs the lease and the right hash, unlisted chunks are dropped, `data clear` empties it |
 | `tests/demo_model_demo.sh` | the pre-trained demo model: the checked-in weights match their recorded fingerprint; a fresh swarm of its shape answers noise, `push` is refused without the owner's key and works with it; afterwards the swarm's greedy answers are byte for byte `sample`'s on the model directory and `pull` returns the same fingerprint; a model of another shape is refused; `dtrain` goes on from the loaded weights |
 | `tests/privileges_demo.sh` | only nodes may use the model (a request from a machine that runs none gets 403), only the owner may change it: admin requests are refused without a credential, with garbage, with another swarm's key, replayed or with a swapped body; workers refuse training and push commands without the owner's lease (raw TCP); `dtrain` and `push` need the key and, with it, training is bit-identical to single-process training |
@@ -667,6 +723,9 @@ and not next to a real swarm on the same ports; the ones that start `node`s use 
 - **`HTTP 403 ... the swarm is used by running a node of it`** - the request came from a machine that runs no node of this swarm. Start one (`swarmllm node ...`) and use its API port, or send your node's token (`swarmllm token`) from this machine.
 - **`HTTP 401 ... node token`** - the token is forged, expired (make a new one: `swarmllm token`), made for a node this swarm does not know, or signed with another key than the one the node is bound to.
 - **`master refused: ERR identity: node '...' is bound to another key`** - a node ID belongs to the key it first came with. Normally a directory was copied or its `node.key` replaced; give the node a fresh `--dir`, or have the owner release the ID: `swarmllm ctl HOST:7080 unbind ID`.
+- **`another trainer (auto-...) is running: only one run may train the model at a time`** - the swarm trains by itself and a `dtrain` of your own wants the model too: `swarmllm ctl train off` first (and `ctl train on` afterwards).
+- **`LIFE ... waiting - ...`** - the swarm should train by itself but cannot yet: the note says why (no corpus: `data add`; the model is not complete: start the missing nodes; no running node holds the owner's key: start the owner's node; no owner key at all: the swarm was made with `--no-owner`).
+- **`backup: ... the model changed while it was copied`** - something trained while the backup ran (a `dtrain` started by hand, or the swarm's own with `--no-pause`): `ctl train off`, then back up again. **`backup --verify` says a volume is missing** - give every drive of the backup; the last volume's `volume.txt` lists them all.
 - **`no corpus to train on: the swarm holds no data`** - `dtrain` without `--data` trains on the corpus that lives in the swarm, and there is none: `swarmllm data add FILE` (the owner's key), or give `--data FILE`.
 - **`data shard dNNNNNN from HOST:PORT: ...` / `has no holder`** - a step needed a chunk of the swarm's corpus and no live node has it (all its holders are down). `swarmllm data list` shows chunks `lost`; they come back when a node that holds them returns.
 - **`there is already a swarm on this network ... There is only ONE swarm`** - `--new` creates the swarm, and one exists: start the node without `--new` and it joins it. (For a try-out next to a real swarm give the try-out its own announcement port, `SWARMLLM_BEACON_PORT`.)
@@ -688,6 +747,7 @@ What is **not** protected yet - read this before putting a swarm on a network yo
   Use a trusted private network, a VPN or SSH tunnels, and firewall the ports. TLS and a transport that works across the internet are on the roadmap.
 - **The control plane between nodes is not authenticated.** Any process that can reach the leader's control port can join as a node (the LAN announcement makes that automatic; `SWARMLLM_BEACON=off` where that is not what you want) and is trusted to store and compute what it is given:
   nothing yet checks that a volunteer computes honestly (no signed model versions, no audits of results), and a node that wins an election is believed about who the owner is (leader certificates are on the roadmap). An ID is bound to a key, but the heartbeat that carries it is not signed.
+- **A backup does not contain the owner key** and is not encrypted: keep `<dir>/owner.key` safe on its own, and treat the drives with a backup as you would the model.
 - **A lost owner key cannot be replaced**, and there is no way yet to hand a swarm to another owner.
 By default everything listens on `127.0.0.1` only. Never expose the control and worker ports to the internet in this state; the API port is the one that is meant to be reachable. Every node opens the model's API (`/admin/` is refused) where the node listens:
 on a node that listens on the network, a machine that runs no node of the swarm can reach that port but is refused (`403`) unless it holds a token of a running node.
