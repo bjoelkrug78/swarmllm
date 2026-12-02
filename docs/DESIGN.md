@@ -419,6 +419,39 @@ zero - and there are no runs); xz, bz2 and zstd -19 reach 92-95%; moving the fou
 pure noise (8.0 bits per byte), only the sign-and-exponent byte has structure (2.7 bits). So the best case is a saving of 15-17% for a decode step on every load and the loss of page-aligned tensors that are read as they are. The zeros that do exist (fresh Adam moments, the zero projections of a grown
 block) are transient. The real savings are not in how the numbers are written but in *which* numbers are kept (below).
 
+**Precision: should the weights be float32?** (the user's question: most models out there are quantized to 8 bit at most.) float32 is the usual format of a *training master copy* and almost never of anything *stored or served*:
+
+| use | what is common | bytes per parameter |
+|---|---|---|
+| training, "mixed precision" (PyTorch AMP, Megatron-LM, DeepSpeed) | a float32 master copy of the weights and float32 Adam moments; matrix multiplications in bf16 (DeepSeek-V3: fp8); gradients in bf16 | 16 in all (2 + 2 bf16 weights and gradients, 4 + 4 + 4 master and moments) |
+| published checkpoints (Llama, Qwen, SmolLM2) | bfloat16 | 2 |
+| deployment | 8 bit (int8, fp8: practically lossless), 4 bit (GPTQ, AWQ, llama.cpp's Q4 family: a small loss) | 1 and 0.5 |
+| the research frontier | ternary weights, trained that way from the start (BitNet b1.58) | 0.2 |
+
+We keep float32 everywhere: 4 bytes to store or serve a parameter and 12 to train it (weights and both moments), on every replica. Why the *masters* must stay wide: a learning step moves a weight of size 0.02-0.1 by about lr (Adam's step is roughly the learning rate): 3e-3 at the start of a run, 1e-4 and less as it decays, and bfloat16 has 8 significant bits (neighbouring values are 0.4-0.8% apart, 2e-4 to 8e-4 at these sizes), so the later updates would round away to nothing;
+16-bit masters need stochastic rounding or compensated sums. Why the *served* copy need not: it only has to be good enough to answer with, and that can be measured. Rounding every 2-D weight matrix of two trained models (`scripts/quantize_probe.py`; held-out loss in bits per byte, the 1-D norm gains stay float32):
+
+| stored as | bits per weight | demo model (0.87M parameters) | enwik8 model (10.9M) |
+|---|---|---|---|
+| float32 (now) | 32 | 1.9496 | 1.4659 |
+| float16 | 16 | 1.9496 | 1.4659 |
+| bfloat16 | 16 | 1.9494 | 1.4659 |
+| 8 bit, one float16 scale per 32 weights | 8.5 | 1.9497 | 1.4658 |
+| 6 bit | 6.5 | 1.9517 | 1.4682 |
+| 5 bit | 5.5 | 1.9685 | 1.4740 |
+| 4 bit, block of 32 | 4.5 | 2.0588 | 1.4917 |
+| 4 bit, block of 128 | 4.1 | 2.1623 | 1.5286 |
+| 3 bit | 3.5 | 2.9494 | 1.6213 |
+| 2 bit | 2.5 | 6.63 | 5.12 |
+
+bfloat16 and 8 bit cost nothing measurable (differences of 0.0003 are noise), 6 and 5 bit a few thousandths; 4 bit costs 1.8% on the larger model and 5.6% on the tiny one (small models suffer more, the large published ones less); 3 bit is a real loss and 2 bit destroys the model. This is rounding after training; training with the rounding in the loop
+does better, which is what the 1.58-bit models do. **It fits the numerics contract**: bfloat16 to float32 is a shift and an 8-bit value times a float16 scale is exact in float32, so a node that keeps a compact copy and expands it on the fly runs the same fixed-order float32 fma chains and every node serving the same compact copy gives the same bits.
+What changes is *what is served*: the deterministic rounding of the trained model, not the float32 masters; the guarantee that distributed training equals single-process training is about the masters and is untouched.
+
+*What to do* (a decision, the first two steps are small): (1) a published version gets a **compact serving copy** derived from the masters at publish time, bfloat16 first (-50% disk, RAM and network for everything that only serves), 8 bit next (-73%), with a *gate*: the held-out loss of the compact copy must be within a tolerance of the master's or the version is published one
+format wider; (2) **masters and moments stay float32 on the training replicas only** (two per shard are enough for failover); the other replicas that serve need neither; (3) serving speed: a token reads every weight once, so bfloat16 and 8 bit read two and four times fewer bytes, and expanding them costs a few vector instructions per 16 values (AVX512-BF16 and AMX multiply bfloat16 natively) - to be
+measured before it is promised; (4) later: bfloat16 or blockwise 8-bit Adam moments (8-bit Adam is established practice: -1 to -1.5 W per replica), a 4-bit copy for a node with little RAM, and bfloat16/fp8 *compute* for training speed (which makes that format the definition of the model: see "Toward a model that answers questions").
+
 **What a parameter costs.** W is the weights of a shard: 4 bytes per parameter.
 
 | | disk, per replica | RAM, per replica |
@@ -441,7 +474,7 @@ Every shard exists R times. Measured (3 nodes, R = 2, the enwik8 shape: 10.9M pa
 1. *Older snapshot sets as weights only* (-2W per replica during a run, safe): serving a published version needs its weights, only the newest set must carry the moments for a restore.
 2. *Commit in place* (RAM 6W -> 4W while staging, exact): stage only the gradient (W), apply the AdamW update to the tmpfs state at commit. The protocol's safety is unchanged (an update that has not been committed everywhere is simply never applied) but the commit phase becomes compute.
 3. *The moments on one replica only* (R x 3W -> (R+2)W per shard, -33% at R = 2): if that node dies, Adam restarts from zero moments for that shard - a hiccup, no longer a bit-exact resume.
-4. *bf16 serving copies* (W -> W/2 on disk and in RAM for serving): the served model becomes the bf16 rounding of the trained one - deterministic and identical on every node, but not the fp32 model whose bits the tests compare.
+4. *bf16 / 8-bit serving copies* (W -> W/2 or W/3.8 on disk and in RAM for serving; measured lossless above): the served model becomes the rounding of the trained one - deterministic and identical on every node, but not the fp32 model whose bits the tests compare.
 5. *bf16 or 8-bit moments* (-1W to -1.5W per replica of training state): changes the optimizer; the single-process reference would have to round the same way to stay comparable.
 6. *Erasure coding* of rarely read shards (R = 2 -> ~1.4x): worth its repair complexity only at scale.
 
@@ -666,6 +699,27 @@ So a general question answerer pre-trained from random weights on volunteer CPUs
 5. *An evaluation harness*: held-out loss exists; a fixed set of questions with answers, and a few multiple-choice benchmarks, so that "better" is a number.
 6. *bf16 compute* on CPUs that have it (AVX512-BF16, AMX): a multiple of the fp32 speed; accumulation in fp32 in a fixed order keeps the numerics contract, but it makes bf16 the definition of the model - a decision (see "Space").
 
+## Where the whole model lives: seed nodes, then nobody (roadmap)
+The user's picture: while the swarm is young there is one node that is always on - the **seed** - and it keeps the *whole* model, while the volunteers' nodes keep some shards each. As more always-on nodes arrive and the model outgrows any single disk, no node holds the whole model any more: the always-on nodes together are its home.
+This is one rule, not two modes. **Every shard has at least A copies on always-on nodes** (A = 1 with one seed, 2 with two or more; the other R - A copies go wherever there is room, as now). With one always-on node whose disk holds the model, that rule *is* "the seed has the whole model"; when the model grows beyond that disk it becomes "the always-on
+nodes together hold every shard", with no special case and no migration. How it maps onto what exists:
+- *Declared and checked.* An always-on node says so (`--always-on`, a promise like a quota); the leader already measures every node's availability for fair use and can hold the promise against the measurement (a node that was away a third of the week is not an anchor). One kind of node: a flag, not a role.
+- *Placement.* The reconciler that makes and repairs copies counts the always-on copies of a shard; below A it makes one on an always-on node with room. The masters of the training state (weights and Adam moments, see "Precision") prefer always-on nodes too: they are the ones that survive.
+- *Growth.* The autopilot grows the model only while the always-on nodes can hold A copies of it; past what the seed's quota holds it waits for a second always-on node (or the owner's explicit decision) instead of silently dropping below the rule.
+- *Hibernation.* When every volunteer is off and the seed is on, the model is whole on it: it can serve and train alone (slowly) and the volunteers join as they come - "the first node back" is enough only if it is an always-on one. See "A living model that hibernates".
+- *Backup.* The seed is the natural machine to write the external-drive backup from (see "Backups to drives you can unplug").
+
+## GPUs: the same node, a faster backend (roadmap)
+The user asked for GPUs to be used for training and inference as a speed-up. The case is strong: a CPU thread does about 30 GFLOP/s here and a 1,000-node swarm is about half of one H100 (see "Toward a model that answers questions"); one consumer GPU does ten to a hundred TFLOP/s, so a single GPU node is worth hundreds of CPU nodes - and the model sizes that pay off need that.
+How it fits the principles:
+- **One kind of node.** A GPU is a faster *backend* a node may have, declared like a quota (`--gpu`, `--vram 8G`), measured by the same start-up benchmark that already sets a node's weight in the budgets (a GPU node earns a bigger share by measurement, not by a role). VRAM is one more tier in the memory hierarchy: disk -> RAM -> VRAM, with the hot shards of a node's segment resident there.
+- **The numerics contract is the hard part.** The project's promise is bit-identical results across threads, batching, replicas and single-process training: fixed-order fma chains and our own exp/GELU polynomials. Vendor libraries (cuBLAS, tensor cores, hardware `exp`) do not follow that order, so they would make a GPU node's replica differ in the last bits. Two ways, and the first
+  comes first: (a) **kernels written to the contract** - one fma chain per output element in the same order, our own polynomials with `fma` and no hardware transcendental, no contraction or reordering allowed (IEEE `fma` is exactly specified, so a GPU thread that runs the CPU's chain produces the CPU's bits). Slower than tensor cores, still orders of magnitude above a CPU node, and bit-identical to the CPU path, so
+  mixed swarms and replicas keep working and the tests that compare against single-process training apply unchanged (a `tests/test_gpu.cpp` comparing every kernel with the CPU reference on random shapes). (b) **fast modes** (tensor-core bf16/fp8 matrix multiplies with fp32 accumulation) as an explicit decision later: they make the faster format the definition of the model, like bf16 compute on CPUs.
+- **No frameworks, one executable.** No CUDA toolkit or ROCm at build time: the executable finds the driver at run time (`dlopen`) and carries its kernels inside - as source text for OpenCL (compiled by the driver; vendor-neutral, `fma` is correctly rounded; contraction off) or as PTX text for NVIDIA's driver API, or SPIR-V for Vulkan compute. A machine without a GPU or driver simply has no GPU backend. The first choice is OpenCL for reach, PTX when NVIDIA-only speed is needed.
+- **Order of work.** (1) forward kernels for a shard's layers (matrix multiply, attention with the KV cache, softmax, layer norm, GELU) and a GPU node serving inference, checked against the CPU bit for bit; (2) the backward kernels and the optimizer step with the shard's weights and moments resident in VRAM; (3) the planner puts the heavy segments of the pipeline on GPU nodes (their measured speed
+  is already the weight); (4) fast modes. Not a goal: multi-GPU collectives inside one node, or a GPU-only swarm.
+
 ## What breaks at scale (thousands of nodes, TB disks) - not built
 1. **Control plane**: one master process, a full shard inventory in every one-second heartbeat, a sequential O(shards x nodes) repair
    loop, per-shard tables. Needs delta heartbeats, sharded + replicated coordination, deterministic placement (hash/CRUSH-style),
@@ -692,6 +746,8 @@ a change of leader, every published snapshot also made the live copy (hard links
    by giving training steps priority, replicated balances.
 3. Volunteer workers beyond a LAN: outbound-only connections, a portable binary with CPU dispatch, a free-space floor, master-pushed settings.
 4. Scale-out control plane (gossip + deterministic placement), failure domains, rebalancing, checksums; signed content-addressed model versions.
+1c. **A living model** (the user's): one consistent, growing organism that *hibernates* when the whole swarm is off and wakes - training and inference at once - when the first nodes return (see "A living model that hibernates"), with **backups to drives you can unplug** ("Backups to drives you can unplug"), and a **seed node** that holds the whole model while it is small, then always-on nodes that together hold it ("Where the whole model lives").
+1d. **GPUs** for training and inference, as a faster backend of the same node ("GPUs: the same node, a faster backend"); **compact serving copies** (bf16, then 8 bit) of published versions ("Space", "Precision").
 5. Growth beyond depth and MLP width: blocks inserted in the middle (shard names must stop encoding position), then sparse (MoE) models and sub-layer sharding for capacity-only growth.
 6. Security, step two (version 1 of privileges is built): transport security (TLS or a Noise-style handshake with the node keys for the API, control and worker connections), an authenticated control plane (admission of nodes by join token, signed
    heartbeats, leader certificates signed by the owner), key management (owner key rotation and recovery, delegated trainer keys, revoking a node's key and tokens), verification of volunteers' work (redundant compute, signed model versions), and WAN transport (NAT, relays);

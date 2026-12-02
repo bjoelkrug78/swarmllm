@@ -25,7 +25,7 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 | distributed training: the model is split across the workers, which run forward and backward on the layers they hold and keep the gradients and replicated optimizer state; workers hand activations to each other, micro-batches keep them all busy, `--dp` adds data parallelism | works on the small model, tested with all processes on one machine. Bit-identical to single-machine training; survives a killed worker, a killed trainer and a change of leader. The model keeps answering while it trains (every published snapshot goes live); a *standing run* never ends and grows the model when the disks have room. It spreads the *model* so it can be larger than one machine; it is **not faster** than one machine (see [what "distributed" means here](#training)) |
 | privileges and fair use: the swarm has an **owner key**; only the owner may train, push or administer; only a node of the swarm may use the model (there are no guests), within a token budget per node that follows what the node contributes (and adds up to less than the swarm's compute); node identities are keys; rate and connection limits | works, tested on one machine (see [Owner key and fair use](#owner-key-and-fair-use)). **No encryption yet, and nothing checks that a volunteer computes honestly** (see [Security](#security)) |
 | the training text lives in the swarm: `data add` stores it in replicated chunks, `dtrain` needs no `--data`, the first hop fetches the windows; the result is bit-identical to training on the files | works (see [The corpus in the swarm](#the-corpus-in-the-swarm)); asynchronous training for slow links is **not** built |
-| mixture of experts, thousands of nodes, nodes behind NAT, encrypted transport across the internet, a portable CPU build, admission of nodes | not yet |
+| mixture of experts, thousands of nodes, nodes behind NAT, encrypted transport across the internet, a portable CPU build, admission of nodes, GPUs as a speed-up for training and inference, compact (bf16 / 8-bit) serving copies | not yet (roadmap: [docs/DESIGN.md](docs/DESIGN.md#roadmap)) |
 
 ## Contents
 [Build](#build) | [Quick start](#quick-start-a-swarm-on-one-machine) | [**Getting started**](#getting-started-from-nothing-to-a-model-you-can-talk-to) | [Several machines](#running-on-several-machines) |
@@ -705,7 +705,7 @@ on a node that listens on the network, a machine that runs no node of the swarm 
     tools/main.cpp  the `swarmllm` command-line program
     models/demo/    a small pre-trained model (3.5 MB) and the text it was trained on: for trying `push`, `ask` and `chat` without training anything
     tests/          unit tests, cluster scenario scripts, and ed25519_ref.py (an independent Ed25519 for cross-checking)
-    scripts/        local-cluster.sh (a swarm on one machine), make-screenshots.sh
+    scripts/        local-cluster.sh (a swarm on one machine), make-screenshots.sh, quantize_probe.py (what rounding a model to fewer bits costs)
     docs/DESIGN.md  design, measurements, roadmap
 
 ## License
