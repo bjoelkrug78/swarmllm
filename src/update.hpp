@@ -111,9 +111,10 @@ inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr
   if (out) { if (!CreatePipe(&rd, &wr, &sa, 0)) { CloseHandle(nul); return false; } SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0); si.hStdOutput = si.hStdError = wr; } else si.hStdOutput = si.hStdError = nul;
   PROCESS_INFORMATION pi{}; const BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
   CloseHandle(nul); if (wr) CloseHandle(wr);
-  if (!ok) { if (rd) CloseHandle(rd); return false; }
+  if (!ok) { const DWORD e = GetLastError(); if (rd) CloseHandle(rd); if (out) *out = "[cannot start " + argv[0] + ": error " + std::to_string(e) + "]"; return false; }
   if (out) { out->clear(); char b[4096]; DWORD n; while (ReadFile(rd, b, sizeof b, &n, nullptr) && n > 0) out->append(b, n); CloseHandle(rd); }
-  WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); return code == 0;
+  WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+  if (out && code != 0) *out += "[exit code " + std::to_string(code) + "]"; return code == 0;
 }
 inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err) {
   std::error_code ec; const std::string tmp = root + ".new";
