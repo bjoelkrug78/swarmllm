@@ -8,7 +8,6 @@
 #pragma once
 #include "os.hpp"
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -100,7 +99,7 @@ class Cluster {
     Json arr = Json::array();
     for (auto& n : nodes) {
       struct stat st{}; stat((n->dir + "/weights.bin").c_str(), &st);
-      struct statvfs vf{}; statvfs(n->dir.c_str(), &vf);
+      std::error_code fec; const auto fsp = std::filesystem::space(n->dir, fec); const long fs_free = fec ? 0 : (long)fsp.available;
       Json j = Json::object();
       j.set("id", n->id).set("dir", n->dir).set("state", "online (local simulation)")
           .set("layer_lo", n->lo).set("layer_hi", n->hi).set("holds_embeddings", n->embed).set("holds_head", n->head)
@@ -108,7 +107,7 @@ class Cluster {
           .set("file_bytes", (long)st.st_size).set("disk_bytes_allocated", (long)st.st_blocks * 512)
           .set("quota_bytes", n->quota).set("quota_unlimited", n->quota == 0)
           .set("quota_free_bytes", n->quota ? (long)n->quota - (long)st.st_size : -1L)
-          .set("filesystem_free_bytes", (long)vf.f_bavail * (long)vf.f_frsize);
+          .set("filesystem_free_bytes", fs_free);
       arr.push(j);
     }
     Json r = Json::object();

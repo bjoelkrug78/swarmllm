@@ -11,7 +11,6 @@
 #pragma once
 #include "os.hpp"
 #include <fcntl.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 #include <cstdio>
 #include <filesystem>
@@ -131,7 +130,7 @@ class Writer {
  private:
   Header h_; std::string name_; std::vector<std::string> dirs_; size_t max_; std::function<std::string(int)> next_; size_t di_ = 0;
   Volume cur_; bool open_ = false; size_t used_ = 0, total_ = 0; std::vector<Item> all_; std::vector<std::string> done_dirs_; int number_ = 0;
-  size_t free_bytes() const { struct statvfs vf{}; if (statvfs(cur_.dir.c_str(), &vf) != 0) return 0; return (size_t)vf.f_bavail * vf.f_frsize; }
+  size_t free_bytes() const { std::error_code ec; const auto sp = std::filesystem::space(cur_.dir, ec); return ec ? 0 : (size_t)sp.available; }
   bool fits(size_t need) const { if (max_ && used_ + need > max_ + (1u << 20)) return false; return free_bytes() >= need; }
   bool open_next(std::string& err) {
     std::string drive; if (di_ < dirs_.size()) drive = dirs_[di_++]; else if (next_) drive = next_(number_ + 1);

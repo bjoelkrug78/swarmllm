@@ -3,6 +3,8 @@
 set -x
 clang++ --version; uname -a
 FLAGS="-std=c++20 -O2 -fno-fast-math -ffp-contract=off -I src"
+LIBS="-lbcrypt -lws2_32 -lpsapi"
+mkdir -p /c/tmp   # (the tests write to /tmp: for a native Windows program that is C:\tmp)
 for t in test_fmath test_basic test_model test_kernels test_growth test_crypto test_secure test_backup test_data test_budget test_bpe; do
-  echo "=== $t"; clang++ $FLAGS tests/$t.cpp -o out/$t.exe 2>&1 | grep -E 'error|fatal' | head -6; [ -f out/$t.exe ] && ./out/$t.exe 2>&1 | tail -3
+  echo "=== $t"; clang++ $FLAGS tests/$t.cpp -o out/$t.exe $LIBS 2>&1 | grep -E 'error|fatal' | head -6; [ -f out/$t.exe ] && ./out/$t.exe 2>&1 | tail -3
 done
