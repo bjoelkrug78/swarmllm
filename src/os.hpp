@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
+#include <thread>
 #include <mutex>
 #include <filesystem>
 #include <string>
