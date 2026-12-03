@@ -24,6 +24,6 @@ for i in $(seq 1 90); do sleep 2; [ "$($OLD/swarmllm.exe version 2>/dev/null | h
 echo ">> after about $((i*2)) s the folder's program says: $($OLD/swarmllm.exe version 2>&1 | head -1); files: $(ls $OLD | tr '\n' ' ')"
 for i in $(seq 1 40); do sleep 2; [ "$($OLD/swarmllm.exe ctl $API health 2>/dev/null)" = green ] && break; done
 echo ">> after the restart: health $($OLD/swarmllm.exe ctl $API health 2>&1 | head -1) (waited about $((i*2)) s); $($OLD/swarmllm.exe ctl $API status 2>&1 | grep -m1 '^UPDATE' | cut -c1-140)"
-echo ">> the node's log:"; grep -E "update|release|restart|leader" $U/n1.log | cut -c1-170 | tail -8 | sed 's/^/>>   /'
+echo ">> the node's log:"; grep -E "updat|release|restart|install" $U/n1.log | cut -c1-200 | tail -12 | sed 's/^/>>   /'; echo ">> folder: $(ls -la $OLD $OLD/.. 2>&1 | head -20 | tr '\n' '|')"
 echo ">> the new program answers: $($OLD/swarmllm.exe ask "The swarm " --max-tokens 6 --node $API 2>&1 | head -c 60 | tr '\n' ' ')"
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1; sleep 2
