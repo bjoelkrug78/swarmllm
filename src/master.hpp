@@ -32,6 +32,7 @@
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "shards.hpp"
+#include "route.hpp"
 #include "update.hpp"
 
 namespace swarm {
@@ -474,27 +475,6 @@ class Master {
     auto ib = nodes.find(b); if (ib != nodes.end()) { auto r = ib->second.rtt.find(a); if (r != ib->second.rtt.end()) return r->second; }
     return -1;
   }
-  // prev: the node the request comes from (the leader's own node for the first hop, else the node of the hop before). Of the nodes that can take the longest run of shards, the one NEARER to prev wins when the difference is
-  // clear (more than 1 ms and a quarter), so that the chain of hops stays short in time; else the less loaded one, as before.
-  bool plan_one_locked(const std::vector<std::string>& order, size_t pos, const std::set<std::string>& bad, Seg& out, std::string& err, long epoch = -1, const std::string& prev = std::string()) {
-    double t = now(); Node* best = nullptr; size_t best_run = 0;
-    for (auto& [nm, n] : nodes) {
-      if (!alive(n) || n.suspect > t || bad.count(nm)) continue;
-      size_t run = 0; while (pos + run < order.size() && ok_on(n, order[pos + run], epoch)) run++;
-      if (run == 0) continue;
-      bool take = run > best_run;
-      if (!take && run == best_run) {
-        const double dn = rtt_between(prev, nm), db = rtt_between(prev, best->name);
-        if (dn >= 0 && db >= 0 && std::fabs(dn - db) > 1.0 && std::fabs(dn - db) > 0.25 * std::max(dn, db)) take = dn < db;
-        else take = std::make_pair(pack_key(n.sessions), n.inflight) < std::make_pair(pack_key(best->sessions), best->inflight);
-      }
-      if (take) { best = &n; best_run = run; }
-    }
-    if (!best) { err = epoch < 0 ? "no live node holds a fresh copy of shard '" + order[pos] + "'" : "no live node can serve shard '" + order[pos] + "' at version " + std::to_string(epoch); return false; }
-    out.node = best->name; out.host = best->host; out.port = best->port; out.shards.assign(order.begin() + pos, order.begin() + pos + best_run);
-    return true;
-  }
-
  public:
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
@@ -617,9 +597,22 @@ class Master {
   }
   void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
 
+  // The route of a request: the shards cut into runs, each run on a node that holds it, so that the sum of the round trips (from the leader's node through the nodes and back) plus a small price for each hop and
+  // for each node's load is the smallest there is (src/route.hpp). A pair nobody has measured counts as a short distance, so that fewer hops win; nodes that are dead, suspect or in `bad` are not used.
   bool plan_route_locked(const std::set<std::string>& bad, std::vector<Seg>& out, std::string& err, long epoch = -1) {
-    auto order = shard_names(cfg); out.clear(); size_t pos = 0;
-    while (pos < order.size()) { Seg sg; if (!plan_one_locked(order, pos, bad, sg, err, epoch, out.empty() ? host_node_ : out.back().node)) return false; pos += sg.shards.size(); out.push_back(sg); }
+    const auto order = shard_names(cfg); out.clear(); const double t = now();
+    route::Problem pr; pr.shards = order.size(); pr.start = host_node_;
+    for (auto& [nm, n] : nodes) {
+      if (!alive(n) || n.suspect > t || bad.count(nm)) continue;
+      route::NodeInfo ni; ni.name = nm; ni.holds.assign(order.size(), 0); bool any = false;
+      for (size_t i = 0; i < order.size(); i++) if (ok_on(n, order[i], epoch)) { ni.holds[i] = 1; any = true; }
+      if (!any) continue; ni.load = 0.001 * pack_key(n.sessions) + 0.0001 * n.inflight; pr.nodes.push_back(std::move(ni));   // (load only decides between equal routes)
+    }
+    pr.rtt = [this](const std::string& a, const std::string& b) { return rtt_between(a, b); };
+    { double mx = 0; for (auto& [nm2, n2] : nodes) for (auto& [pe, ms] : n2.rtt) mx = std::max(mx, ms); if (mx > 0) pr.unknown_rtt = mx; }
+    std::vector<route::Hop> hops; size_t miss = 0;
+    if (!route::plan(pr, hops, miss)) { err = epoch < 0 ? "no live node holds a fresh copy of shard '" + order[miss] + "'" : "no live node can serve shard '" + order[miss] + "' at version " + std::to_string(epoch); return false; }
+    for (auto& h : hops) { Node& n = nodes[h.node]; Seg sg; sg.node = n.name; sg.host = n.host; sg.port = n.port; sg.shards.assign(order.begin() + (long)h.from, order.begin() + (long)h.to); out.push_back(sg); }
     return true;
   }
   bool route_valid_locked(const std::vector<Seg>& route, long epoch = -1) {
@@ -947,9 +940,8 @@ class Master {
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
     Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", training_ && epoch_ >= 0 ? epoch_ : model_version_locked()).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
-    Json pipe = Json::object(), route = Json::array(); { auto order = shard_names(cfg); size_t pos = 0; std::set<std::string> none; bool ok = true;
-      while (pos < order.size()) { Seg seg; std::string err; if (!plan_one_locked(order, pos, none, seg, err, training_ ? epoch_ : -1, route.a.empty() ? host_node_ : route.a.back().get("node").s)) { ok = false; pipe.set("error", err); break; }
-        Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); pos += seg.shards.size(); }
+    Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, training_ ? epoch_ : -1); if (!ok) pipe.set("error", err);
+      for (auto& seg : segs) { Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); }
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
     perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);

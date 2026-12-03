@@ -164,6 +164,8 @@ inline Reply rpc(const std::string& host, int port, const std::string& line, con
   r.ok = r.line.rfind("OK", 0) == 0; return r;
 }
 
+// What the last http_call of this thread got: the status line, or why there was none (for messages when a call fails).
+inline std::string& last_http_status() { static thread_local std::string s; return s; }
 // One blocking HTTP/1.1 request to "host:port"; returns the response body. Throws if the server cannot be reached.
 inline std::string http_call(const std::string& hostport, const std::string& method, const std::string& path, const std::string& body = "", const std::string& extra_headers = "") {
   auto c = hostport.find(':'); if (c == std::string::npos) throw std::runtime_error("expected HOST:PORT, got '" + hostport + "'");
@@ -172,6 +174,7 @@ inline std::string http_call(const std::string& hostport, const std::string& met
   Conn cn(fd); set_timeout(fd, 60000);
   cn.write(method + " " + path + " HTTP/1.1\r\nHost: x\r\n" + extra_headers + "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
   while (cn.fill()) {}
+  last_http_status() = cn.buf.empty() ? "no data (socket error " + std::to_string(sock::last_error()) + ")" : cn.buf.substr(0, std::min<size_t>(cn.buf.find('\r'), 60));
   auto p = cn.buf.find("\r\n\r\n"); std::string out = p == std::string::npos ? cn.buf : cn.buf.substr(p + 4);
   const size_t sp = cn.buf.find(' '); const int code = sp == std::string::npos ? 0 : atoi(cn.buf.c_str() + sp + 1);
   if (code == 401 || code == 403 || code == 429) {   // refused: say why (other error statuses carry a JSON body that callers read themselves)

@@ -382,19 +382,27 @@ class DistTrainer {
     char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
     try { auth::admin_call(o_.master, "/admin/train", b); } catch (...) {}
   }
+  // The calls that switch the leader's mode (and release it again) must not be lost: tried up to three times, half a second apart (a leader that is busy answers 503, or not at all, for a moment).
+  std::string admin_retry(const char* path, const std::string& body) {
+    for (int i = 0; i < 3; i++) {
+      try { std::string r = auth::admin_call(o_.master, path, body); if (!r.empty()) return r; } catch (std::exception& e) { if (i == 2) throw; fprintf(stderr, "%s: %s - again\n", path, e.what()); }
+      fprintf(stderr, "%s: the leader answered '%s' - again\n", path, net::last_http_status().c_str()); std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return std::string();   // (the caller's JSON parse then fails with the reason)
+  }
   void set_maintenance(bool on) {
-    try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/maintenance", on ? "{\"on\":true}" : "{\"on\":false}"));
+    try { Json r = Json::parse(admin_retry("/admin/maintenance", on ? "{\"on\":true}" : "{\"on\":false}"));
       if (!r.get("ok").b) fprintf(stderr, "master: %s\n", r.get("message").s.c_str()); }
-    catch (std::exception& e) { fprintf(stderr, "maintenance %s failed: %s (socket error %d)\n", on ? "on" : "off", e.what(), sock::last_error()); }
+    catch (std::exception& e) { fprintf(stderr, "maintenance %s failed: %s (the leader said: %s)\n", on ? "on" : "off", e.what(), net::last_http_status().c_str()); }
   }
   // Training mode of the master: the model stays in service and is served at published versions. false = the master refused (or is an older one):
   // the caller falls back to maintenance mode.
   bool set_training(bool on) {
-    try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/training", std::string("{\"on\":") + (on ? "true" : "false") + ",\"trainer\":\"" + o_.trainer + "\"}"));
+    try { Json r = Json::parse(admin_retry("/admin/training", std::string("{\"on\":") + (on ? "true" : "false") + ",\"trainer\":\"" + o_.trainer + "\"}"));
       if (!r.get("ok").b) { if (on && r.get("message").s.rfind("another trainer", 0) == 0) { refused_ = true; refusal_ = r.get("message").s; return false; }
         fprintf(stderr, "master: %s%s\n", r.get("message").s.c_str(), on ? " (the model is out of service during this run)" : ""); return false; }
       return true; }
-    catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s (socket error %d)\n", e.what(), sock::last_error()); return false; }
+    catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s (the leader said: %s)\n", e.what(), net::last_http_status().c_str()); return false; }
   }
   enum class Hold { None, Serving, Maintenance }; Hold hold_ = Hold::None;
   bool refused_ = false; std::string refusal_;   // the leader refused this run's claim: another trainer is training the model

@@ -54,6 +54,7 @@
 #include "numerics.hpp"
 #include "ramtier.hpp"
 #include "shards.hpp"
+#include "places.hpp"
 #include "update.hpp"
 
 namespace swarm {
@@ -196,8 +197,8 @@ class Worker {
   std::string stage_file(const update::Manifest& m) const { return o_.dir + "/update/" + m.sha512.substr(0, 32) + ".tar.gz"; }
   static std::string parse_location(const std::string& s) {   // "LAT,LON[,NAME]" -> "lat,lon,name" (one word; coordinates rounded to 0.1 degree), "-" for none
     if (s.empty()) return "-";
-    double la = 0, lo = 0; char nm[200] = ""; const int got = sscanf(s.c_str(), "%lf,%lf,%199[^\n]", &la, &lo, nm);
-    if (got < 2 || la < -90 || la > 90 || lo < -180 || lo > 180) { fprintf(stderr, "--location: expected LAT,LON[,NAME] in degrees (for example 52.5,13.4,Berlin), got '%s'\n", s.c_str()); exit(2); }
+    const std::string canon = places::parse(s); double la = 0, lo = 0; char nm[200] = ""; const int got = canon.empty() ? 0 : sscanf(canon.c_str(), "%lf,%lf,%199[^\n]", &la, &lo, nm);
+    if (got < 2) { fprintf(stderr, "--location: expected a large city (for example Berlin) or LAT,LON[,NAME] in degrees (for example 52.5,13.4,Berlin), got '%s'\n", s.c_str()); exit(2); }
     std::string name; for (const char* c = nm; *c; c++) { if (*c == ' ') name += '_'; else if ((unsigned char)*c >= 0x80 || isalnum((unsigned char)*c) || *c == '_' || *c == '-' || *c == '.') name += *c; }
     char b[64]; snprintf(b, sizeof b, "%.1f,%.1f,", std::round(la * 10) / 10, std::round(lo * 10) / 10); return std::string(b) + (name.empty() ? "-" : name.substr(0, 60));
   }

@@ -26,6 +26,7 @@ lots
 2
 y
 y
+Berlin
 c
 64
 3
@@ -42,6 +43,8 @@ grep -q "No swarm announces itself on this network" $D/setup1.log && ok "no swar
 grep -q "OWNER KEY will be written to $D/n1/owner.key" $D/setup1.log && ok "it said where the owner key goes (and to keep a copy)" || bad "no owner key message"
 CONF=$D/home1/.swarmllm/node.conf; [ -f $CONF ] && ok "the settings are saved: $(grep -v '^#' $CONF | tr '\n' ' ' | cut -c1-200)" || bad "no $CONF"
 grep -qx -- "--disk" $CONF && grep -qx "1G" $CONF && grep -qx "256M" $CONF && grep -qx -- "--always-on" $CONF && grep -qx -- "--new" $CONF && grep -qx "64" $CONF && ok "with exactly the answers (1G disk, 256M memory, always on, a new swarm of width 64)" || bad "the saved settings: $(cat $CONF)"
+grep -qx -- "--location" $CONF && grep -qx "52.52,13.40,Berlin" $CONF && ok "the place was asked for, and 'Berlin' became 52.52,13.40,Berlin in the saved settings" || bad "no --location in $CONF"
+[ "$(status n1 | jget "[x['place'] for x in d['nodes']]")" = "['Berlin']" ] && ok "and the node tells the swarm: Berlin" || bad "place in /status: $(status n1 | jget "[x['place'] for x in d['nodes']]")"
 [ -f $D/n1/owner.key ] && ok "the owner key was made in the node's directory" || bad "no owner key"
 OUT=$(status n1 | jget "d['life']['always_on'][0]['label'] if d['life']['always_on'] else 'none'"); [ "$OUT" != none ] && ok "the node is an always-on node (it said y)" || bad "not always-on"
 [ "$(status n1 | jget "d['config']['d']")" = 64 ] && [ "$(status n1 | jget "d['config']['layers']")" = 3 ] && ok "and the swarm has the shape that was typed (d 64, 3 layers)" || bad "swarm shape"
@@ -54,6 +57,7 @@ $D/n2
 2
 n
 y
+
 y
 y
 ANS

@@ -22,7 +22,7 @@ status() { curl -s -m 5 http://127.0.0.1:$(cat $D/n$1/api.port)/status; }
 versions() { status 1 | jget "' '.join(sorted(x['version'] for x in d['nodes']))"; }
 
 echo "== 1) three nodes on release $V0; the owner puts release $NEW into the swarm"
-node 1 --new $DIMS --replication 2 --location "52.54,13.41,Berlin Mitte"; node 2 --location 59.9,10.7,Oslo; node 3 --no-autoupdate; for i in 1 2 3; do port $i > /dev/null; done
+node 1 --new $DIMS --replication 2 --location "52.54,13.41,Berlin Mitte"; node 2 --location Oslo; node 3 --no-autoupdate; for i in 1 2 3; do port $i > /dev/null; done
 API1=127.0.0.1:$(port 1); export SWARMLLM_OWNER_KEY=$D/n1/owner.key
 for i in $(seq 1 90); do [ "$($T ctl $API1 health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl $API1 health)" = green ] && ok "green with 3 nodes, all on $V0: $(versions)" || { bad "not green"; exit 1; }
@@ -54,5 +54,5 @@ grep -q "computes with another arithmetic" $D/n1.log $D/n2.log && ok "the nodes 
 
 echo; echo "== 4) where the nodes say they are"
 $T ctl $API1 status | grep '^PLACES' | grep -q "2 of 3 nodes say where they are: Berlin Mitte, Oslo" && ok "ctl status: $($T ctl $API1 status | grep '^PLACES')" || bad "PLACES line: '$($T ctl $API1 status | grep '^PLACES')'"
-[ "$(status 1 | jget "sorted((x['place'], x['lat'], x['lon']) for x in d['nodes'] if x['located'])")" = "[('Berlin_Mitte', 52.5, 13.4), ('Oslo', 59.9, 10.7)]" ] && ok "/status: the places and the coordinates (rounded to 0.1 degree: 52.54 -> 52.5)" || bad "/status places: $(status 1 | jget "sorted((x['place'], x['lat'], x['lon']) for x in d['nodes'] if x['located'])")"
+[ "$(status 1 | jget "sorted((x['place'], x['lat'], x['lon']) for x in d['nodes'] if x['located'])")" = "[('Berlin_Mitte', 52.5, 13.4), ('Oslo', 59.9, 10.8)]" ] && ok "/status: the places and the coordinates (rounded to 0.1 degree: 52.54 -> 52.5)" || bad "/status places: $(status 1 | jget "sorted((x['place'], x['lat'], x['lon']) for x in d['nodes'] if x['located'])")"
 echo; [ $fail = 0 ] && echo "PASS: the owner's release spreads one node at a time, the leader's node last, and only what the owner signed" || { echo "FAIL"; exit 1; }
