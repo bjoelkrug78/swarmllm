@@ -281,7 +281,9 @@ class Worker {
   double last_rival_ = 0;
   void check_rival() {
     { std::lock_guard<std::mutex> lk(lmu_); if (child_ <= 0 || now_s() - last_rival_ < 3.0) return; last_rival_ = now_s(); }
-    for (auto& i : beacon::discover_all(0.9)) {
+    static const bool dbg = getenv("SWARMLLM_DEBUG_RIVAL") != nullptr; const auto heard = beacon::discover_all(0.9);
+    if (dbg) { std::lock_guard<std::mutex> lk(lmu_); fprintf(stderr, "[worker %s] rival check: my master term %lu control %d; announcements heard: %zu", net::disp(o_.name).c_str(), child_term_, leader_port_, heard.size()); for (auto& i : heard) fprintf(stderr, " [swarm %.6s term %lu control %d]", i.swarm_id.c_str(), i.term, i.ctl_port); fprintf(stderr, " (my swarm %.6s)\n", swarm_id_.c_str()); }
+    for (auto& i : heard) {
       std::lock_guard<std::mutex> lk(lmu_);
       if (child_ <= 0 || (!swarm_id_.empty() && i.swarm_id != swarm_id_)) continue;
       if (i.ctl_port == leader_port_) continue;   // my own announcement (the control port of my master)

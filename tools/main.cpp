@@ -886,12 +886,14 @@ int main(int argc, char** argv) {
       const bool holds_state = std::filesystem::exists(wo.dir + "/master-state/master.txt");
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
         std::string want_id; { std::ifstream f(wo.dir + "/swarm.id"); f >> want_id; }   // a directory that belongs to the swarm only follows it
+        const bool after_update = getenv("SWARMLLM_AFTER_UPDATE") != nullptr; unsetenv("SWARMLLM_AFTER_UPDATE"); const auto t_start = std::chrono::steady_clock::now();
         for (;;) {
           std::vector<beacon::Info> m; for (auto& i : beacon::discover(4.0, false)) if (want_id.empty() || i.swarm_id == want_id) m.push_back(i);   // (the whole window: a swarm announces every 2 s, and a second one must be heard before this node decides)
           if (m.size() == 1) {
             if (is_new && want_id.empty()) { fprintf(stderr, "there is already a swarm on this network (its leader is at %s:%d). There is only ONE swarm: start this node without --new and it joins it.\n", m[0].ctl_host.c_str(), m[0].ctl_port); return 2; }
             wo.master_host = m[0].ctl_host; wo.master_port = m[0].ctl_port; fprintf(stderr, "found the swarm (%.8s), leader at %s:%d\n", m[0].swarm_id.c_str(), wo.master_host.c_str(), wo.master_port); break; }
           if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + i.swarm_id.substr(0, 8); fprintf(stderr, "more than one swarm announces itself on this network (%s): there must be only one. Stop the others, or choose a leader with --master HOST:PORT.\n", l.substr(1).c_str()); return 2; }
+          if (holds_state && !nomaster && after_update && std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() < 25.0) { fprintf(stderr, "restarted by an update: looking for the swarm's leader (the other nodes may be electing one) ...\n"); continue; }
           if (holds_state && !nomaster) {   // nobody leads: this node has the swarm's state, so it takes over after the usual silence (an election of one)
             wo.master_host = "127.0.0.1"; wo.master_port = 7000; fprintf(stderr, "no swarm announces itself, but this node holds the state of one: it will lead it again\n"); break; }
           if (is_new) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create the swarm.)

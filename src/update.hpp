@@ -143,6 +143,7 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
   std::vector<char*> a; const std::string launcher = root + "/swarmllm"; std::vector<std::string> args = saved_args(); if (args.empty()) args.push_back("swarmllm"); args[0] = launcher;
   for (auto& s : args) a.push_back(const_cast<char*>(s.c_str())); a.push_back(nullptr);
   sigset_t none; sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &none, nullptr);   // (the new process must not inherit blocked stop signals)
+  setenv("SWARMLLM_AFTER_UPDATE", "1", 1);   // (the new program looks for the swarm's leader for longer before it would lead the swarm itself: the others may be electing one right now)
   execv(launcher.c_str(), a.data()); _exit(127);
 }
 
