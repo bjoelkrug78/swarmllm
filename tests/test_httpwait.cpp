@@ -20,6 +20,17 @@ int main() {
     const double s = secs(t0); printf("an answer after 2 s: got '%s' after %.2f s (last status: %s)\n", r.c_str(), s, net::last_http_status().c_str()); CHECK(r == "{\"ok\":true}" && s > 1.8 && s < 6); }
   { mode = 2; int fd = net::dial("127.0.0.1", port, 1000); net::Conn c(fd); net::set_timeout(fd, 1000); auto t0 = std::chrono::steady_clock::now(); c.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n"); std::string l; const bool got = c.line(l); const double s = secs(t0);
     printf("a server that never answers, timeout 1 s: gave up after %.2f s\n", s); CHECK(!got && s > 0.8 && s < 3); }
+#ifdef _WIN32
+  // where does an early failure come from? the same wait, three ways (printed, not checked): a plain blocking client, our dial() with a plain recv, and dial() with a poll before it
+  { mode = 1; auto t0 = std::chrono::steady_clock::now();
+    int s1 = (int)socket(AF_INET, SOCK_STREAM, 0); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    int cr = connect(s1, (sockaddr*)&a, sizeof a); const char* rq = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"; long sn = ::send(s1, rq, (int)strlen(rq), 0); char b[256]; long n = ::recv(s1, b, sizeof b, 0);
+    printf("A raw blocking client: connect %d, send %ld, recv %ld after %.2f s (error %d)\n", cr, sn, n, secs(t0), n < 0 ? sock::last_error() : 0); sock::close(s1); }
+  { mode = 1; auto t0 = std::chrono::steady_clock::now(); int fd = net::dial("127.0.0.1", port, 1000); const char* rq = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"; long sn = ::send(fd, rq, (int)strlen(rq), 0); char b[256]; long n = ::recv(fd, b, sizeof b, 0);
+    printf("B dial() then a plain recv (no timeouts of ours): send %ld, recv %ld after %.2f s (error %d)\n", sn, n, secs(t0), n < 0 ? sock::last_error() : 0); sock::close(fd); }
+  { mode = 1; auto t0 = std::chrono::steady_clock::now(); int fd = net::dial("127.0.0.1", port, 1000); int e1 = sock::last_error(); const char* rq = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"; ::send(fd, rq, (int)strlen(rq), 0);
+    WSAPOLLFD pf{}; pf.fd = (SOCKET)fd; pf.events = POLLIN; int pr = WSAPoll(&pf, 1, 5000); printf("C dial() then WSAPoll(POLLIN, 5 s): returned %d, revents %d after %.2f s (error before: %d)\n", pr, (int)pf.revents, secs(t0), e1); sock::close(fd); }
+#endif
   stop = true; srv.join(); sock::close(ls);
   if (fails) { printf("%d of %d http-wait checks FAILED\n", fails, checks); return 1; }
   printf("http wait: %d checks passed\nall http-wait tests passed\n", checks); return 0;
