@@ -11,7 +11,7 @@
 #   scripts/organism.sh eval           bits per byte of the model on text it never saw (the TinyStories validation file)
 #   scripts/organism.sh monitor [S]    every S seconds (default 600) append step, loss, a story and now and then the held-out score to progress.log   (run it with nohup ... &)
 #   scripts/organism.sh backup [DIR]   a backup of the whole organism (weights, Adam state, corpus, tokenizer) to DIR, default $ORG_BACKUP: what you copy to another server and `swarmllm restore`
-#   scripts/organism.sh stop           train off, then stop the nodes cleanly (the model sleeps on the disks; `start` wakes it)
+#   scripts/organism.sh stop           stop the nodes cleanly, the trainer with a final snapshot (the model sleeps on the disks; `start` wakes it, and it goes on training by itself, where it stopped)
 #
 # Settings, by environment (the defaults suit a big shared server: the nodes run at a low priority, 6 x 12 threads):
 #   ORG_DIR=/scratch/$USER/organism   where everything lives (NOT /tmp: it is cleaned)       ORG_NODES=6      nodes on this machine = data-parallel groups
@@ -66,7 +66,7 @@ data)
     say "putting the text into the swarm (the owner's key signs it) ..."; $T data add "$ORG_DIR/text/train" --chunk 4M 2>&1 | tail -3; fi
   $T data sources;;
 train)
-  args=${*:-"--batch 384 --lr 1e-3 --dp $ORG_NODES --snapshot-every 200 --log-every 10"}
+  args=${*:-"--batch 384 --lr 1e-3 --dp $ORG_NODES --snapshot-every 50 --log-every 10"}
   say "ctl train on $args"; $T ctl train on $args; sleep 5; $T ctl status | grep -E '^(LIFE|TRAINING)' | cut -c1-200;;
 status)
   $T ctl status 2>&1 | grep -E '^(cluster|MASTER|LIFE|TRAINING|TOKENS|DATA|SOURCES|NETWORK)' | cut -c1-220;;
@@ -86,7 +86,7 @@ monitor)
 backup)
   d=${1:-$ORG_BACKUP}; mkdir -p "$d"; say "backing up to $d (the swarm's training pauses while the model is copied) ..."; $T backup "$d" --corpus 2>&1 | tail -3; du -sh "$d" | cut -f1;;
 stop)
-  $T ctl train off 2>/dev/null; sleep 5; say "stopping the nodes (SIGTERM: each ends its work cleanly) ..."
+  say "stopping the nodes (SIGTERM: the trainer ends with a final snapshot and every node finishes cleanly; the swarm's intent to train stays on, so start wakes it training) ..."
   for i in $(seq 1 "$ORG_NODES"); do p=$(cat "$ORG_DIR/n$i.pid" 2>/dev/null) && kill "$p" 2>/dev/null; done
   for k in $(seq 1 120); do [ -z "$(alive_pids)" ] && break; sleep 1; done; [ -z "$(alive_pids)" ] && say "all stopped" || say "still running: $(alive_pids | tr '\n' ' ')";;
 *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//';;
