@@ -32,3 +32,7 @@ echo ">> ask: $($EXE ask "The swarm " --max-tokens 8 --node $API 2>&1 | head -c 
 echo ">> node log:"; tail -14 out/n1.log | cut -c1-170 | sed 's/^/>>   /'
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1
 fi
+
+echo "=== the package: scripts/package-windows.sh"
+bash scripts/package-windows.sh v0.0.0-ci > out/package.log 2>&1; echo ">> package rc=$?"
+tail -9 out/package.log | cut -c1-175 | sed 's/^/>> /'

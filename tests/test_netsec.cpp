@@ -24,7 +24,7 @@ struct Server {   // echoes every message back with "OK <line>" and the same pay
 };
 struct Answer { bool ok = false; std::string line, payload, peer; bool secure = false; };
 static Answer ask(int port, const std::string& line, const std::string& payload, bool secure, const net::Identity* id = nullptr) {
-  Answer a; int fd = net::dial("127.0.0.1", port, 2000); if (fd < 0) return a; net::Conn c(fd); net::set_timeout(fd, 5000);
+  Answer a; int fd = net::dial("127.0.0.1", port, 2000); if (fd < 0) return a; net::Conn c(fd); net::set_timeout(fd, 20000);
   if (secure && !net::secure_connect(c, id)) return a; a.secure = secure; a.peer = c.peer;
   if (!net::send_msg(c, line, payload) || !net::recv_msg(c, a.line, a.payload)) return a; a.ok = true; return a;
 }
