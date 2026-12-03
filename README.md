@@ -797,6 +797,23 @@ What happens: the leader keeps the signed manifest (version, platform, arithmeti
 - Versions are compared by their numbers (`v0.1.10` is newer than `v0.1.9`); a node never goes back. Packages are for one platform; a node of another platform ignores them.
 - `tests/update_demo.sh` (three nodes in three release folders: one at a time, the leader's node last, the opted-out node untouched, a release signed by another key refused, another arithmetic class held back) and `build/test_update` (versions, the signed manifest, tampering, install and swap).
 
+## Joining over the internet, also from behind a home router
+A computer at home cannot be reached from outside: nobody can open a connection *to* it. So a node there keeps **one connection out** to a node that can be reached - the **relay** - and everything for it comes through that node. The conversation is encrypted from end to end (the secure channel runs *through* the relay, and the caller checks that the key at the other end is the one in the node's address), so the relay can neither read nor change it; it only copies bytes. Any node can be a relay.
+
+**The first node** (the seed, on a machine with a public address; the router forwards three TCP ports to it):
+```
+synczero node --new --always-on --threads 8 --advertise seed.example.org --port 7100 --control-port 7000 --http-port 7080 --d 384 --layers 8 --heads 6 --ff 1536 --ctx 256
+```
+`--advertise` is the address everybody else is told (a name or a public IP; without it the node tells the address of its network card, which is private). The ports: **7100** the node itself (and the relay), **7000** the leader's control port, **7080** the API and the files nodes fetch (updates, the tokenizer). `--new` creates the swarm, so give it the model's shape.
+
+**Every other node** needs no open port and no router setting:
+```
+synczero node --join seed.example.org:7100 --disk 100G --ram 8G --threads 4
+```
+(or just `synczero`: the setup asks for the address and whether it is a node on the internet). `--join` asks the node at that address who leads, then takes part through it. Such a node never becomes the leader and is known by an address `r!HOST!PORT!KEY`; `--direct` joins without a relay (for a computer that can be reached). Everything between nodes is encrypted, only the owner's key can change the swarm, and fair use limits what a node may use.
+
+What this is **not** yet: (1) the seed carries the traffic of everyone behind a router - fast enough for a handful of nodes, a swarm of hundreds needs several relays and direct connections where they are possible (UPnP and hole punching are not built); (2) a joining node trusts whoever answers at the address you give it (a swarm *link* that names the owner's key is the fix and is not built); (3) nothing checks that a stranger's node computes the right numbers: until the audits of fair use version 2 exist, let in only computers you trust.
+
 ## Running as a service
 `synczero service install` makes the node of this machine (the one `synczero` set up) start by itself and come back after a crash: on Linux a systemd *user* unit (`~/.config/systemd/user/synczero.service`; add `sudo loginctl enable-linger $USER` to start at boot without logging in), on Windows a scheduled task that runs at logon. `synczero service status` and `synczero service uninstall` do what they say; `synczero service run` is the supervisor itself (it starts the node, passes a stop signal on, and starts it again 10 s after a crash, doubling up to 5 minutes; log in `~/.synczero/service.log`) for a terminal or cron. The service runs the installed program, so an [update](#updates) replaces what it runs.
 
