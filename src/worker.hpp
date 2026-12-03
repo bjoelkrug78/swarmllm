@@ -126,7 +126,7 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); update_tick(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
@@ -171,6 +171,16 @@ class Worker {
   double last_ok_ = 0, elect_wait_ = 0, last_look_ = 0;
   struct Peer { std::string id, host; int port = 0; bool elig = true, alive = true; };
   std::vector<Peer> roster_; pid_t child_ = -1; unsigned long child_term_ = 0;
+  // How far away are the other nodes? One peer is asked PING every second (round robin); the time a request took, smoothed, goes to the leader with the heartbeat (rtt/<peer> <microseconds>): the planner keeps a chain of
+  // hops short in TIME with it, the dashboard draws it. (A new connection's whole cost is in it: the secure channel's handshake included - which is what a request to that peer costs.)
+  std::mutex rttmu_; std::map<std::string, double> rtt_us_; size_t rtt_next_ = 0;
+  void ping_one_peer() {
+    std::vector<Peer> ps; { std::lock_guard<std::mutex> lk(lmu_); for (auto& p : roster_) if (p.id != o_.name && p.alive) ps.push_back(p); }
+    if (ps.empty()) return; Peer p = ps[rtt_next_++ % ps.size()];
+    const auto t0 = std::chrono::steady_clock::now(); auto r = net::rpc(p.host, p.port, "PING", nullptr, 500, 1000); if (!r.ok) return;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard<std::mutex> lk(rttmu_); double& e = rtt_us_[p.id]; e = e > 0 ? 0.7 * e + 0.3 * us : us;
+  }
 
   std::string state_dir() const { return o_.dir + "/master-state"; }
   void persist_election() { const std::string t = o_.dir + "/election.txt"; { std::ofstream f(t + ".tmp"); f << cur_term_ << ' ' << (voted_for_.empty() ? "-" : voted_for_) << "\n"; } os::rename(t + ".tmp", t); }
@@ -990,6 +1000,7 @@ class Worker {
       for (auto& sn : present_shards()) { long v = disk_version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }   // serving truth: the disk copies (the RAM training state is for the trainer: TVER)
       for (auto& [sn, st, v] : snap_list()) pl += sn + "@" + std::to_string(v) + " " + std::to_string(v) + "\n";   // published epochs: "shard@version"
       for (auto& [dn, sz] : present_data()) pl += "data/" + dn + " " + std::to_string(sz) + "\n";   // chunks of the corpus: "data/name size"
+      { std::lock_guard<std::mutex> rl(rttmu_); for (auto& [peer, us] : rtt_us_) pl += "rtt/" + peer + " " + std::to_string((long)us) + "\n"; }
       u = used(); }
     kvb = kv_bytes_.load();
     auto st = cache_.stats();
@@ -1302,7 +1313,7 @@ class Worker {
     std::istringstream is(line); std::string cmd, shard; is >> cmd >> shard;
     auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
-    if (cmd == "PING") return reply("OK " + o_.name);
+    if (cmd == "PING") { static const int delay = [] { const char* e = getenv("SWARMLLM_TEST_PING_DELAY_MS"); return e ? atoi(e) : 0; }(); if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay)); return reply("OK " + o_.name); }   // (the delay: tests make a node look far away)
     if (cmd == "PUT" || (cmd.size() > 1 && cmd[0] == 'T')) {   // training and push change the model: only the owner may. (A swarm without an owner key is open.)
       std::string pk, why; unsigned long seq; std::set<std::string> tr; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; tr = trainers_; }
       bool trainer_only = false;
