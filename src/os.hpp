@@ -213,4 +213,22 @@ inline void stop(long pid) { kill((pid_t)pid, SIGTERM); }
 inline void kill_hard(long pid) { kill((pid_t)pid, SIGKILL); }
 #endif
 
+// Replace `to` by `from`. On Linux that works whatever else has `to` open or mapped; Windows refuses while another handle has the file open without share-delete, or a view of it is mapped: it is tried
+// again for a moment (a reader has a file open for a few microseconds), and `release` (if given) is called before every new attempt - the owner of a mapping lets go of it there.
+template <class F>
+inline void rename_with(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec, F release) {
+#ifdef _WIN32
+  for (int i = 0; i < 400; i++) {
+    release(); ec.clear(); if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+    const DWORD e = GetLastError(); ec = std::error_code((int)e, std::system_category());
+    if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) return;
+    Sleep(5);
+  }
+#else
+  (void)release; std::filesystem::rename(from, to, ec);
+#endif
+}
+inline void rename(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) { rename_with(from, to, ec, [] {}); }
+inline void rename(const std::filesystem::path& from, const std::filesystem::path& to) { std::error_code ec; rename_with(from, to, ec, [] {}); if (ec) throw std::filesystem::filesystem_error("rename", from, to, ec); }
+
 }  // namespace swarm::os

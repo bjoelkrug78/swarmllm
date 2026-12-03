@@ -163,7 +163,7 @@ class Worker {
     try {
       const std::string txt = net::http_call(http, "GET", "/tokenizer"); auto t = std::make_shared<bpe::Tokenizer>();
       if (!bpe::Tokenizer::parse(txt, *t) || t->hash().compare(0, 16, want) != 0) return;
-      fs::create_directories(state_dir()); { std::ofstream f(state_dir() + "/tokenizer.bpe.tmp", std::ios::binary); f << txt; } fs::rename(state_dir() + "/tokenizer.bpe.tmp", state_dir() + "/tokenizer.bpe");
+      fs::create_directories(state_dir()); { std::ofstream f(state_dir() + "/tokenizer.bpe.tmp", std::ios::binary); f << txt; } os::rename(state_dir() + "/tokenizer.bpe.tmp", state_dir() + "/tokenizer.bpe");
       std::lock_guard<std::mutex> lk(lmu_); tok_ = t; tok_hash_ = want; fprintf(stderr, "[worker %s] got the swarm's tokenizer (%d symbols)\n", net::disp(o_.name).c_str(), t->vocab());
     } catch (std::exception&) {}
   }
@@ -173,7 +173,7 @@ class Worker {
   std::vector<Peer> roster_; pid_t child_ = -1; unsigned long child_term_ = 0;
 
   std::string state_dir() const { return o_.dir + "/master-state"; }
-  void persist_election() { const std::string t = o_.dir + "/election.txt"; { std::ofstream f(t + ".tmp"); f << cur_term_ << ' ' << (voted_for_.empty() ? "-" : voted_for_) << "\n"; } fs::rename(t + ".tmp", t); }
+  void persist_election() { const std::string t = o_.dir + "/election.txt"; { std::ofstream f(t + ".tmp"); f << cur_term_ << ' ' << (voted_for_.empty() ? "-" : voted_for_) << "\n"; } os::rename(t + ".tmp", t); }
   void init_election() {
     { std::ifstream f(o_.dir + "/election.txt"); std::string v; if (f >> cur_term_ >> v) voted_for_ = v == "-" ? "" : v; }
     { std::ifstream f(o_.dir + "/swarm.id"); f >> swarm_id_; }
@@ -220,8 +220,8 @@ class Worker {
     try {
       const std::string pkg = net::http_call(http, "GET", "/update"); if (!m.matches(pkg)) { note_once("the package the leader sent is not the one release " + m.version + " names: not used"); return; }
       std::error_code ec; fs::create_directories(o_.dir + "/update", ec); fs::create_directories(state_dir(), ec);
-      { std::ofstream f(stage_file(m) + ".tmp", std::ios::binary); f << pkg; } fs::rename(stage_file(m) + ".tmp", stage_file(m));
-      { std::ofstream f(state_dir() + "/update.pkg.tmp", std::ios::binary); f << pkg; } fs::rename(state_dir() + "/update.pkg.tmp", state_dir() + "/update.pkg");
+      { std::ofstream f(stage_file(m) + ".tmp", std::ios::binary); f << pkg; } os::rename(stage_file(m) + ".tmp", stage_file(m));
+      { std::ofstream f(state_dir() + "/update.pkg.tmp", std::ios::binary); f << pkg; } os::rename(state_dir() + "/update.pkg.tmp", state_dir() + "/update.pkg");
       { std::lock_guard<std::mutex> lk(lmu_); if (upd_.sha512 == m.sha512) upd_staged_ = true; }
       fprintf(stderr, "[worker %s] release %s (%.1f MB) is here and checked; it is installed when the leader says it is this node's turn\n", net::disp(o_.name).c_str(), m.version.c_str(), pkg.size() / 1e6);
     } catch (std::exception&) {}
@@ -254,7 +254,7 @@ class Worker {
     const size_t at = r.payload.find("\nS\n");
     if (at != std::string::npos && seq > seq_) {   // I am behind: keep the master's durable state, atomically
       fs::create_directories(state_dir()); const std::string f = state_dir() + "/master.txt";
-      { std::ofstream o(f + ".tmp"); o << r.payload.substr(at + 3); } fs::rename(f + ".tmp", f); seq_ = seq;
+      { std::ofstream o(f + ".tmp"); o << r.payload.substr(at + 3); } os::rename(f + ".tmp", f); seq_ = seq;
       read_keys(r.payload.substr(at + 3));   // who the owner is (empty: an open swarm) and which nodes may train
     }
   }
@@ -446,7 +446,7 @@ class Worker {
     const std::string p = o_.dir + "/worker.id"; std::string id; { std::ifstream f(p); f >> id; }
     if (!net::is_node_id(id)) {   // missing or malformed: make a new one
       id = net::random_id();
-      { std::ofstream f(p + ".tmp"); f << id << "\n"; } fs::rename(p + ".tmp", p);
+      { std::ofstream f(p + ".tmp"); f << id << "\n"; } os::rename(p + ".tmp", p);
       printf("[worker] new identity %s - kept in %s; it is how the swarm recognises this machine and the shards on it\n", id.c_str(), p.c_str());
     }
     o_.name = id;
@@ -507,7 +507,7 @@ class Worker {
   void writes_load() { std::ifstream f(o_.dir + "/writes.txt"); long h; size_t b; std::lock_guard<std::mutex> lk(wmu_); while (f >> h >> b) wbuckets_[h] += b; }
   void writes_save(bool force = false) {
     std::lock_guard<std::mutex> lk(wmu_); if (!wdirty_ || (!force && now_s() - wsaved_ < 10)) return;
-    const std::string p = o_.dir + "/writes.txt"; { std::ofstream f(p + ".tmp"); for (auto& [h, b] : wbuckets_) f << h << ' ' << b << "\n"; } std::error_code ec; fs::rename(p + ".tmp", p, ec); wsaved_ = now_s(); wdirty_ = false;
+    const std::string p = o_.dir + "/writes.txt"; { std::ofstream f(p + ".tmp"); for (auto& [h, b] : wbuckets_) f << h << ' ' << b << "\n"; } std::error_code ec; os::rename(p + ".tmp", p, ec); wsaved_ = now_s(); wdirty_ = false;
   }
   void init_write_budget() {
     media_ = media_of(o_.dir); write_budget_ = o_.write_budget >= 0 ? (size_t)o_.write_budget : (media_ == "hdd" ? (size_t)500e9 : (size_t)50e9);
@@ -612,7 +612,7 @@ class Worker {
       const std::string w = read_nocache(path(s, ".bin")), o = fs::exists(path(s, ".opt")) ? read_nocache(path(s, ".opt")) : ""; const long v = version(s);
       if (w.empty() || v < 0 || !write_atomic(dpath(s, ".bin"), w).empty() || (!o.empty() && !write_atomic(dpath(s, ".opt"), o).empty())) { fprintf(stderr, "[worker] settling the RAM state of %s failed; it stays in RAM\n", s.c_str()); last_train_ = now_s(); return; }
       if (o.empty()) fs::remove(dpath(s, ".opt"));
-      { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
+      { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } os::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
     }
     ram_drop_all(); clear_staged(); last_train_ = now_s();
     fprintf(stderr, "[worker %s] no training for %d s: the RAM state of %zu shards was written to disk\n", net::disp(o_.name).c_str(), o_.ram_idle_s, mine.size());
@@ -694,7 +694,7 @@ class Worker {
   // `dst` becomes another name of `src`: no byte is written (a copy only if the file system cannot link). The new name replaces the old one atomically.
   std::string link_replace(const std::string& src, const std::string& dst) {
     const std::string tmp = dst + ".lnk"; std::error_code ec; fs::remove(tmp, ec);
-    if (os::hard_link(src, tmp) == 0) { fs::rename(tmp, dst, ec); return ec ? "cannot replace " + dst : ""; }
+    if (os::hard_link(src, tmp) == 0) { os::rename(tmp, dst, ec); return ec ? "cannot replace " + dst : ""; }
     const std::string data = read_nocache(src); if (data.empty()) return "cannot read " + src;
     return write_atomic(dst, data);
   }
@@ -716,7 +716,7 @@ class Worker {
     }
     if (hasopt) { if (!(err = link_replace(base + ".opt", dpath(s, ".opt"))).empty()) return err; } else fs::remove(dpath(s, ".opt"));
     if (!(err = link_replace(base + ".bin", dpath(s, ".bin"))).empty()) return err;
-    { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } fs::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));   // the version file last: it is what makes the copy visible as that version
+    { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } os::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));   // the version file last: it is what makes the copy visible as that version
     cache_.invalidate(s); return "";
   }
   std::string snap_promote(long step, std::string& done) {
@@ -797,19 +797,31 @@ class Worker {
     }
     return "";
   }
+  // On Windows a file that is memory-mapped (the shard cache serves from mapped files) cannot be replaced: the mappings of the shard are let go of first (the cache maps it again when it is next used). On Linux
+  // the old file simply lives on until it is unmapped.
+  void release_mappings_for(const std::string& p) {
+#ifdef _WIN32
+    const fs::path fp(p); const std::string name = fp.filename().string(); const size_t dot = name.find('.');
+    if (dot == std::string::npos || fp.parent_path().filename() != "shards") return;
+    cache_.invalidate_family(name.substr(0, dot));
+#else
+    (void)p;
+#endif
+  }
+  void replace_file(const std::string& from, const std::string& to) { std::error_code ec; os::rename_with(from, to, ec, [&] { release_mappings_for(to); }); if (ec) throw fs::filesystem_error("rename", from, to, ec); }
   std::string write_atomic(const std::string& p, const std::string& data) {
     { std::ofstream f(p + ".tmp", std::ios::binary); f.write(data.data(), data.size()); if (!f) return "disk write failed"; }
-    sync_drop(p + ".tmp"); fs::rename(p + ".tmp", p);
+    sync_drop(p + ".tmp"); replace_file(p + ".tmp", p);
     if (p.rfind(o_.dir, 0) == 0) note_written(data.size());   // the RAM directory is not on disk
     return "";
   }
   std::string write_parts(const std::string& p, std::initializer_list<std::pair<const void*, size_t>> parts) {   // write_atomic for data that is not in one string (no copy is made to join it)
     size_t total = 0; { std::ofstream f(p + ".tmp", std::ios::binary); for (auto& [d, n] : parts) { f.write((const char*)d, (std::streamsize)n); total += n; } if (!f) return "disk write failed"; }
-    sync_drop(p + ".tmp"); fs::rename(p + ".tmp", p);
+    sync_drop(p + ".tmp"); replace_file(p + ".tmp", p);
     if (p.rfind(o_.dir, 0) == 0) note_written(total);   // the RAM directory is not on disk
     return "";
   }
-  void write_ver(const std::string& s, long v) { { std::ofstream f(path(s, ".ver.tmp")); f << v << "\n"; } fs::rename(path(s, ".ver.tmp"), path(s, ".ver")); }
+  void write_ver(const std::string& s, long v) { { std::ofstream f(path(s, ".ver.tmp")); f << v << "\n"; } os::rename(path(s, ".ver.tmp"), path(s, ".ver")); }
 
   // ---- sessions / KV cache (counted against the RAM quota) ----
   std::shared_ptr<Sess> get_session(uint64_t sid, const Config& cf) {
@@ -1010,7 +1022,7 @@ class Worker {
       } }
     sync_drop(tmp); note_written(shard_bytes(cf, s));
     if (ostep >= 0) { const size_t nf = shard_numel(cf, s); std::string err = write_atomic(path(s, ".opt"), make_opt(ostep, std::vector<float>(nf, 0.f), std::vector<float>(nf, 0.f))); if (!err.empty()) return err; }   // zero moments at the swarm's optimizer step
-    fs::rename(tmp, path(s, ".bin")); write_ver(s, ver); invalidate_state(s); return "";
+    os::rename(tmp, path(s, ".bin")); write_ver(s, ver); invalidate_state(s); return "";
   }
 
   // ---- growing the model while the swarm runs (Master::grow) --------------------------------------------------------------------------------
@@ -1050,7 +1062,7 @@ class Worker {
     std::ifstream f(path(shard, ".stg.grow")); long nv = 0; int resize = 0;
     if (!(f >> nv >> resize) || nv != newver) return "nothing is staged for version " + std::to_string(newver);
     f.close();
-    if (resize) { fs::rename(path(shard, ".bin.grow"), path(shard, ".bin")); if (fs::exists(path(shard, ".opt.grow"))) fs::rename(path(shard, ".opt.grow"), path(shard, ".opt")); }
+    if (resize) { replace_file(path(shard, ".bin.grow"), path(shard, ".bin")); if (fs::exists(path(shard, ".opt.grow"))) os::rename(path(shard, ".opt.grow"), path(shard, ".opt")); }
     write_ver(shard, newver); fs::remove(path(shard, ".stg.grow")); invalidate_state(shard); return "";
   }
   // A replica of another model shape (not repaired yet after growth) must never compute: refuse instead of reading out of bounds.
@@ -1255,7 +1267,7 @@ class Worker {
     while (std::getline(ls, sh_, ',')) {
       std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0; if (!(mf >> base >> st) || st != step) continue;
       mf.close(); if (version(sh_) != base) { for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
-      fs::rename(path(sh_, ".opt.next"), path(sh_, ".opt")); fs::rename(path(sh_, ".bin.next"), path(sh_, ".bin"));
+      replace_file(path(sh_, ".opt.next"), path(sh_, ".opt")); replace_file(path(sh_, ".bin.next"), path(sh_, ".bin"));
       write_ver(sh_, base + 1); fs::remove(path(sh_, ".stg.next")); invalidate_state(sh_);
       for (auto it = tgrad_.begin(); it != tgrad_.end();) it = (shard_of(it->first) == sh_) ? tgrad_.erase(it) : std::next(it);
       done += (done.empty() ? "" : " ") + sh_;

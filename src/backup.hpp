@@ -145,7 +145,7 @@ class Writer {
     cur_.last = last; if (last) { cur_.volumes = number_; cur_.manifest = all_; }
     const std::string text = volume_text(cur_), tmp = cur_.dir + "/volume.txt.tmp";
     if (!write_durable(tmp, text, err)) return false;
-    std::error_code ec; fs::rename(tmp, cur_.dir + "/volume.txt", ec); if (ec) { err = "cannot finish " + cur_.dir + ": " + ec.message(); return false; }
+    std::error_code ec; os::rename(tmp, cur_.dir + "/volume.txt", ec); if (ec) { err = "cannot finish " + cur_.dir + ": " + ec.message(); return false; }
     done_dirs_.push_back(cur_.dir); open_ = false; return true;
   }
 };

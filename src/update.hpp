@@ -132,8 +132,8 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
     err = "the new program does not start, or does not say what the manifest says (" + m.version + ", " + m.numerics + "): " + said.substr(0, 160); fs::remove_all(tmp, ec); return false; }
   { std::ofstream f(top + "/.installed"); f << m.sha512 << "\n"; }
   fs::remove_all(old, ec);
-  fs::rename(root, old, ec); if (ec) { err = "cannot move " + root + " aside: " + ec.message(); fs::remove_all(tmp, ec); return false; }
-  fs::rename(top, root, ec); if (ec) { const std::string why = ec.message(); fs::rename(old, root, ec); err = "cannot put the new program in place: " + why; fs::remove_all(tmp, ec); return false; }
+  os::rename(root, old, ec); if (ec) { err = "cannot move " + root + " aside: " + ec.message(); fs::remove_all(tmp, ec); return false; }
+  os::rename(top, root, ec); if (ec) { const std::string why = ec.message(); os::rename(old, root, ec); err = "cannot put the new program in place: " + why; fs::remove_all(tmp, ec); return false; }
   fs::remove_all(tmp, ec); return true;
 }
 

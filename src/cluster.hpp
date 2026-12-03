@@ -90,7 +90,7 @@ class Cluster {
       const char* p = (const char*)n->ws.image(); size_t left = n->ws.image_size();
       while (left) { ssize_t w = ::write(fd, p, left); if (w <= 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("write failed for " + tmp + " (disk full?)"); } p += w; left -= (size_t)w; }
       if (os::sync_fd(fd) != 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("fsync failed for " + tmp); }
-      ::close(fd); std::filesystem::rename(tmp, path);
+      ::close(fd); os::rename(tmp, path);
     }
   }
   float* resolve(const std::string& name) { return nodes[owner_of_.at(name)]->ws.data(name); }

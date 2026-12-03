@@ -50,7 +50,7 @@ class Master {
   static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& owner_pk_hex = "", const std::string& tokenizer_text = "") {
     std::filesystem::create_directories(dir);
     Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.swarm_id_ = net::random_id(); m.owner_pk_ = owner_pk_hex;
-    if (!tokenizer_text.empty()) { std::ofstream(dir + "/tokenizer.bpe.tmp", std::ios::binary) << tokenizer_text; std::filesystem::rename(dir + "/tokenizer.bpe.tmp", dir + "/tokenizer.bpe"); }   // (not part of master.txt: that is sent to every node whenever it changes)
+    if (!tokenizer_text.empty()) { std::ofstream(dir + "/tokenizer.bpe.tmp", std::ios::binary) << tokenizer_text; os::rename(dir + "/tokenizer.bpe.tmp", dir + "/tokenizer.bpe"); }   // (not part of master.txt: that is sent to every node whenever it changes)
     for (auto& s : shard_names(c)) m.sh[s];
     m.save();
   }
@@ -89,7 +89,7 @@ class Master {
     const std::string pkg = body.substr(nl + 1);
     { std::lock_guard<std::mutex> lk(mu_); if (owner_pk_.empty()) return fail(400, "a swarm without an owner key cannot take updates (nobody could sign them)"); if (!m.verify(owner_pk_)) return fail(403, "the manifest is not signed by this swarm's owner key"); }
     if (!m.matches(pkg)) return fail(400, "the package is not the one the manifest names (size or SHA-512 differ)");
-    { std::ofstream o(dir_ + "/update.pkg.tmp", std::ios::binary); o << pkg; if (!o) return fail(500, "cannot write the package"); } std::filesystem::rename(dir_ + "/update.pkg.tmp", dir_ + "/update.pkg");
+    { std::ofstream o(dir_ + "/update.pkg.tmp", std::ios::binary); o << pkg; if (!o) return fail(500, "cannot write the package"); } os::rename(dir_ + "/update.pkg.tmp", dir_ + "/update.pkg");
     std::string note; { std::lock_guard<std::mutex> lk(mu_); upd_ = m; upd_grant_.clear(); upd_grants_.clear(); upd_since_ = now(); dirty_ = true; log("update: release %s (%s, arithmetic %s, %.1f MB) is in the swarm; the nodes install it one at a time", m.version.c_str(), m.platform.c_str(), m.numerics.c_str(), pkg.size() / 1e6);
       if (!numerics_.empty() && m.numerics != numerics_) note = "its arithmetic class (" + m.numerics + ") is not the swarm's (" + numerics_ + "): the nodes will NOT install it by themselves"; }
     return Json::object().set("ok", true).set("version", m.version).set("message", note.empty() ? "in the swarm: the nodes install it one at a time, the node that hosts the leader last" : note);
@@ -123,7 +123,7 @@ class Master {
       fflush(stdout); }
     { const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = "127.0.0.1"; ctl_adv_ = http_adv_ = adv; }
     { std::lock_guard<std::mutex> lk(mu_); save(); }   // records this term; the state version (seq) moves on
-    if (!announce_file_.empty()) { std::ofstream(announce_file_ + ".tmp") << port_ << ' ' << http_port_ << "\n"; std::filesystem::rename(announce_file_ + ".tmp", announce_file_); }
+    if (!announce_file_.empty()) { std::ofstream(announce_file_ + ".tmp") << port_ << ' ' << http_port_ << "\n"; os::rename(announce_file_ + ".tmp", announce_file_); }
     std::thread([this] { beacon::announce([this] { return beacon::Info{swarm_id_, ctl_adv_, http_adv_, port_, http_port_, term_}; }, [] { return true; }); }).detach();
     accept_loop(cf, [this](int fd) { handle_ctl(fd); });
     for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); try { pass(); } catch (std::exception& e) { fprintf(stderr, "[master] pass error: %s\n", e.what()); } }
@@ -199,7 +199,7 @@ class Master {
       if (!upd_.empty()) f << upd_.line() << "\n";   // the release the owner put into the swarm (the package itself is the file update.pkg next to this one)
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
-    std::filesystem::rename(tmp, dir_ + "/master.txt");
+    os::rename(tmp, dir_ + "/master.txt");
     { std::ifstream f(dir_ + "/master.txt"); state_blob_.assign(std::istreambuf_iterator<char>(f), {}); }   // what followers replicate
   }
   void load() {
