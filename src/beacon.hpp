@@ -3,9 +3,6 @@
 //   SWARMLLM1 <swarm id> <name> <term> <control host> <control port> <http host> <http port>
 // SWARMLLM_BEACON_PORT changes the UDP port (tests, or two independent swarms on one network), SWARMLLM_BEACON=off disables it.
 #pragma once
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -17,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "sock.hpp"
 #include "net.hpp"
 
 namespace swarm::beacon {
@@ -43,9 +41,9 @@ inline void announce(const std::function<Info()>& current, const std::function<b
   if (disabled()) return;
   int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return;
   int one = 1, ttl = 1, loop = 1;
-  setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one); setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl); setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+  sock::setopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one); sock::setopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl); sock::setopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
   const std::string ifa = net::local_address_towards("8.8.8.8", 53);   // the interface that has a route out, if any
-  in_addr ia{}; if (!ifa.empty() && inet_pton(AF_INET, ifa.c_str(), &ia) == 1) setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
+  in_addr ia{}; if (!ifa.empty() && inet_pton(AF_INET, ifa.c_str(), &ia) == 1) sock::setopt(s, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
   sockaddr_in g{}, b{}; g.sin_family = b.sin_family = AF_INET; g.sin_port = b.sin_port = htons(port());
   inet_pton(AF_INET, kGroup, &g.sin_addr); b.sin_addr.s_addr = htonl(INADDR_BROADCAST);
   while (keep_going()) {
@@ -53,7 +51,7 @@ inline void announce(const std::function<Info()>& current, const std::function<b
     sendto(s, m.data(), m.size(), 0, (sockaddr*)&g, sizeof g); sendto(s, m.data(), m.size(), 0, (sockaddr*)&b, sizeof b);
     std::this_thread::sleep_for(std::chrono::seconds(2));
   }
-  close(s);
+  sock::close(s);
 }
 
 // Listens for up to `seconds`; returns one entry per swarm (its newest term). With `early`, returns shortly after the first announcement.
@@ -61,41 +59,41 @@ inline void announce(const std::function<Info()>& current, const std::function<b
 inline std::vector<Info> discover_all(double seconds) {
   std::vector<Info> v; if (disabled()) return v;
   int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return v;
-  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+  int one = 1; sock::setopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); sock::reuse_port(s);
   sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port()); a.sin_addr.s_addr = htonl(INADDR_ANY);
-  if (bind(s, (sockaddr*)&a, sizeof a) < 0) { close(s); return v; }
+  if (bind(s, (sockaddr*)&a, sizeof a) < 0) { sock::close(s); return v; }
   ip_mreq mr{}; inet_pton(AF_INET, kGroup, &mr.imr_multiaddr); mr.imr_interface.s_addr = htonl(INADDR_ANY);
-  setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
-  timeval tv{0, 200000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  sock::setopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
+  sock::set_timeout_ms(s, 200);
   const auto end = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
   while (std::chrono::steady_clock::now() < end) {
-    char buf[512]; ssize_t n = recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
+    char buf[512]; ssize_t n = sock::recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
     Info i; if (!decode(buf, i)) continue;
     bool seen = false; for (auto& o : v) if (o.swarm_id == i.swarm_id && o.ctl_host == i.ctl_host && o.ctl_port == i.ctl_port) { o = i; seen = true; }
     if (!seen) v.push_back(i);
   }
-  close(s); return v;
+  sock::close(s); return v;
 }
 
 inline std::vector<Info> discover(double seconds, bool early = true) {
   std::map<std::string, Info> found; if (disabled()) return {};
   int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return {};
-  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+  int one = 1; sock::setopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); sock::reuse_port(s);
   sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port()); a.sin_addr.s_addr = htonl(INADDR_ANY);
-  if (bind(s, (sockaddr*)&a, sizeof a) < 0) { close(s); return {}; }
+  if (bind(s, (sockaddr*)&a, sizeof a) < 0) { sock::close(s); return {}; }
   ip_mreq mr{}; inet_pton(AF_INET, kGroup, &mr.imr_multiaddr); mr.imr_interface.s_addr = htonl(INADDR_ANY);
-  setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
+  sock::setopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
   const std::string ifa = net::local_address_towards("8.8.8.8", 53);
-  if (!ifa.empty() && inet_pton(AF_INET, ifa.c_str(), &mr.imr_interface) == 1) setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);   // also on the interface with the route
-  timeval tv{0, 200000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  if (!ifa.empty() && inet_pton(AF_INET, ifa.c_str(), &mr.imr_interface) == 1) sock::setopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);   // also on the interface with the route
+  sock::set_timeout_ms(s, 200);
   auto t0 = std::chrono::steady_clock::now(), end = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds)), first = end;
   while (std::chrono::steady_clock::now() < std::min(end, first)) {
-    char buf[512]; ssize_t n = recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
+    char buf[512]; ssize_t n = sock::recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
     Info i; if (!decode(buf, i)) continue;
     if (found.empty() && early) first = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);   // a moment to hear about other swarms too
     auto it = found.find(i.swarm_id); if (it == found.end() || i.term >= it->second.term) found[i.swarm_id] = i;
   }
-  close(s);
+  sock::close(s);
   std::vector<Info> v; for (auto& [id, i] : found) v.push_back(i); return v;
 }
 

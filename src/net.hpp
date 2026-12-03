@@ -1,15 +1,7 @@
 // Tiny TCP toolkit: blocking sockets with timeouts and a line+payload message framing.
 //   message = "<text line>[ #<n>]\n" followed by n raw payload bytes
 #pragma once
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#include "sock.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -26,32 +18,32 @@
 
 namespace swarm::net {
 
-inline void nodelay(int fd) { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }  // small RPCs must not wait for delayed ACKs
+inline void nodelay(int fd) { int one = 1; sock::setopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }  // small RPCs must not wait for delayed ACKs
 inline void set_timeout(int fd, int ms) {
   timeval tv{ms / 1000, (ms % 1000) * 1000};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sock::setopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); sock::setopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 inline int dial(const std::string& host, int port, int timeout_ms) {
   addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
   if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return -1;
   int fd = socket(res->ai_family, res->ai_socktype, 0);
-  fcntl(fd, F_SETFL, O_NONBLOCK);
+  sock::set_nonblocking(fd, true);
   int r = connect(fd, res->ai_addr, res->ai_addrlen), err = 0;
-  if (r < 0 && errno == EINPROGRESS) {
+  if (r < 0 && sock::connect_pending()) {
     pollfd p{fd, POLLOUT, 0};
-    if (poll(&p, 1, timeout_ms) <= 0) err = 1;
+    if (sock::poll(&p, 1, timeout_ms) <= 0) err = 1;
     else { socklen_t l = sizeof err; getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l); }
   } else if (r < 0) err = 1;
   freeaddrinfo(res);
-  if (err) { close(fd); return -1; }
-  fcntl(fd, F_SETFL, 0); set_timeout(fd, 10000); return fd;
+  if (err) { sock::close(fd); return -1; }
+  sock::set_nonblocking(fd, false); set_timeout(fd, 10000); return fd;
 }
 inline int listen_on(const std::string& host, int port) {
   int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sock::setopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port);
   if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) a.sin_addr.s_addr = INADDR_ANY;
-  if (bind(s, (sockaddr*)&a, sizeof a) < 0 || listen(s, 64) < 0) { close(s); return -1; }
+  if (bind(s, (sockaddr*)&a, sizeof a) < 0 || listen(s, 64) < 0) { sock::close(s); return -1; }
   return s;
 }
 
@@ -69,7 +61,7 @@ inline std::string local_address_towards(const std::string& host, int port) {
   if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return "";
   std::string out; int s = socket(AF_INET, SOCK_DGRAM, 0);
   if (s >= 0 && connect(s, res->ai_addr, res->ai_addrlen) == 0) { sockaddr_in a{}; socklen_t l = sizeof a; char b[INET_ADDRSTRLEN]; if (getsockname(s, (sockaddr*)&a, &l) == 0 && inet_ntop(AF_INET, &a.sin_addr, b, sizeof b)) out = b; }
-  if (s >= 0) close(s);
+  if (s >= 0) sock::close(s);
   freeaddrinfo(res); return out;
 }
 // How a node identity is shown to people. Workers get a random 128-bit ID (32 hex characters) that nobody wants to read in a table:
@@ -82,8 +74,8 @@ inline std::string disp(const std::string& id) { return is_node_id(id) ? id.subs
 // send_msg, rpc, every handler - is unchanged: Conn::fill and Conn::write do the records. Policy: a connection to or from a loopback address stays plain text (the same machine: nothing to protect on the
 // wire, and encryption would cost CPU for nothing); every other connection between nodes is secure, and a node refuses a plain-text caller that does not come from loopback.
 // SWARMLLM_SECURE=always makes loopback secure too (the tests do that); =never switches it off (nobody should).
-inline bool recv_fd(int fd, void* p, size_t n) { char* c = (char*)p; while (n) { ssize_t r = recv(fd, c, n, 0); if (r <= 0) return false; c += r; n -= (size_t)r; } return true; }
-inline bool send_fd(int fd, const char* p, size_t n) { while (n) { ssize_t r = send(fd, p, n, MSG_NOSIGNAL); if (r <= 0) return false; p += r; n -= (size_t)r; } return true; }
+inline bool recv_fd(int fd, void* p, size_t n) { char* c = (char*)p; while (n) { ssize_t r = sock::recv(fd, c, n, 0); if (r <= 0) return false; c += r; n -= (size_t)r; } return true; }
+inline bool send_fd(int fd, const char* p, size_t n) { while (n) { ssize_t r = sock::send(fd, p, n, sock::kNoSignal); if (r <= 0) return false; p += r; n -= (size_t)r; } return true; }
 using Identity = secure::StaticIdentity;   // the X25519 key of this process, certified by an Ed25519 identity (signed once, here: not on every connection)
 inline Identity& identity() {   // a process that has not been given a key (a command, a test) speaks with a fresh one of its own
   static Identity id = [] { uint8_t xs[32]; crypto::random_bytes(xs, 32); crypto::KeyPair k = crypto::KeyPair::generate(); return Identity(xs, k.seed, k.pk); }();
@@ -100,13 +92,13 @@ struct Conn {  // owns the fd
   int fd; std::string buf; std::unique_ptr<secure::Transport> sec; std::string peer;   // sec: the keys, once a secure handshake has run on this connection; peer: the peer's identity key (hex) then
   explicit Conn(int f) : fd(f) { nodelay(f); }
   Conn(const Conn&) = delete;
-  ~Conn() { if (fd >= 0) ::close(fd); }
+  ~Conn() { if (fd >= 0) sock::close(fd); }
   bool fill() {
     if (sec) {   // one record: [2 bytes length][ciphertext + tag]
       uint8_t l2[2]; if (!recv_fd(fd, l2, 2)) return false; const size_t n = ((size_t)l2[0] << 8) | l2[1]; if (n < 16) return false;
       std::string body(n, '\0'); if (!recv_fd(fd, &body[0], n)) return false; std::string pt; if (!sec->open(l2, (const uint8_t*)body.data(), n, pt)) return false; buf += pt; return true;
     }
-    char t[65536]; ssize_t n = recv(fd, t, sizeof t, 0); if (n <= 0) return false; buf.append(t, n); return true;
+    char t[65536]; ssize_t n = sock::recv(fd, t, sizeof t, 0); if (n <= 0) return false; buf.append(t, n); return true;
   }
   bool line(std::string& out) {
     size_t p;
@@ -116,7 +108,7 @@ struct Conn {  // owns the fd
   bool exact(std::string& out, size_t n) { while (buf.size() < n) if (!fill()) return false; out = buf.substr(0, n); buf.erase(0, n); return true; }
   bool write(const std::string& s) {
     if (sec) { for (size_t o = 0; o < s.size(); o += secure::Transport::kMaxPlain) { const std::string rec = sec->seal((const uint8_t*)s.data() + o, std::min(secure::Transport::kMaxPlain, s.size() - o)); if (!send_fd(fd, rec.data(), rec.size())) return false; } return true; }
-    for (size_t o = 0; o < s.size();) { ssize_t n = send(fd, s.data() + o, s.size() - o, MSG_NOSIGNAL); if (n <= 0) return false; o += n; }
+    for (size_t o = 0; o < s.size();) { ssize_t n = sock::send(fd, s.data() + o, s.size() - o, sock::kNoSignal); if (n <= 0) return false; o += n; }
     return true;
   }
 };
@@ -134,9 +126,9 @@ inline bool secure_connect(Conn& c, const Identity* id = nullptr) {
 inline int secure_accept(Conn& c, bool allow_plain, const Identity* id = nullptr) {
   static const char magic[] = "SWRMSEC1"; char pk[8]; size_t have = 0;
   for (int tries = 0; tries < 100; tries++) {   // peek until it is clear which it is (the receive timeout bounds a wait for the first byte)
-    const ssize_t r = recv(c.fd, pk, sizeof pk, MSG_PEEK); if (r <= 0) return 0; have = (size_t)r;
+    const ssize_t r = sock::recv(c.fd, pk, sizeof pk, MSG_PEEK); if (r <= 0) return 0; have = (size_t)r;
     if (memcmp(pk, magic, have) != 0 || have == 8) break;   // not the beginning of the magic, or all of it
-    usleep(2000);                                           // a few bytes of it: the rest is on its way
+    sock::sleep_us(2000);                                           // a few bytes of it: the rest is on its way
   }
   if (have == 8 && memcmp(pk, magic, 8) == 0) {
     char eat[8]; if (!recv_fd(c.fd, eat, 8)) return 0;

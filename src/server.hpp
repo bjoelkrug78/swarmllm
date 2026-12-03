@@ -2,9 +2,6 @@
 // ANTHROPIC_BASE_URL) and the OpenAI chat-completions API, plus /status for oversight.
 // Binds to 127.0.0.1 by default; there is no authentication.
 #pragma once
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
@@ -12,6 +9,7 @@
 #include <mutex>
 #include <thread>
 #include "backend.hpp"
+#include "sock.hpp"
 #include "net.hpp"
 #include "cluster.hpp"
 
@@ -66,7 +64,7 @@ class Server {
 
   void run(const std::string& host, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sock::reuse_addr(s);
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port); inet_pton(AF_INET, host.c_str(), &a.sin_addr);
     if (bind(s, (sockaddr*)&a, sizeof a) < 0 && port != 0) { fprintf(stderr, "API port %d is taken, using a free one\n", port); a.sin_port = 0; }
     if (a.sin_port == 0 ? bind(s, (sockaddr*)&a, sizeof a) < 0 : false) { perror("bind"); exit(1); }
@@ -81,9 +79,9 @@ class Server {
       // kPerIp (this machine more: it is the operator's own tools). The excess is told to come back in a second.
       const bool local = ip.rfind("127.", 0) == 0; bool admit = conns_.load() < kMaxConns;
       if (admit) { std::lock_guard<std::mutex> lk(ipmu_); int& n = per_ip_[ip]; if (n >= (local ? 4 * kPerIp : kPerIp)) admit = false; else n++; }
-      if (!admit) { send_all(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); close(c); continue; }
+      if (!admit) { send_all(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); sock::close(c); continue; }
       conns_++;
-      std::thread([this, c, ip] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "req error: %s\n", e.what()); } close(c); conns_--; { std::lock_guard<std::mutex> lk(ipmu_); if (--per_ip_[ip] <= 0) per_ip_.erase(ip); } }).detach();
+      std::thread([this, c, ip] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "req error: %s\n", e.what()); } sock::close(c); conns_--; { std::lock_guard<std::mutex> lk(ipmu_); if (--per_ip_[ip] <= 0) per_ip_.erase(ip); } }).detach();
     }
   }
 
@@ -92,7 +90,7 @@ class Server {
   Backend& be_; std::string name_; std::atomic<unsigned> counter_{0}; std::atomic<int> port_{0}, conns_{0}; std::mutex ipmu_; std::map<std::string, int> per_ip_;
 
   static void send_all(int fd, const std::string& s) {
-    for (size_t o = 0; o < s.size();) { ssize_t n = send(fd, s.data() + o, s.size() - o, MSG_NOSIGNAL); if (n <= 0) throw std::runtime_error("client gone"); o += n; }
+    for (size_t o = 0; o < s.size();) { ssize_t n = sock::send(fd, s.data() + o, s.size() - o, sock::kNoSignal); if (n <= 0) throw std::runtime_error("client gone"); o += n; }
   }
   static void respond(int fd, int code, const std::string& body, const char* ctype = "application/json", const std::string& extra = "") {
     const char* msg = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : code == 500 ? "Internal Server Error" : code == 503 ? "Service Unavailable" : "Bad Request";
@@ -176,7 +174,7 @@ class Server {
   void handle_inner(int fd, bool& streaming) {
     net::set_timeout(fd, 15000);   // a client that dribbles its request in too slowly is cut off (slowloris); the generation itself may take long
     std::string buf; char tmp[8192]; size_t hend;
-    while ((hend = buf.find("\r\n\r\n")) == std::string::npos) { ssize_t n = recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; buf.append(tmp, n); if (buf.size() > (1 << 20)) return; }
+    while ((hend = buf.find("\r\n\r\n")) == std::string::npos) { ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; buf.append(tmp, n); if (buf.size() > (1 << 20)) return; }
     std::string head = buf.substr(0, hend), body = buf.substr(hend + 4);
     size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
     std::string method = head.substr(0, sp1), path = head.substr(sp1 + 1, sp2 - sp1 - 1);
@@ -184,7 +182,7 @@ class Server {
     size_t clen = 0; std::string lower = head; for (auto& ch : lower) ch = tolower(ch);
     if (auto p = lower.find("content-length:"); p != std::string::npos) clen = strtoul(lower.c_str() + p + 15, nullptr, 10);
     if (clen > kMaxBody) return error(fd, 413, "the request body is larger than " + std::to_string(kMaxBody >> 20) + " MB");
-    while (body.size() < clen) { ssize_t n = recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; body.append(tmp, n); }
+    while (body.size() < clen) { ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; body.append(tmp, n); }
     net::set_timeout(fd, 900000);
 
     Headers hdr;   // names lower-cased, values as sent; ":peer" is where the connection came from

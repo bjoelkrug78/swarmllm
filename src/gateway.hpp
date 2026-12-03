@@ -4,16 +4,13 @@
 // request per connection, so the first line is the only one that matters. A gateway is meant to be the public address of the MODEL: /admin/ is refused
 // unless allowed (the dashboard and status stay reachable).
 #pragma once
-#include <poll.h>
 #include <strings.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
 
 #include <atomic>
 #include <functional>
 #include <string>
 #include <thread>
+#include "sock.hpp"
 #include "net.hpp"
 
 namespace swarm {
@@ -33,8 +30,8 @@ class Gateway {
     port_ = net::bound_port(ls);
     for (;;) {
       int c = accept(ls, nullptr, nullptr); if (c < 0) continue;
-      if (active_.load() >= 512) { static const char kBusy[] = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(c, kBusy, sizeof kBusy - 1); close(c); continue; }   // (a flood must not exhaust this node)
-      active_++; std::thread([this, c] { try { serve(c); } catch (...) {} close(c); active_--; }).detach();
+      if (active_.load() >= 512) { static const char kBusy[] = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(c, kBusy, sizeof kBusy - 1); sock::close(c); continue; }   // (a flood must not exhaust this node)
+      active_++; std::thread([this, c] { try { serve(c); } catch (...) {} sock::close(c); active_--; }).detach();
     }
   }
 
@@ -49,7 +46,7 @@ class Gateway {
   }
   static std::string local_addr(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; char ip[INET_ADDRSTRLEN] = ""; if (getsockname(fd, (sockaddr*)&a, &l) != 0) return ""; inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip); return std::string(ip) + ":" + std::to_string(ntohs(a.sin_port)); }
 
-  static bool send_all(int fd, const char* p, size_t n) { while (n) { ssize_t w = send(fd, p, n, MSG_NOSIGNAL); if (w <= 0) return false; p += w; n -= (size_t)w; } return true; }
+  static bool send_all(int fd, const char* p, size_t n) { while (n) { ssize_t w = sock::send(fd, p, n, sock::kNoSignal); if (w <= 0) return false; p += w; n -= (size_t)w; } return true; }
   static void reply(int fd, int code, const char* what, const std::string& body) {
     const std::string r = "HTTP/1.1 " + std::to_string(code) + " " + what + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     send_all(fd, r.data(), r.size());
@@ -58,7 +55,7 @@ class Gateway {
     net::set_timeout(c, 10000);
     std::string head; char buf[65536]; size_t hend = std::string::npos;
     // The WHOLE head is read before anything is forwarded (up to the blank line, as the leader's own parser does): what is added or removed below must apply to every header the leader will see.
-    while ((hend = head.find("\r\n\r\n")) == std::string::npos && head.size() < 16384) { ssize_t n = recv(c, buf, sizeof buf, 0); if (n <= 0) return; head.append(buf, (size_t)n); }
+    while ((hend = head.find("\r\n\r\n")) == std::string::npos && head.size() < 16384) { ssize_t n = sock::recv(c, buf, sizeof buf, 0); if (n <= 0) return; head.append(buf, (size_t)n); }
     if (hend == std::string::npos || hend > 16384) { reply(c, 431, "Request Header Fields Too Large", "{\"error\":\"the request head is too large\"}"); return; }
     const size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
     if (sp1 == std::string::npos || sp2 == std::string::npos) { reply(c, 400, "Bad Request", "{\"error\":\"not an HTTP request\"}"); return; }
@@ -83,18 +80,18 @@ class Gateway {
       if (sign_ && here) { const std::string v = sign_(local_addr(b)); if (!v.empty()) h.insert(nl + 1, "X-Swarm-Node: " + v + "\r\n"); }
       head = h + rest;
     }
-    if (!send_all(b, head.data(), head.size())) { close(b); return; }
+    if (!send_all(b, head.data(), head.size())) { sock::close(b); return; }
     pollfd p[2] = {{c, POLLIN, 0}, {b, POLLIN, 0}}; bool open[2] = {true, true};
     while (open[0] || open[1]) {
-      if (poll(p, 2, 600000) <= 0) break;
+      if (sock::poll(p, 2, 600000) <= 0) break;
       for (int i = 0; i < 2; i++) {
         if (!open[i] || !(p[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-        ssize_t n = recv(p[i].fd, buf, sizeof buf, 0);
-        if (n <= 0) { open[i] = false; p[i].fd = -1; shutdown(i == 0 ? b : c, SHUT_WR); }   // that side is done: tell the other
+        ssize_t n = sock::recv(p[i].fd, buf, sizeof buf, 0);
+        if (n <= 0) { open[i] = false; p[i].fd = -1; shutdown(i == 0 ? b : c, sock::kShutWr); }   // that side is done: tell the other
         else if (!send_all(i == 0 ? b : c, buf, (size_t)n)) { open[0] = open[1] = false; }
       }
     }
-    close(b);
+    sock::close(b);
   }
 };
 
