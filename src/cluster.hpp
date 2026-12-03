@@ -15,6 +15,11 @@
 #include "model.hpp"
 
 namespace swarm {
+#ifdef _WIN32
+inline long disk_allocated(const struct stat& st) { return (long)st.st_size; }   // (no st_blocks on Windows)
+#else
+inline long disk_allocated(const struct stat& st) { return (long)st.st_blocks * 512; }
+#endif
 
 class Cluster {
  public:
@@ -104,7 +109,7 @@ class Cluster {
       j.set("id", n->id).set("dir", n->dir).set("state", "online (local simulation)")
           .set("layer_lo", n->lo).set("layer_hi", n->hi).set("holds_embeddings", n->embed).set("holds_head", n->head)
           .set("tensors", n->names.size()).set("params", n->params)
-          .set("file_bytes", (long)st.st_size).set("disk_bytes_allocated", (long)st.st_blocks * 512)
+          .set("file_bytes", (long)st.st_size).set("disk_bytes_allocated", disk_allocated(st))
           .set("quota_bytes", n->quota).set("quota_unlimited", n->quota == 0)
           .set("quota_free_bytes", n->quota ? (long)n->quota - (long)st.st_size : -1L)
           .set("filesystem_free_bytes", fs_free);

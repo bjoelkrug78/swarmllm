@@ -19,6 +19,9 @@ struct Json {
   Json(int v) : t(Num), n(v) {}
   Json(long v) : t(Num), n((double)v) {}
   Json(unsigned long v) : t(Num), n((double)v) {}
+  Json(long long v) : t(Num), n((double)v) {}                 // (on Windows size_t is unsigned long long, int64_t long long: not the types of Linux)
+  Json(unsigned long long v) : t(Num), n((double)v) {}
+  Json(unsigned v) : t(Num), n((double)v) {}
   Json(double v) : t(Num), n(v) {}
   Json(const char* v) : t(Str), s(v) {}
   Json(std::string v) : t(Str), s(std::move(v)) {}
