@@ -1,7 +1,7 @@
 // LAN discovery. The leader announces itself on the local network every 2 seconds (UDP multicast, plus broadcast as a fallback), so a node or
 // a command-line tool finds the swarm without being told an address. The announcement only INTRODUCES; it carries no authority.
-//   SWARMLLM1 <swarm id> <name> <term> <control host> <control port> <http host> <http port>
-// SWARMLLM_BEACON_PORT changes the UDP port (tests, or two independent swarms on one network), SWARMLLM_BEACON=off disables it.
+//   SYNCZERO1 <swarm id> <name> <term> <control host> <control port> <http host> <http port>
+// SYNCZERO_BEACON_PORT changes the UDP port (tests, or two independent swarms on one network), SYNCZERO_BEACON=off disables it.
 #pragma once
 #include <unistd.h>
 
@@ -23,17 +23,17 @@ namespace swarm::beacon {
 // directory never joins a different swarm by mistake and a restarted master recognises its own leader.
 struct Info { std::string swarm_id, ctl_host, http_host; int ctl_port = 0, http_port = 0; unsigned long term = 0; };
 
-inline int port() { const char* e = getenv("SWARMLLM_BEACON_PORT"); return e && atoi(e) > 0 ? atoi(e) : 47099; }
-inline bool disabled() { const char* e = getenv("SWARMLLM_BEACON"); return e && std::string(e) == "off"; }
+inline int port() { const char* e = getenv("SYNCZERO_BEACON_PORT"); return e && atoi(e) > 0 ? atoi(e) : 47099; }
+inline bool disabled() { const char* e = getenv("SYNCZERO_BEACON"); return e && std::string(e) == "off"; }
 constexpr const char* kGroup = "239.255.42.99";
 
 inline std::string encode(const Info& i) {
-  std::ostringstream o; o << "SWARMLLM2 " << i.swarm_id << ' ' << i.term << ' ' << i.ctl_host << ' ' << i.ctl_port << ' ' << i.http_host << ' ' << i.http_port;
+  std::ostringstream o; o << "SYNCZERO2 " << i.swarm_id << ' ' << i.term << ' ' << i.ctl_host << ' ' << i.ctl_port << ' ' << i.http_host << ' ' << i.http_port;
   return o.str();
 }
 inline bool decode(const std::string& s, Info& i) {
   std::istringstream is(s); std::string magic;
-  return (is >> magic >> i.swarm_id >> i.term >> i.ctl_host >> i.ctl_port >> i.http_host >> i.http_port) && magic == "SWARMLLM2";
+  return (is >> magic >> i.swarm_id >> i.term >> i.ctl_host >> i.ctl_port >> i.http_host >> i.http_port) && magic == "SYNCZERO2";
 }
 
 // Sends `current()` every 2 s for as long as `keep_going()` is true. Meant to run in its own thread.

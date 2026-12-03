@@ -1,5 +1,5 @@
 // The swarm's standing-training INTENT (docs/DESIGN.md, "A living model that hibernates"): the options of the trainer that the swarm keeps running by itself.
-// The owner states it once (`swarmllm ctl train on --batch 8 --lr 3e-3 ...`), it becomes part of the swarm's replicated state, and from then on a node that holds the
+// The owner states it once (`synczero ctl train on --batch 8 --lr 3e-3 ...`), it becomes part of the swarm's replicated state, and from then on a node that holds the
 // owner's key runs the trainer whenever the swarm is awake - also after the whole swarm has been off. It is a list of trainer options, nothing else: it is checked here
 // (by the leader that stores it and by the node that runs it) so that the state can never make a node run anything but a standing training run.
 #pragma once

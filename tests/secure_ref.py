@@ -88,7 +88,7 @@ class Sym:
         self.mix_hash(ct); return ct
 
 
-def cert(seed, xpub): return ed.sign(seed, b"swarmllm-id-v2" + xpub)   # the identity vouches for the X25519 static key (once per process, not per handshake)
+def cert(seed, xpub): return ed.sign(seed, b"synczero-id-v2" + xpub)   # the identity vouches for the X25519 static key (once per process, not per handshake)
 
 
 def noise_xx_full(i_s, i_e, i_seed, r_s, r_e, r_seed):

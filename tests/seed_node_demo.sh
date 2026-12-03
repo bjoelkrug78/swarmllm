@@ -6,12 +6,12 @@
 #      publish, the copies are made, training goes on at the same step; the seed's copies are never the ones dropped
 #   3) hibernation from the seed alone: every node is stopped, ONE node - the seed - is started: it holds the whole model, so the swarm is awake at once (not "waking"), and training goes on by itself
 #   4) the model is one organism through all of it: the weights are IDENTICAL to one uninterrupted single-process run of the same number of steps
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47326}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_seed}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47326}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_seed}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; BATCH=8; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/corpus" "$D/nohome"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]warmllm (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]ynczero (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 fp() { $T sum "$1" | cut -d' ' -f1; }
 node() { $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
@@ -46,7 +46,7 @@ node 1 --new $DIMS --replication 2 --always-on; node 2; node 3
 for i in 1 2 3; do port $i > /dev/null; done
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$(port 1) health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$(port 1) health)" = green ] && ok "green with 3 nodes, replication 2" || { bad "not green"; exit 1; }
-export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
+export SYNCZERO_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
 [ "$(nshards 1)" = 5 ] && ok "the seed (node 1, --always-on) holds all 5 shards; node 2 holds $(nshards 2), node 3 holds $(nshards 3): every shard has its second copy on one of them" || bad "shards: seed $(nshards 1), node 2 $(nshards 2), node 3 $(nshards 3)"
 [ $(( $(nshards 2) + $(nshards 3) )) = 5 ] && ok "(together 5: no shard is on both of them, none is missing)" || bad "nodes 2 and 3 hold $(( $(nshards 2) + $(nshards 3) )) copies"
 OUT=$($T ctl $API1 status | grep '^ALWAYS-ON'); echo "$OUT" | grep -q "holds 5 of 5 shards: the whole model - this node alone can wake the swarm" && ok "ctl status: $(echo "$OUT" | cut -c1-120)" || bad "ALWAYS-ON line: '$OUT'"
@@ -70,7 +70,7 @@ S=$(step 1); wait_for 90 ge $((S + 60)) step 1 && ok "training goes on: step $(s
 
 echo; echo "== 3) hibernation: everybody is stopped, then only the seed is started"
 stop_node 1 && stop_node 2 && stop_node 4; sleep 1
-[ "$(pgrep -f "[s]warmllm (node|master|dtrain) .*$D" | wc -l)" = 0 ] && ok "nothing runs" || bad "processes left"
+[ "$(pgrep -f "[s]ynczero (node|master|dtrain) .*$D" | wc -l)" = 0 ] && ok "nothing runs" || bad "processes left"
 ALL=$(stored_steps); S1=${ALL##* }; ok "the newest stored step is $S1 ($ALL)"
 OUT=$($T ctl status --dir $D/n1 2>&1); echo "$OUT" | grep -q "the whole model: this node alone can wake the swarm" && ok "ctl status on the seed's machine: '$(echo "$OUT" | grep 'this node keeps' | sed 's/^ *//' | cut -c1-120)'" || bad "hibernation report of the seed: '$OUT'"
 if [ "$(nshards 2)" -lt 5 ]; then OUT=$($T ctl status --dir $D/n2 2>&1); echo "$OUT" | grep -q "the others are on other nodes" && ok "and on node 2's: only part of the model ($(nshards 2) of 5 shards)" || bad "hibernation report of node 2: '$OUT'"; fi
@@ -82,7 +82,7 @@ grep -q "steps $((S1 + 1))\.\." $D/n1/trainer.log && ok "from the stored step ($
 wait_for 90 ge $((S1 + 60)) step 1 || bad "step $(step 1)"
 
 echo; echo "== 4) one organism"
-$T ctl $API1 train off > /dev/null 2>&1; wait_for 90 eq off life 1 training; wait_for 60 eq 0 bash -c "pgrep -f '[s]warmllm dtrain .*$D' | wc -l"
+$T ctl $API1 train off > /dev/null 2>&1; wait_for 90 eq off life 1 training; wait_for 60 eq 0 bash -c "pgrep -f '[s]ynczero dtrain .*$D' | wc -l"
 ALL=$(stored_steps); S2=${ALL##* }; [ -n "$S2" ] && [ "$S2" -gt "$S1" ] && ok "the stored step is $S2" || { bad "stored steps '$ALL'"; S2=0; }
 for i in 1 2 3 4 5; do rm -rf $D/pulled; $T pull $D/pulled > /dev/null 2>&1 && break; sleep 2; done; G=$(fp $D/pulled); R=$(reference $S2)
 [ "$G" = "$R" ] && ok "the weights after $S2 steps - a node killed, a repair window, everything stopped, the seed alone - are IDENTICAL to one uninterrupted single-process run ($G)" || bad "weights differ: swarm $G, uninterrupted $R"

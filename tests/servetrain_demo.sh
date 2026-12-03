@@ -6,22 +6,22 @@
 #   1) three request streams run against the swarm for the whole training run
 #   2) the trainer is killed (kill -9) in the middle: the swarm keeps answering, falls back to the disk copies when the trainer stays silent, and a restarted
 #      trainer completes the run with weights identical to single-process training
-export SWARMLLM_BEACON=off PYTHONIOENCODING=utf-8
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_servetrain}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off PYTHONIOENCODING=utf-8
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_servetrain}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; STEPS=${STEPS:-200}; BATCH=4; SNAP=${SNAP:-25}; LR=1e-2; NTOK=48; NLONG=400; fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"; WP=(); MP=""; PIDS=""
-wipe_all() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+wipe_all() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 cleanup() { touch "$D/stop" 2>/dev/null; kill $MP ${WP[@]} $PIDS 2>/dev/null; wipe_all; }
 trap cleanup EXIT; wipe_all
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"
 PROMPTS=("The " "static void " "#include <" "static void ")   # the fourth is a LONG request (NLONG tokens): it runs across several snapshots
 fp() { $T sum "$1" | cut -d' ' -f1; }
-worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:7000 --threads 2 > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
+worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
 start_cluster() {   # start_cluster NAME [ENV=VALUE]
   kill $MP ${WP[@]} 2>/dev/null; sleep 1.2; wipe_all
-  $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-  env $2 $T master --dir $D/$1/master --port 7000 --http 7080 > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
+  $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+  env $2 $T master --dir $D/$1/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
   for i in 1 2 3 4; do worker $1 $i; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1
 }
@@ -31,7 +31,7 @@ steps_logged() { grep -c '^step .* loss' "$1" 2>/dev/null; }
 text() { python3 -I -c 'import sys,json; d=json.load(sys.stdin); sys.stdout.write(d["content"][0]["text"] if "content" in d else "ERROR "+str(d))'; }
 ask() { curl -s -m 120 localhost:$1/v1/messages -d "{\"max_tokens\":${3:-$NTOK},\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"$2\"}]}" | text; }
 # one request, one line: time, prompt number, HTTP status, the response (JSON has no raw tabs or newlines)
-askj() { local out code n=$NTOK t0; [ $1 = 3 ] && n=$NLONG; t0=$(date +%s.%N); out=$(curl -s -m 120 -w '\n%{http_code}' localhost:7080/v1/messages -d "{\"max_tokens\":$n,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"${PROMPTS[$1]}\"}]}"); code=${out##*$'\n'}
+askj() { local out code n=$NTOK t0; [ $1 = 3 ] && n=$NLONG; t0=$(date +%s.%N); out=$(curl -s -m 120 -w '\n%{http_code}' localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d "{\"max_tokens\":$n,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"${PROMPTS[$1]}\"}]}"); code=${out##*$'\n'}
   printf '%s\t%s\t%s\t%s\t%s\n' "$t0" "$(date +%s.%N)" "$1" "$code" "${out%$'\n'*}"; }
 streams() {   # streams TAG: three request loops (one per prompt) until $D/stop exists
   rm -f "$D/stop"; SP=()
@@ -59,7 +59,7 @@ PY
 
 echo; echo "== 1) three request streams while the swarm trains $STEPS steps (snapshot every $SNAP)"
 start_cluster a || exit 1
-[ "$(ask 7080 "${PROMPTS[1]}")" = "$(cat $D/ref.0.1.txt)" ] && ok "before training the swarm answers like the initial single-process model" || bad "the untrained swarm does not answer like the initial model"
+[ "$(ask ${SYNCZERO_HTTP_PORT:-7080} "${PROMPTS[1]}")" = "$(cat $D/ref.0.1.txt)" ] && ok "before training the swarm answers like the initial single-process model" || bad "the untrained swarm does not answer like the initial model"
 streams a; sleep 1
 DT > $D/a1.out 2>&1; RC=$?
 sleep 1; stop_streams
@@ -73,11 +73,11 @@ grep -q '"mode":"training"' $D/a.modes.log && ok "it served in training mode whi
 G=$(pulled a); R=$(fp $D/ref$STEPS); [ "$G" = "$R" ] && ok "training result with all that serving: weights IDENTICAL to single-process training ($G)" || bad "weights differ ($G vs $R)"
 S=$(curl -s http://$M/status | python3 -I -c 'import sys,json; d=json.load(sys.stdin)["serving"]; print(d["mode"], d["version"])')
 [ "$S" = "live $STEPS" ] && ok "afterwards the swarm serves the final model live (version $STEPS)" || bad "after training the swarm serves: $S"
-for p in 0 1 2; do [ "$(ask 7080 "${PROMPTS[$p]}")" = "$(cat $D/ref.$STEPS.$p.txt)" ] || bad "answer $p after training differs from the single-process model"; done
+for p in 0 1 2; do [ "$(ask ${SYNCZERO_HTTP_PORT:-7080} "${PROMPTS[$p]}")" = "$(cat $D/ref.$STEPS.$p.txt)" ] || bad "answer $p after training differs from the single-process model"; done
 left=$(ls $D/a/w0*/shards/*.meta 2>/dev/null | wc -l); [ $left = 0 ] && ok "the snapshot sets were cleaned up" || bad "$left snapshot sets are left on disk"
 
 echo; echo "== 2) the trainer is killed in the middle; the swarm keeps serving; a restarted trainer completes the run"
-start_cluster b SWARMLLM_TRAINER_SILENCE_S=4 || exit 1
+start_cluster b SYNCZERO_TRAINER_SILENCE_S=4 || exit 1
 streams b; sleep 1
 ( exec $T dtrain --master $M --data $D/corpus.txt --steps $STEPS --batch $BATCH --lr $LR --log-every 1 --snapshot-every $SNAP ) > $D/b1.out 2>&1 & TP=$!
 until [ "$(steps_logged $D/b1.out)" -ge $((STEPS * 55 / 100)) ] 2>/dev/null || ! kill -0 $TP 2>/dev/null; do sleep 0.05; done; kill -9 $TP 2>/dev/null; wait $TP 2>/dev/null

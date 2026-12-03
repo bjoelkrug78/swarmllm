@@ -10,13 +10,13 @@
 #   3) waking: ONE node that is not the owner's wakes the swarm alone - but it does not hold every shard, so the swarm is "waking", not awake; when the owner's node comes back too the
 #      model is whole, it answers at once, and training goes on by itself from the stored step (the intent was in the swarm's state, nobody said it again)
 #   4) the organism: the weights after stop -> hibernate -> wake -> go on are IDENTICAL, bit for bit, to those of one uninterrupted single-process run of the same number of steps
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47322}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_hibernation}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47322}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_hibernation}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; BATCH=8;   # (the default batch of a standing run)
  fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/corpus" "$D/nohome"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]warmllm (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]ynczero (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 fp() { $T sum "$1" | cut -d' ' -f1; }
 node() { $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
@@ -25,8 +25,8 @@ jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/d
 status() { curl -s -m 5 http://127.0.0.1:$(cat $D/n$1/api.port)/status; }   # status N: the swarm, seen through node N
 life() { status $1 | jget "d['life']['$2']"; }
 step() { status $1 | jget "d['training']['step']"; }
-trainers() { pgrep -f "[s]warmllm dtrain .*$D" | wc -l; }
-running() { pgrep -f "[s]warmllm (node|master|dtrain) .*$D" | wc -l; }
+trainers() { pgrep -f "[s]ynczero dtrain .*$D" | wc -l; }
+running() { pgrep -f "[s]ynczero (node|master|dtrain) .*$D" | wc -l; }
 stop_node() {   # a clean stop (SIGTERM) and wait for the process to be gone
   kill ${NP[$1]} 2>/dev/null; for i in $(seq 1 240); do kill -0 ${NP[$1]} 2>/dev/null || return 0; sleep 0.5; done; return 1
 }
@@ -58,7 +58,7 @@ node 1 --new $DIMS --replication 2; node 2; node 3
 for i in 1 2 3; do port $i > /dev/null; done
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$(port 1) health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$(port 1) health)" = green ] && ok "green with 3 nodes" || { bad "not green"; exit 1; }
-export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1); LEADER=$(status 1 | jget 'd["master"]["address"]')
+export SYNCZERO_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1); LEADER=$(status 1 | jget 'd["master"]["address"]')
 OUT=$($T ctl $API1 status | grep '^LIFE'); echo "$OUT" | grep -q "awake | the swarm trains by itself: waiting - the swarm holds no corpus yet" && ok "$OUT" || bad "LIFE line before the corpus: '$OUT'"
 OUT=$($T ctl $API1 train on --steps 5 2>&1); RC=$?; [ $RC != 0 ] && echo "$OUT" | grep -q "not an option of a standing run" && ok "options that do not belong to a standing run are refused: '$(echo "$OUT" | head -1 | cut -c1-110)'" || bad "ctl train on --steps 5: rc $RC '$OUT'"
 C=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://$LEADER/admin/intent -d '{"on":false,"args":""}'); [ "$C" = 401 ] && ok "switching it off is the owner's to do: HTTP $C without the owner's signature" || bad "unsigned intent: HTTP $C"
@@ -85,7 +85,7 @@ BEFORE_STEP=$(step 1)
 stop_node 1 && ok "node 1 stopped" || bad "node 1 did not stop within 120 s"
 grep -q "the trainer ends with a final snapshot first" $D/n1.log && ok "it ended its trainer first: $(grep -m1 'stopped on request' $D/n1/trainer.log | cut -c1-70)" || bad "the node did not stop its trainer first: $(tail -2 $D/n1.log | tr '\n' ' ')"
 stop_node 2; stop_node 3; sleep 1
-[ "$(running)" = 0 ] && ok "nothing is left running: every node and the trainer are gone" || bad "processes left: $(pgrep -af "[s]warmllm (node|master|dtrain) .*$D" | cut -c1-100 | tr '\n' '|')"
+[ "$(running)" = 0 ] && ok "nothing is left running: every node and the trainer are gone" || bad "processes left: $(pgrep -af "[s]ynczero (node|master|dtrain) .*$D" | cut -c1-100 | tr '\n' '|')"
 [ "$(trainers)" = 0 ] || bad "a trainer outlived its node"
 STEPS=$(stored_steps); S1=$STEPS; case "$S1" in *" "*|"") bad "the stored optimizer steps differ or are missing: '$STEPS'"; S1=0;; *) ok "the model is on the disks at ONE optimizer step: $S1 (it was at $BEFORE_STEP when the stop began)";; esac
 OUT=$($T ctl status --dir $D/n2 2>&1); echo "$OUT" | grep -q "^HIBERNATING" && echo "$OUT" | grep -q "optimizer step $S1" && echo "$OUT" | grep -q "the swarm trains by itself" && ok "ctl status on a machine that keeps the model, with nothing awake:" || bad "ctl status while hibernating: '$OUT'"

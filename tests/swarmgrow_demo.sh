@@ -2,11 +2,11 @@
 # Growing a RUNNING swarm: train 10 steps, `ctl grow` (2 new blocks on top, MLP 256 -> 384), then check that (1) the grown swarm answers EXACTLY like before,
 # (2) every shard has its replicas again (the reconciler repaired the ones that were left behind), (3) training continues and ends with weights bit-identical
 # to the same operations done on a single machine: train 10 steps, grow model + checkpoint, train on.
-export SWARMLLM_BEACON=off
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_swarmgrow}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_swarmgrow}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; COMMON="--batch 4 --lr 3e-3 --log-every 1"; fail=0; PIDS=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
-wipe_ram() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $PIDS 2>/dev/null; wipe_ram' EXIT
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
 green() { for i in $(seq 1 ${1:-60}); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1; }
@@ -20,9 +20,9 @@ $T train $D/refbig --data $D/corpus.txt --steps 15 $COMMON --ckpt $D/ckbig --ckp
 REF=$(fp $D/refbig); echo "  single-machine result: $REF"
 
 echo; echo "== the swarm (4 workers, R=2)"
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-$T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
-for i in 1 2 3 4; do $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 2 > $D/w0$i.log 2>&1 & PIDS="$PIDS $!"; done
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T master --dir $D/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
+for i in 1 2 3 4; do $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 > $D/w0$i.log 2>&1 & PIDS="$PIDS $!"; done
 green 40 || { bad "cluster not green"; exit 1; }
 $T dtrain --master $M --data $D/corpus.txt --steps 15 --stop-after 10 $COMMON > $D/s1.log 2>&1 || bad "first training run failed"
 A1=$(ask); [ -n "$A1" ] && ok "answer before growth: '$(echo "$A1" | tr -c '[:print:]' '.' | cut -c1-40)'" || bad "no answer"

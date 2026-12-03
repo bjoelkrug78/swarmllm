@@ -16,8 +16,8 @@
 #include <vector>
 #include "model.hpp"
 
-#ifndef SWARMLLM_VERSION
-#define SWARMLLM_VERSION "dev"
+#ifndef SYNCZERO_VERSION
+#define SYNCZERO_VERSION "dev"
 #endif
 
 namespace swarm {
@@ -51,10 +51,10 @@ inline uint64_t numerics_fingerprint() {
   return h;
 }
 
-// "portable-1" for a build that computes the reference arithmetic, "portable-1!<hash>" for one that does not. (Computed once; SWARMLLM_NUMERICS_CLASS pretends, for tests.)
+// "portable-1" for a build that computes the reference arithmetic, "portable-1!<hash>" for one that does not. (Computed once; SYNCZERO_NUMERICS_CLASS pretends, for tests.)
 inline const std::string& numerics_class() {
   static const std::string c = [] {
-    if (const char* e = getenv("SWARMLLM_NUMERICS_CLASS")) if (*e) return std::string(e);
+    if (const char* e = getenv("SYNCZERO_NUMERICS_CLASS")) if (*e) return std::string(e);
     const uint64_t fp = numerics_fingerprint();
     if (fp == kNumericsFingerprint) return std::string(kNumericsVersion);
     char b[32]; snprintf(b, sizeof b, "%016llx", (unsigned long long)fp); return std::string(kNumericsVersion) + "!" + b;
@@ -63,7 +63,7 @@ inline const std::string& numerics_class() {
 }
 inline bool numerics_verified() { return numerics_class().find('!') == std::string::npos; }
 
-// What this build is made of (for `swarmllm version`; it does not matter for the arithmetic).
+// What this build is made of (for `synczero version`; it does not matter for the arithmetic).
 inline std::string numerics_build() {
   std::string c;
 #if defined(__clang__)

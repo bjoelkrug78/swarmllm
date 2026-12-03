@@ -77,7 +77,7 @@ def train(text, vocab_size, min_count=2):
 
 
 def serialize(merges):
-    return "swarmllm-bpe 1\n%d\n" % len(merges) + "".join("%d %d\n" % m for m in merges)
+    return "synczero-bpe 1\n%d\n" % len(merges) + "".join("%d %d\n" % m for m in merges)
 
 
 def encode(merges, text):

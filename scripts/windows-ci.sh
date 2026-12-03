@@ -11,18 +11,18 @@ for t in test_fmath test_basic test_model test_kernels test_growth test_crypto t
 done
 
 echo "=== the whole program: tools/main.cpp"
-clang++ $FLAGS tools/main.cpp -o out/swarmllm.exe $LIBS -static > out/main.log 2>&1; echo "main.cpp exit $?"
+clang++ $FLAGS tools/main.cpp -o out/synczero.exe $LIBS -static > out/main.log 2>&1; echo "main.cpp exit $?"
 grep -E "error|fatal" out/main.log | sed 's#^.*src/##' | cut -c1-175 | head -30 > out/main_errors.txt; cat out/main_errors.txt
 echo "errors: $(grep -c -E 'error|fatal' out/main.log)"
 
-if [ -f out/swarmllm.exe ]; then
-EXE=./out/swarmllm.exe
+if [ -f out/synczero.exe ]; then
+EXE=./out/synczero.exe
 echo ">> version: $($EXE version 2>&1 | tr '\n' ' ' | cut -c1-170)"
 seq 1 3000 > out/check.txt
 $EXE init out/m --nodes 1 --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --seed 3 > out/init.log 2>&1; echo ">> init rc=$?"
 $EXE train out/m --data out/check.txt --steps 25 --batch 4 --lr 3e-3 --log-every 100000 > out/train.log 2>&1; echo ">> train rc=$? $(tail -3 out/train.log | head -1)"
 echo ">> weights: $($EXE sum out/m 2>&1 | cut -c1-40)    (Linux: 788b776f9048268f)"
-export SWARMLLM_BEACON_PORT=47777
+export SYNCZERO_BEACON_PORT=47777
 $EXE node --dir out/n1 --disk 1G --ram 256M --threads 2 --new --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --replication 1 > out/n1.log 2>&1 &
 for i in $(seq 1 30); do sleep 2; [ -s out/n1/api.port ] && break; done; API=127.0.0.1:$(cat out/n1/api.port 2>/dev/null)
 for i in $(seq 1 30); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
@@ -30,15 +30,15 @@ echo ">> node: health '$($EXE ctl $API health 2>&1 | head -1)' after about $((i*
 $EXE ctl $API status 2>&1 | head -5 | cut -c1-150 | sed 's/^/>> /'
 echo ">> ask: $($EXE ask "The swarm " --max-tokens 8 --node $API 2>&1 | head -c 90 | tr '\n' ' ')"
 echo ">> node log:"; tail -14 out/n1.log | cut -c1-170 | sed 's/^/>>   /'
-taskkill //F //IM swarmllm.exe > /dev/null 2>&1
+taskkill //F //IM synczero.exe > /dev/null 2>&1
 fi
 
 echo "=== two nodes: data, training, kill, wake"
-EXE=./out/swarmllm.exe; export SWARMLLM_BEACON_PORT=47778; rm -rf out/t1 out/t2
+EXE=./out/synczero.exe; export SYNCZERO_BEACON_PORT=47778; rm -rf out/t1 out/t2
 node() { $EXE node --dir out/t$1 --disk 1G --ram 256M --threads 2 "${@:2}" > out/t$1.log 2>&1 & }
 node 1 --new --d 64 --heads 4 --layers 3 --ctx 32 --ff 256 --replication 2; sleep 6; node 2
 for i in $(seq 1 45); do sleep 2; [ -s out/t1/api.port ] && [ -s out/t2/api.port ] && break; done
-API=127.0.0.1:$(cat out/t1/api.port); export SWARMLLM_OWNER_KEY=out/t1/owner.key
+API=127.0.0.1:$(cat out/t1/api.port); export SYNCZERO_OWNER_KEY=out/t1/owner.key
 for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
 echo ">> two nodes: health $($EXE ctl $API health 2>&1 | head -1) after about $((i*2)) s"
 okg=0; okd=0; for i in $(seq 1 60); do [ "$($EXE ctl $API health 2>/dev/null)" = green ] && okg=$((okg+1)); [ "$($EXE ctl 127.0.0.1:7080 health 2>/dev/null)" = green ] && okd=$((okd+1)); done
@@ -58,7 +58,7 @@ echo ">> training: $st"; S1=$n
   echo "--- slow file operations:"; grep -h "slow" out/t1.log out/t2.log | head -14 | cut -c1-200
   echo "--- trainer.log (first lines):"; head -16 out/t1/trainer.log 2>/dev/null | cut -c1-210
   echo "--- t1.log (last lines):"; tail -8 out/t1.log | cut -c1-200; echo "--- t2.log (last lines):"; tail -8 out/t2.log | cut -c1-200; } > out/diag.txt 2>&1
-taskkill //F //IM swarmllm.exe > /dev/null 2>&1; sleep 4
+taskkill //F //IM synczero.exe > /dev/null 2>&1; sleep 4
 node 1; sleep 6; node 2
 for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
 life=""; for i in $(seq 1 60); do sleep 2; life=$($EXE ctl $API status 2>/dev/null | grep '^LIFE'); case "$life" in *"running at step"*) break;; esac; done
@@ -66,7 +66,7 @@ echo ">> after a kill and a restart, in about $((i*2)) s: health $($EXE ctl $API
 echo ">> trainer log (node 1): $(tail -3 out/t1/trainer.log 2>/dev/null | tr '\n' '|' | cut -c1-230)"
 echo ">> messages with error/cannot/failed in the logs: $(cat out/t1.log out/t2.log | grep -ciE 'error|cannot|failed|exception')"
 cat out/t1.log out/t2.log | grep -iE "error|cannot|failed|exception" | head -5 | cut -c1-170 | sed 's/^/>>   /'
-taskkill //F //IM swarmllm.exe > /dev/null 2>&1
+taskkill //F //IM synczero.exe > /dev/null 2>&1
 
 echo "=== self-update: scripts/windows-update-test.sh"
 bash scripts/windows-update-test.sh > out/update.log 2>&1; echo ">> update test rc=$?"; grep '^>>' out/update.log

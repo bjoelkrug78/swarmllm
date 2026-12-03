@@ -6,12 +6,12 @@
 #      chaining (the trainer fetches them), and with the text in a file on the trainer's machine
 #   3) the API speaks text: `ask` at temperature 0 gives the same words as `sample` on the pulled model, and a stop at the end-of-text token ends a story
 #   4) a model with another tokenizer is refused by `push`; a backup carries the tokenizer, and a restore into a swarm that has none is refused
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47335}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_tokens}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47335}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_tokens}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32 --ff 256"; STEPS=40; BATCH=8; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/corpus" "$D/other" "$D/drive"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]warmllm (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]ynczero (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 fp() { $T sum "$1" | cut -d' ' -f1; }
 node() { $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
@@ -33,7 +33,7 @@ $T train $D/ref --data $D/corpus --steps $STEPS --batch $BATCH --lr 3e-3 --log-e
 echo; echo "== 1) a swarm of a tokenizer"
 node 1 --new $DIMS --replication 2 --tokenizer $D/tok.bpe; node 2; for i in 1 2; do port $i > /dev/null; done
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$(port 1) health 2>/dev/null)" = green ] && break; sleep 1; done
-export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
+export SYNCZERO_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
 [ "$($T ctl $API1 health)" = green ] && ok "green with 2 nodes" || { bad "not green"; exit 1; }
 node 3; port 3 > /dev/null; for i in $(seq 1 60); do [ -s $D/n3/master-state/tokenizer.bpe ] && break; sleep 1; done
 cmp -s $D/n3/master-state/tokenizer.bpe $D/tok.bpe && ok "a node that joined later got the tokenizer from the leader (its master-state/tokenizer.bpe is the swarm's file)" || bad "node 3 has no tokenizer: $(ls $D/n3/master-state 2>&1 | tr '\n' ' ')"
@@ -61,7 +61,7 @@ J=$(curl -s -m 20 http://$API1/v1/completions -d '{"prompt":"Once upon a time","
 echo; echo "== 4) the tokenizer is the model's"
 $T init $D/refB --nodes 1 $DIMS --tokenizer $D/tok_other.bpe --seed 1 > /dev/null; OUT=$($T push $D/refB --master $API1 2>&1); RC=$?
 [ $RC != 0 ] && echo "$OUT" | grep -q "tokenizer" && ok "a model with another tokenizer is refused: '$(echo "$OUT" | grep -i tokenizer | head -1 | cut -c1-120)'" || bad "push of another tokenizer: rc $RC $(echo "$OUT" | tail -2 | tr '\n' ' ')"
-OUT=$($T backup $D/drive 2>&1); RC=$?; [ $RC = 0 ] && ls $D/drive/swarmllm-backup/meta/tokenizer.bpe > /dev/null 2>&1 && cmp -s $D/drive/swarmllm-backup/meta/tokenizer.bpe $D/tok.bpe && ok "a backup carries the tokenizer (meta/tokenizer.bpe)" || bad "backup: rc $RC $(echo "$OUT" | tail -2 | tr '\n' ' ')"
+OUT=$($T backup $D/drive 2>&1); RC=$?; [ $RC = 0 ] && ls $D/drive/synczero-backup/meta/tokenizer.bpe > /dev/null 2>&1 && cmp -s $D/drive/synczero-backup/meta/tokenizer.bpe $D/tok.bpe && ok "a backup carries the tokenizer (meta/tokenizer.bpe)" || bad "backup: rc $RC $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 OUT=$($T restore $D/drive 2>&1); RC=$?; [ $RC = 0 ] && ok "restore into the swarm that has the same tokenizer works" || bad "restore: rc $RC $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 [ "$(pulled)" = "$REF" ] && ok "and the restored model is the one that was backed up (the trained weights $REF)" || bad "after the restore: $(pulled)"
 [ $fail = 0 ] && echo "PASS: a swarm trains and answers in tokens, and it is the same model as on one machine" || { echo "FAIL"; exit 1; }

@@ -24,7 +24,7 @@ int main() {
     bad[5] ^= 1; bad[40] ^= 1; CHECK(!ed25519_verify(pk, msg.data(), msg.size(), bad));                              // a changed S
     std::string other = std::string((const char*)msg.data(), msg.size()) + "x"; CHECK(!ed25519_verify(pk, (const uint8_t*)other.data(), other.size(), sig));   // another message
   }
-  { KeyPair a = KeyPair::generate(), b = KeyPair::generate(); const std::string m = "swarmllm test message"; const std::string s = a.sign_hex(m);
+  { KeyPair a = KeyPair::generate(), b = KeyPair::generate(); const std::string m = "synczero test message"; const std::string s = a.sign_hex(m);
     CHECK(verify_hex(a.pk_hex(), m, s)); CHECK(!verify_hex(b.pk_hex(), m, s)); CHECK(!verify_hex(a.pk_hex(), m + "!", s)); CHECK(!verify_hex("zz", m, s)); CHECK(!verify_hex(a.pk_hex(), m, s.substr(2))); }
   { KeyPair a = KeyPair::generate(); const std::string m = "timing"; auto t0 = std::chrono::steady_clock::now(); std::string s; for (int i = 0; i < 20; i++) s = a.sign_hex(m);
     auto t1 = std::chrono::steady_clock::now(); bool ok = true; for (int i = 0; i < 20; i++) ok &= verify_hex(a.pk_hex(), m, s); auto t2 = std::chrono::steady_clock::now();

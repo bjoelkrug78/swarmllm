@@ -1,19 +1,19 @@
 #!/bin/bash
 # Distributed training must equal single-process training bit for bit - also when a worker dies in the middle of it, and when the
 # trainer itself is killed and restarted. Same model, same data, same seed: compare the loss curves and a fingerprint of all weights.
-export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_dtrain}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_dtrain}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; STEPS=${STEPS:-200}; BATCH=4; CPIDS=""; PIDS=""
-wipe_ram() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }   # RAM state of workers this demo killed
+wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }   # RAM state of workers this demo killed
 rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $CPIDS $PIDS $(jobs -p) 2>/dev/null; wipe_ram' EXIT
 cat $HERE/src/*.hpp > $D/corpus.txt
 fp() { $T sum $1 | cut -d' ' -f1; }
 cols() { awk '{print $2, $4, $6, $8}' "$1"; }    # step loss gnorm lr
 start_cluster() {  # name
   kill $CPIDS 2>/dev/null; sleep 1.2; CPIDS=""
-  $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-  $T master --dir $D/$1/master --port 7000 --http 7080 > $D/$1.master.log 2>&1 & CPIDS="$CPIDS $!"; sleep 0.4
-  for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$1/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 2 > $D/$1.w0$i.log 2>&1 & CPIDS="$CPIDS $!"; eval "PID_w0$i=$!"; done
+  $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+  $T master --dir $D/$1/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/$1.master.log 2>&1 & CPIDS="$CPIDS $!"; sleep 0.4
+  for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$1/w0$i --port $((7100+i)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 > $D/$1.w0$i.log 2>&1 & CPIDS="$CPIDS $!"; eval "PID_w0$i=$!"; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1
 }
 DT() { $T dtrain --master $M --data $D/corpus.txt --steps $STEPS --batch $BATCH --lr 3e-3 --log-every 1 "$@"; }
@@ -46,7 +46,7 @@ PY
 $T ctl $M status | grep -E "^cluster" | cut -c1-70
 $T serve $D/ref --port 18081 > $D/ref.serve.log 2>&1 & PIDS="$PIDS $!"; sleep 1
 ask() { curl -s -m 30 localhost:$1/v1/messages -d "{\"max_tokens\":120,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"$2\"}]}" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["content"][0]["text"] if "content" in d else "ERROR "+str(d))'; }
-ok=0; for p in "The " "static void " "#include <"; do [ "$(ask 7080 "$p")" = "$(ask 18081 "$p")" ] && ok=$((ok+1)); done; echo "  the trained cluster answers like the trained single-process model: $ok/3 identical (model back in service)"
+ok=0; for p in "The " "static void " "#include <"; do [ "$(ask ${SYNCZERO_HTTP_PORT:-7080} "$p")" = "$(ask 18081 "$p")" ] && ok=$((ok+1)); done; echo "  the trained cluster answers like the trained single-process model: $ok/3 identical (model back in service)"
 
 echo; echo "== B) a worker is killed (kill -9) in the middle of training"
 start_cluster b || exit 1

@@ -7,7 +7,7 @@
 HERE=$(cd "$(dirname "$0")/.." && pwd); D=${D:-/tmp/swarm_portable}
 CLANG=${CLANG:-clang++}; GCC=${GCC:-/opt/rh/gcc-toolset-14/root/usr/bin/g++}; [ -x "$GCC" ] || GCC=$(command -v g++)
 command -v "$CLANG" > /dev/null || { echo "needs clang++ (CLANG=...)"; exit 1; }
-FLAGS="-std=c++20 -O3 -fno-fast-math -ffp-contract=off -fno-math-errno -fno-trapping-math -I$HERE/src -pthread -DSWARMLLM_VERSION=\"portable-test\""
+FLAGS="-std=c++20 -O3 -fno-fast-math -ffp-contract=off -fno-math-errno -fno-trapping-math -I$HERE/src -pthread -DSYNCZERO_VERSION=\"portable-test\""
 fail=0; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 [ "$REUSE" = 1 ] || rm -rf "$D"; mkdir -p "$D/bin"; cd "$D"
 declare -A CMD=(

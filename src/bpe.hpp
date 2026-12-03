@@ -89,10 +89,10 @@ struct Tokenizer {
   std::string decode(const std::vector<int>& ids) const { std::string s; for (int id : ids) if (id >= 0 && id < (int)bytes_of.size()) s += bytes_of[id]; return s; }
   std::string token_bytes(int id) const { return id >= 0 && id < (int)bytes_of.size() ? bytes_of[id] : std::string(); }
 
-  // The file: a line "swarmllm-bpe 1", a line with the number of merges, then one line per merge "first second". Plain text, so it can be read and diffed.
-  std::string serialize() const { std::ostringstream o; o << "swarmllm-bpe 1\n" << merges.size() << "\n"; for (auto& m : merges) o << m.first << ' ' << m.second << "\n"; return o.str(); }
+  // The file: a line "synczero-bpe 1", a line with the number of merges, then one line per merge "first second". Plain text, so it can be read and diffed.
+  std::string serialize() const { std::ostringstream o; o << "synczero-bpe 1\n" << merges.size() << "\n"; for (auto& m : merges) o << m.first << ' ' << m.second << "\n"; return o.str(); }
   static bool parse(const std::string& s, Tokenizer& t) {
-    std::istringstream in(s); std::string magic; int ver = 0; size_t n = 0; if (!(in >> magic >> ver >> n) || magic != "swarmllm-bpe" || ver != 1 || n > (1u << 20)) return false;
+    std::istringstream in(s); std::string magic; int ver = 0; size_t n = 0; if (!(in >> magic >> ver >> n) || magic != "synczero-bpe" || ver != 1 || n > (1u << 20)) return false;
     t = Tokenizer(); for (size_t i = 0; i < n; i++) { int a, b; if (!(in >> a >> b) || a < 0 || b < 0 || a >= 256 + (int)i || b >= 256 + (int)i) return false; t.merges.push_back({a, b}); }
     t.rebuild(); return true;
   }

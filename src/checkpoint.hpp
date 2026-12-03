@@ -46,7 +46,7 @@ inline std::string ckpt_save(const std::string& path, Model& m, int step) {
 inline int ckpt_load(const std::string& path, Model& m) {
   FILE* f = fopen(path.c_str(), "rb"); if (!f) return -1;
   std::vector<char> b; { char buf[1 << 16]; size_t r; while ((r = fread(buf, 1, sizeof buf, f)) > 0) b.insert(b.end(), buf, buf + r); } fclose(f);
-  if (b.size() < 28 || memcmp(b.data(), "SWCKPT01", 8) != 0) throw std::runtime_error("checkpoint " + path + " is not a swarmllm checkpoint");
+  if (b.size() < 28 || memcmp(b.data(), "SWCKPT01", 8) != 0) throw std::runtime_error("checkpoint " + path + " is not a synczero checkpoint");
   uint64_t want; memcpy(&want, &b[b.size() - 8], 8);
   if (fnv_update(1469598103934665603ull, b.data(), b.size() - 8) != want) throw std::runtime_error("checkpoint " + path + " is damaged (checksum)");
   size_t o = 8; auto need = [&](size_t n) { if (o + n > b.size() - 8) throw std::runtime_error("checkpoint " + path + " is truncated"); };

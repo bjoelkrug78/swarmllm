@@ -43,7 +43,7 @@ int main() {
   { bpe::Tokenizer t = bpe::train("aaaa aaaa aaaa aaaa", 262); CHECK(t.merges.size() >= 2 && t.merges[0] == std::make_pair((int)'a', (int)'a')); CHECK(t.decode(t.encode("aaaa")) == "aaaa"); CHECK(t.encode("aaaa").size() <= 2); }
   // ---- the file
   bpe::Tokenizer c; CHECK(bpe::Tokenizer::parse(a.serialize(), c)); CHECK(c.serialize() == a.serialize() && c.hash() == a.hash() && c.encode(text) == ids);
-  CHECK(!bpe::Tokenizer::parse("nonsense", c)); CHECK(!bpe::Tokenizer::parse("swarmllm-bpe 1\n2\n0 1\n300 0\n", c));   // a merge may only use tokens that exist
+  CHECK(!bpe::Tokenizer::parse("nonsense", c)); CHECK(!bpe::Tokenizer::parse("synczero-bpe 1\n2\n0 1\n300 0\n", c));   // a merge may only use tokens that exist
   // ---- training windows: from a span of bytes, exactly the tokens of the whole corpus from where the window begins
   {
     std::mt19937_64 gw(11); std::vector<std::string> words; for (int i = 0; i < 400; i++) { std::string w; for (int k = 1 + gw() % 7; k > 0; k--) w += (char)('a' + gw() % 26); words.push_back(w); }

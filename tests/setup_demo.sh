@@ -1,15 +1,15 @@
 #!/bin/bash
-# `swarmllm` with no arguments is a node (src: interactive_setup in tools/main.cpp): the program explains what a node is, asks what this machine may give - disk, memory, CPU threads: always
-# explicit - finds the swarm on the network (or asks where it is, or offers to create one), saves the answers and starts the node; next time `swarmllm` alone starts the same node without asking.
+# `synczero` with no arguments is a node (src: interactive_setup in tools/main.cpp): the program explains what a node is, asks what this machine may give - disk, memory, CPU threads: always
+# explicit - finds the swarm on the network (or asks where it is, or offers to create one), saves the answers and starts the node; next time `synczero` alone starts the same node without asking.
 # Checked, with the answers piped in (a person types them): 1) a first computer creates the swarm: bad answers are asked again, the node starts with exactly what was said, the settings are saved
-# (and the line that would start the same node is printed); 2) a second computer finds the swarm and joins it; 3) after a stop, `swarmllm` alone starts the first node again from the saved settings,
+# (and the line that would start the same node is printed); 2) a second computer finds the swarm and joins it; 3) after a stop, `synczero` alone starts the first node again from the saved settings,
 # without a question; 4) with no settings and no terminal it does not hang: it says what to do.
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47328}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_setup}; fail=0
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47328}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_setup}; fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/home1" "$D/home2" "$D/home3"
 PIDS=""
-cleanup() { kill $PIDS 2>/dev/null; for p in $(ps -eo pid,args | grep -E "swarmllm.*$D" | grep -v grep | awk '{print $1}'); do kill $p 2>/dev/null; done; sleep 1; pkill -9 -f "[s]warmllm (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill $PIDS 2>/dev/null; for p in $(ps -eo pid,args | grep -E "synczero.*$D" | grep -v grep | awk '{print $1}'); do kill $p 2>/dev/null; done; sleep 1; pkill -9 -f "[s]ynczero (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 status() { curl -s -m 5 http://127.0.0.1:$(cat $D/$1/api.port)/status; }
@@ -41,7 +41,7 @@ grep -q "'lots' is not a size for the disk" $D/setup1.log && ok "'lots' as a dis
 grep -q "a number of threads, at least 1" $D/setup1.log && ok "0 threads was asked again" || bad "no re-prompt for 0 threads"
 grep -q "No swarm announces itself on this network" $D/setup1.log && ok "no swarm on the network: it offered to create one" || bad "no discovery message"
 grep -q "OWNER KEY will be written to $D/n1/owner.key" $D/setup1.log && ok "it said where the owner key goes (and to keep a copy)" || bad "no owner key message"
-CONF=$D/home1/.swarmllm/node.conf; [ -f $CONF ] && ok "the settings are saved: $(grep -v '^#' $CONF | tr '\n' ' ' | cut -c1-200)" || bad "no $CONF"
+CONF=$D/home1/.synczero/node.conf; [ -f $CONF ] && ok "the settings are saved: $(grep -v '^#' $CONF | tr '\n' ' ' | cut -c1-200)" || bad "no $CONF"
 grep -qx -- "--disk" $CONF && grep -qx "1G" $CONF && grep -qx "256M" $CONF && grep -qx -- "--always-on" $CONF && grep -qx -- "--new" $CONF && grep -qx "64" $CONF && ok "with exactly the answers (1G disk, 256M memory, always on, a new swarm of width 64)" || bad "the saved settings: $(cat $CONF)"
 grep -qx -- "--location" $CONF && grep -qx "52.52,13.40,Berlin" $CONF && ok "the place was asked for, and 'Berlin' became 52.52,13.40,Berlin in the saved settings" || bad "no --location in $CONF"
 [ "$(status n1 | jget "[x['place'] for x in d['nodes']]")" = "['Berlin']" ] && ok "and the node tells the swarm: Berlin" || bad "place in /status: $(status n1 | jget "[x['place'] for x in d['nodes']]")"
@@ -64,11 +64,11 @@ ANS
 HOME=$D/home2 $T setup < $D/answers2.txt > $D/setup2.log 2>&1 & P2=$!; PIDS="$PIDS $P2"
 wait_for 120 test -s $D/n2/api.port && wait_for 90 alive n1 2 && ok "node 2 joined: 2 nodes alive" || bad "node 2 did not join: $(tail -5 $D/setup2.log | tr '\n' '|' | cut -c1-300)"
 grep -q "Found the swarm" $D/setup2.log && ok "it found the swarm by itself: '$(grep -m1 'Found the swarm' $D/setup2.log | cut -c1-90)'" || bad "no 'Found the swarm'"
-grep -q -- "--new" $D/home2/.swarmllm/node.conf && bad "a joining node must not create a swarm" || ok "and it did not offer to create a second one (only ONE swarm)"
+grep -q -- "--new" $D/home2/.synczero/node.conf && bad "a joining node must not create a swarm" || ok "and it did not offer to create a second one (only ONE swarm)"
 
-echo; echo "== 3) after a stop, swarmllm alone starts the first node again without a question"
+echo; echo "== 3) after a stop, synczero alone starts the first node again without a question"
 kill $P1 $P2 2>/dev/null
-for i in $(seq 1 30); do [ "$(ps -eo args | grep -E "swarmllm (node|master) .*$D" | grep -v grep | wc -l)" = 0 ] && break; sleep 1; done
+for i in $(seq 1 30); do [ "$(ps -eo args | grep -E "synczero (node|master) .*$D" | grep -v grep | wc -l)" = 0 ] && break; sleep 1; done
 HOME=$D/home1 $T < /dev/null > $D/start3.log 2>&1 & P3=$!; PIDS="$PIDS $P3"
 wait_for 90 test -s $D/n1/api.port && wait_for 90 alive n1 1 && ok "started again from the saved settings" || bad "no restart: $(tail -3 $D/start3.log | tr '\n' '|' | cut -c1-250)"
 grep -q "^Starting your node with the settings you chose on" $D/start3.log && ok "it said what it does: '$(grep -m1 'Starting your node' $D/start3.log | cut -c1-110)'" || bad "no 'Starting your node' line"
@@ -78,4 +78,4 @@ grep -q "Where may the node keep" $D/start3.log && bad "it asked questions altho
 echo; echo "== 4) nothing saved and no terminal: it does not hang"
 OUT=$(HOME=$D/home3 timeout 20 $T < /dev/null 2>&1); RC=$?
 [ $RC = 2 ] && echo "$OUT" | grep -q "Run it in a terminal without arguments" && ok "exit code 2 and: '$(echo "$OUT" | head -2 | tr '\n' ' ' | cut -c1-160)'" || bad "rc $RC '$OUT'"
-[ $fail = 0 ] && echo "PASS: swarmllm with no arguments asks what this machine may give and starts a node" || { echo "FAIL"; exit 1; }
+[ $fail = 0 ] && echo "PASS: synczero with no arguments asks what this machine may give and starts a node" || { echo "FAIL"; exit 1; }

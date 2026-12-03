@@ -35,7 +35,7 @@ int main() {
   puts("gemm: all shapes match reference; bits independent of threads and of batching");
 
   // WeightStore: create, write, reopen, evict, read back; and the in-memory load path
-  const char* path = "/tmp/swarmllm_test.bin";
+  const char* path = "/tmp/synczero_test.bin";
   swarm::WeightStore::create(path, {{"tok_emb", {100, 32}}, {"l0.wq", {32, 32}}});
   {
     swarm::WeightStore w; w.open(path);

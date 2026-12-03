@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Fetch training text from a Hugging Face dataset into a directory that `swarmllm data add` takes.
+"""Fetch training text from a Hugging Face dataset into a directory that `synczero data add` takes.
 
     scripts/hf_fetch.py roneneldan/TinyStories --max-bytes 200M --out corpus/tinystories
-    swarmllm data add corpus/tinystories          # (with the owner's key) - records where the text came from
+    synczero data add corpus/tinystories          # (with the owner's key) - records where the text came from
 
 What it does (docs/DESIGN.md, "Where the training text comes from"):
   * asks the Hub for the dataset's license, revision (commit) and files, and PRINTS the license: check it before you train on the text, and before you publish a model made from it
   * downloads one or more files over HTTPS (Range requests: --max-bytes takes only the first part of a big file, and never cuts a document in half)
   * plain text and .jsonl / .jsonl.gz come as they are or are converted; .parquet needs the `pyarrow` package (pip install pyarrow) and reads only the row groups it needs
   * writes the text into --out, one file per source file, documents separated by a line "<|endoftext|>" (TinyStories already has them), and a hidden file `.source.json` that says
-    where every byte came from (dataset, revision, license, url, sha256 of each file): `swarmllm data add` stores it in the swarm (`swarmllm data sources`)
+    where every byte came from (dataset, revision, license, url, sha256 of each file): `synczero data add` stores it in the swarm (`synczero data sources`)
 
 It runs on the OWNER's machine: the swarm has no TLS client yet, and the corpus is the owner's to change anyway. Python 3.6 or later, standard library only.
 Gated datasets need a token (--token, or $HF_TOKEN). --endpoint (or $HF_ENDPOINT) names another hub: a mirror, or a test server.
@@ -71,7 +71,7 @@ class Hub:
         self.opener = urllib.request.build_opener(_SameHostAuth())
 
     def open(self, url, headers=None, tries=4):
-        h = {"User-Agent": "swarmllm-hf-fetch/1"}
+        h = {"User-Agent": "synczero-hf-fetch/1"}
         if self.token:
             h["Authorization"] = "Bearer " + self.token
         h.update(headers or {})
@@ -389,7 +389,7 @@ def run(args):
     with open(os.path.join(out_dir, ".source.json"), "w") as f:
         json.dump(record, f, indent=1)
     print("done: %s of text in %s (and .source.json: the provenance)" % (human(total), out_dir))
-    print("next: swarmllm data add %s        # the owner's key signs it; the source is recorded: swarmllm data sources" % out_dir)
+    print("next: synczero data add %s        # the owner's key signs it; the source is recorded: synczero data sources" % out_dir)
     return 0
 
 

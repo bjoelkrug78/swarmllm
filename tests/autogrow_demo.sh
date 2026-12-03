@@ -5,20 +5,20 @@
 # growth is function-preserving: the grown model computes exactly what it did), goes back into RAM mode with the new shape and trains on. Checked: (1) it grows twice, at the
 # steps it says, and ends cleanly; the final weights are bit-identical to the same operations on ONE machine (train, grow the model and its checkpoint, train on, grow, train on);
 # the model is served live afterwards with its new depth; (2) with too little room it does not grow and says why.
-export SWARMLLM_BEACON=off
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_autogrow}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_autogrow}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --ctx 32"; BATCH=4; SNAP=20; fail=0; WP=(); MP=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
-wipe_all() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+wipe_all() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 cleanup() { kill $MP ${WP[@]} $TP 2>/dev/null; wipe_all; }
 trap cleanup EXIT; wipe_all
 fp() { $T sum "$1" | cut -d' ' -f1; }
-worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:7000 --disk 200M --ram 256M --threads 2 --no-api > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
+worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --disk 200M --ram 256M --threads 2 --no-api > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
 start_cluster() {
   kill $MP ${WP[@]} 2>/dev/null; sleep 1.2; wipe_all
-  $T cluster-init --dir $D/$1/master $DIMS --layers 2 --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-  $T master --dir $D/$1/master --port 7000 --http 7080 > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
+  $T cluster-init --dir $D/$1/master $DIMS --layers 2 --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+  $T master --dir $D/$1/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
   for i in 1 2 3 4; do worker $1 $i; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1
 }
@@ -48,7 +48,7 @@ $T grow $D/r0 $D/r1 --add-layers 1 --ckpt $D/ck0 --out-ckpt $D/ck1 --seed 1 > /d
 $T grow $D/r1 $D/r2 --add-layers 1 --ckpt $D/ck1 --out-ckpt $D/ck2 --seed 1 > /dev/null; TR $D/r2 $S $D/ck2
 WANT=$(fp $D/r2)
 [ "$GOT" = "$WANT" ] && ok "weights at step $S: IDENTICAL to the same operations on one machine (train $G1, grow, train to $G2, grow, train to $S) ($GOT)" || bad "weights differ ($GOT vs $WANT)"
-A=$(curl -s -m 60 localhost:7080/v1/messages -d '{"max_tokens":40,"temperature":0,"messages":[{"role":"user","content":"static void "}]}' | python3 -I -c 'import sys,json; sys.stdout.write(json.load(sys.stdin)["content"][0]["text"])')
+A=$(curl -s -m 60 localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d '{"max_tokens":40,"temperature":0,"messages":[{"role":"user","content":"static void "}]}' | python3 -I -c 'import sys,json; sys.stdout.write(json.load(sys.stdin)["content"][0]["text"])')
 $T serve $D/r2 --port 18081 > $D/ref.serve.log 2>&1 & SP=$!; sleep 1.5
 B=$(curl -s -m 60 localhost:18081/v1/messages -d '{"max_tokens":40,"temperature":0,"messages":[{"role":"user","content":"static void "}]}' | python3 -I -c 'import sys,json; sys.stdout.write(json.load(sys.stdin)["content"][0]["text"])'); kill $SP 2>/dev/null
 [ -n "$A" ] && [ "$A" = "$B" ] && ok "the grown swarm answers like the grown single-machine model" || bad "answers differ"

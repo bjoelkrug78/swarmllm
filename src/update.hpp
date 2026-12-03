@@ -1,6 +1,6 @@
 // Software updates (docs/DESIGN.md, "Updates"): nodes of a swarm run the release the OWNER has put into the swarm, and install a newer one by themselves.
 //
-// The owner signs a small manifest (version, platform, arithmetic class, size, SHA-512 of the package) with the owner key and puts it, with the package, into the swarm (`swarmllm release push`).
+// The owner signs a small manifest (version, platform, arithmetic class, size, SHA-512 of the package) with the owner key and puts it, with the package, into the swarm (`synczero release push`).
 // The leader keeps the manifest in the replicated state and the package in master-state/update.pkg. A node learns of it with its heartbeat, fetches the package from the leader, checks the
 // signature (against the owner key it has PINNED the first time it saw one) and the hash, and - when the leader says it is its turn (one node at a time, the node that hosts the leader last) -
 // unpacks it next to the installed program, checks that the new program starts and computes the same arithmetic class, swaps the folders and starts itself again from the new program.
@@ -24,12 +24,12 @@
 
 namespace swarm::update {
 namespace fs = std::filesystem;
-constexpr int kRestartExit = 75;   // Windows: the exit code with which a node says to its launcher (swarmllm.exe) "an update is installed: run the new swarmllm.exe with the same arguments"
+constexpr int kRestartExit = 75;   // Windows: the exit code with which a node says to its launcher (synczero.exe) "an update is installed: run the new synczero.exe with the same arguments"
 
-#ifndef SWARMLLM_VERSION
-#define SWARMLLM_VERSION "dev"
+#ifndef SYNCZERO_VERSION
+#define SYNCZERO_VERSION "dev"
 #endif
-inline std::string running_version() { static const char* volatile v = SWARMLLM_VERSION; return v; }   // (a pointer read at run time: the text stays one string in the program, which the update test patches in a copy)
+inline std::string running_version() { static const char* volatile v = SYNCZERO_VERSION; return v; }   // (a pointer read at run time: the text stays one string in the program, which the update test patches in a copy)
 inline std::string platform_name() {
 #if defined(_WIN32)
   return "windows-x86_64";
@@ -66,7 +66,7 @@ struct Manifest {
   std::string version, platform, numerics, sha512, sig;   // sig: 64 bytes of Ed25519, hex
   size_t size = 0;
   bool empty() const { return version.empty(); }
-  std::string signed_text() const { return "swarmllm-update-v1\nversion=" + version + "\nplatform=" + platform + "\nnumerics=" + numerics + "\nsize=" + std::to_string(size) + "\nsha512=" + sha512 + "\n"; }
+  std::string signed_text() const { return "synczero-update-v1\nversion=" + version + "\nplatform=" + platform + "\nnumerics=" + numerics + "\nsize=" + std::to_string(size) + "\nsha512=" + sha512 + "\n"; }
   std::string line() const { return "update " + version + " " + platform + " " + numerics + " " + std::to_string(size) + " " + sha512 + " " + sig; }   // the line in the replicated state
   bool well_formed() const {
     return safe_word(version) && safe_word(platform) && safe_word(numerics) && size > 0 && size < (256u << 20) && sha512.size() == 128 && sig.size() == 128
@@ -113,13 +113,13 @@ inline std::vector<std::string>& saved_args() { static std::vector<std::string> 
 inline void remember_args(int argc, char** argv) { saved_args().assign(argv, argv + argc); }
 #ifdef _WIN32
 // ---- Windows: a running program cannot be overwritten or deleted, but it CAN be renamed ---------------------------------------------------------------------------------------------------------------
-// The release is a zip with one folder (swarmllm.exe, START-HERE.txt, README.md, docs/, ...). The installed program is swarmllm.exe, the launcher with the three builds inside: it passes its own path
-// in SWARMLLM_LAUNCHER to the build it runs (that build is a different file, in %LOCALAPPDATA%\swarmllm\bin, which nothing replaces). An install renames each file that exists to NAME.old and moves the new
-// one in (the running swarmllm.exe included: that is allowed); `restart` ends the node with kRestartExit, and the launcher - which still runs from the renamed file - starts the NEW swarmllm.exe with the
+// The release is a zip with one folder (synczero.exe, START-HERE.txt, README.md, docs/, ...). The installed program is synczero.exe, the launcher with the three builds inside: it passes its own path
+// in SYNCZERO_LAUNCHER to the build it runs (that build is a different file, in %LOCALAPPDATA%\synczero\bin, which nothing replaces). An install renames each file that exists to NAME.old and moves the new
+// one in (the running synczero.exe included: that is allowed); `restart` ends the node with kRestartExit, and the launcher - which still runs from the renamed file - starts the NEW synczero.exe with the
 // same arguments and waits for it. Old `.old` files are removed at the next start, the ones that are still running a bit later.
 inline std::string install_root() {
-  const char* l = getenv("SWARMLLM_LAUNCHER"); if (!l || !*l) return ""; std::error_code ec; const fs::path exe(l), dir = exe.parent_path();
-  if (!fs::exists(exe, ec) || !fs::exists(dir / "START-HERE.txt", ec)) return "";   // not started through swarmllm.exe of a release folder
+  const char* l = getenv("SYNCZERO_LAUNCHER"); if (!l || !*l) return ""; std::error_code ec; const fs::path exe(l), dir = exe.parent_path();
+  if (!fs::exists(exe, ec) || !fs::exists(dir / "START-HERE.txt", ec)) return "";   // not started through synczero.exe of a release folder
   return dir.string();
 }
 inline std::string tar_program() {   // tar.exe (bsdtar) is part of Windows 10 and later; the one in System32, not whatever else is on the PATH
@@ -149,12 +149,12 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
   if (!run({tar_program(), "-xf", package_file, "-C", tmp})) { err = "cannot unpack the package (tar.exe is part of Windows 10 and later)"; return false; }
   std::string top; int dirs = 0; for (auto& e : fs::directory_iterator(tmp, ec)) { if (e.is_directory()) { top = e.path().string(); dirs++; } else dirs += 100; }
   if (dirs != 1) { err = "the package does not hold exactly one folder"; return false; }
-  if (!fs::exists(top + "/swarmllm.exe") || !fs::exists(top + "/START-HERE.txt")) { err = "the package is not a swarmllm release (swarmllm.exe / START-HERE.txt missing)"; return false; }
+  if (!fs::exists(top + "/synczero.exe") || !fs::exists(top + "/START-HERE.txt")) { err = "the package is not a synczero release (synczero.exe / START-HERE.txt missing)"; return false; }
   std::string said;   // the new program must start, say the version of the release and compute the arithmetic class the manifest names
-  if (!run({top + "/swarmllm.exe", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
+  if (!run({top + "/synczero.exe", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
     err = "the new program does not start, or does not say what the manifest says (" + m.version + ", " + m.numerics + "): " + said.substr(0, 160); return false; }
   std::vector<fs::path> files; for (auto& e : fs::recursive_directory_iterator(top, ec)) if (e.is_regular_file()) { const fs::path rel = fs::relative(e.path(), top); if (*rel.begin() != "models" && rel != ".installed") files.push_back(rel); }   // (models/ is the user's: it is not replaced)
-  std::stable_sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return (a == "swarmllm.exe") > (b == "swarmllm.exe"); });   // (the program first: if that fails, nothing has changed)
+  std::stable_sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return (a == "synczero.exe") > (b == "synczero.exe"); });   // (the program first: if that fails, nothing has changed)
   struct Moved { fs::path dest, old; }; std::vector<Moved> done;
   auto rollback = [&] { for (auto it = done.rbegin(); it != done.rend(); ++it) { std::error_code e; fs::remove(it->dest, e); if (!it->old.empty()) os::rename(it->old, it->dest, e); } };
   for (auto& rel : files) {
@@ -192,12 +192,12 @@ inline void cleanup_old(const std::string& root) {   // the files an earlier upd
 #else
 inline void cleanup_old(const std::string&) {}
 // ---- the installed program ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-// A release install is a folder with `swarmllm` (the launcher), `libexec/` and START-HERE.txt; the running build is libexec/swarmllm-<cpu>, or - one build only - swarmllm itself.
+// A release install is a folder with `synczero` (the launcher), `libexec/` and START-HERE.txt; the running build is libexec/synczero-<cpu>, or - one build only - synczero itself.
 // Computed once at the start: after an update has swapped the folders, /proc/self/exe of a node that has not restarted yet points into the OLD folder.
 inline std::string install_root() {
   std::error_code ec; const fs::path exe = fs::read_symlink("/proc/self/exe", ec); if (ec) return "";
   fs::path dir = exe.parent_path(); if (dir.filename() == "libexec") dir = dir.parent_path();
-  if (!fs::exists(dir / "START-HERE.txt", ec) || !fs::exists(dir / "swarmllm", ec)) return "";   // a build in a source tree, a copy of the binary: not a release install
+  if (!fs::exists(dir / "START-HERE.txt", ec) || !fs::exists(dir / "synczero", ec)) return "";   // a build in a source tree, a copy of the binary: not a release install
   return dir.string();
 }
 
@@ -224,9 +224,9 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
   if (!run({"tar", "-xzf", package_file, "-C", tmp, "--no-same-owner"})) { err = "cannot unpack the package (is `tar` installed?)"; fs::remove_all(tmp, ec); return false; }
   std::string top; int dirs = 0; for (auto& e : fs::directory_iterator(tmp, ec)) { if (e.is_directory()) { top = e.path().string(); dirs++; } else dirs += 100; }
   if (dirs != 1) { err = "the package does not hold exactly one folder"; fs::remove_all(tmp, ec); return false; }
-  if (!fs::exists(top + "/swarmllm") || !fs::exists(top + "/START-HERE.txt")) { err = "the package is not a swarmllm release (swarmllm / START-HERE.txt missing)"; fs::remove_all(tmp, ec); return false; }
+  if (!fs::exists(top + "/synczero") || !fs::exists(top + "/START-HERE.txt")) { err = "the package is not a synczero release (synczero / START-HERE.txt missing)"; fs::remove_all(tmp, ec); return false; }
   std::string said;   // the new program must start, say the version of the release and compute the arithmetic class the manifest names
-  if (!run({top + "/swarmllm", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
+  if (!run({top + "/synczero", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
     err = "the new program does not start, or does not say what the manifest says (" + m.version + ", " + m.numerics + "): " + said.substr(0, 160); fs::remove_all(tmp, ec); return false; }
   { std::ofstream f(top + "/.installed"); f << m.sha512 << "\n"; }
   fs::remove_all(old, ec);
@@ -251,10 +251,10 @@ inline bool rollback(const std::string& root, const std::string& sha, const Move
 // Starts this command again from the program in `root`. Descriptors are closed first (the node's directory lock and sockets must not be inherited); the caller has stopped the children.
 [[noreturn]] inline void restart(const std::string& root) {
   for (int f = 3; f < 4096; f++) close(f);
-  std::vector<char*> a; const std::string launcher = root + "/swarmllm"; std::vector<std::string> args = saved_args(); if (args.empty()) args.push_back("swarmllm"); args[0] = launcher;
+  std::vector<char*> a; const std::string launcher = root + "/synczero"; std::vector<std::string> args = saved_args(); if (args.empty()) args.push_back("synczero"); args[0] = launcher;
   for (auto& s : args) a.push_back(const_cast<char*>(s.c_str())); a.push_back(nullptr);
   sigset_t none; sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &none, nullptr);   // (the new process must not inherit blocked stop signals)
-  setenv("SWARMLLM_AFTER_UPDATE", "1", 1);   // (the new program looks for the swarm's leader for longer before it would lead the swarm itself: the others may be electing one right now)
+  setenv("SYNCZERO_AFTER_UPDATE", "1", 1);   // (the new program looks for the swarm's leader for longer before it would lead the swarm itself: the others may be electing one right now)
   execv(launcher.c_str(), a.data()); _exit(127);
 }
 

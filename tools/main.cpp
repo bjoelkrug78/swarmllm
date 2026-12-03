@@ -1,4 +1,4 @@
-// swarmllm CLI:  init | status | train | sample | serve
+// synczero CLI:  init | status | train | sample | serve
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -44,13 +44,13 @@ static std::string tokenizer_file(const std::string& dir) { return dir + "/token
 static std::string tokenizer_option(Config& c) {
   const std::string f = opt("--tokenizer", ""); if (f.empty()) return "";
   std::ifstream in(f, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); bpe::Tokenizer tk;
-  if (!in || !bpe::Tokenizer::parse(txt, tk)) throw std::runtime_error(f + " is not a tokenizer file (swarmllm tokenizer train ... makes one)");
+  if (!in || !bpe::Tokenizer::parse(txt, tk)) throw std::runtime_error(f + " is not a tokenizer file (synczero tokenizer train ... makes one)");
   c.vocab = tk.vocab(); return txt;
 }
 static std::unique_ptr<bpe::Tokenizer> load_tokenizer(const std::string& path, bool must = false) {
   std::ifstream in(path, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); auto tk = std::make_unique<bpe::Tokenizer>();
   if (in && bpe::Tokenizer::parse(txt, *tk)) return tk;
-  if (must) throw std::runtime_error(path + " is not a tokenizer file (swarmllm tokenizer train ... makes one)");
+  if (must) throw std::runtime_error(path + " is not a tokenizer file (synczero tokenizer train ... makes one)");
   return nullptr;
 }
 
@@ -68,7 +68,7 @@ struct TrainPause {
      try { Json r = Json::parse(auth::admin_call(http, "/admin/intent", "{\"on\":false}")); if (!r.get("ok").b) throw std::runtime_error(r.get("message").s); paused = true; args = lf.get("train_args").s; fprintf(stderr, "the swarm's own training is paused while this runs (it goes on afterwards)\n"); }
      catch (std::exception& e) {
       if (allow_unpaused) return true;
-      err = std::string("the swarm trains by itself and the model must not change while this command works on it: pausing that needs the owner's key (") + e.what() + "). Run `swarmllm ctl train off` first, or give --no-pause to go on anyway (it fails if the model changes meanwhile)"; return false; }
+      err = std::string("the swarm trains by itself and the model must not change while this command works on it: pausing that needs the owner's key (") + e.what() + "). Run `synczero ctl train off` first, or give --no-pause to go on anyway (it fails if the model changes meanwhile)"; return false; }
     }
     for (int i = 0; i < 360; i++) {   // (also when it was already switched off a moment ago: its trainer may still be writing its final snapshot)
       Json s2 = Json::parse(http_call(http, "GET", "/status"));
@@ -77,7 +77,7 @@ struct TrainPause {
     }
     err = "the swarm's trainer did not stop within three minutes"; return false;
   }
-  void resume() { if (!paused) return; paused = false; try { auth::admin_call(http, "/admin/intent", Json::object().set("on", true).set("args", args).dump()); fprintf(stderr, "the swarm trains by itself again\n"); } catch (std::exception& e) { fprintf(stderr, "could not switch the swarm's training back on (%s): swarmllm ctl train on %s\n", e.what(), args.c_str()); } }
+  void resume() { if (!paused) return; paused = false; try { auth::admin_call(http, "/admin/intent", Json::object().set("on", true).set("args", args).dump()); fprintf(stderr, "the swarm trains by itself again\n"); } catch (std::exception& e) { fprintf(stderr, "could not switch the swarm's training back on (%s): synczero ctl train on %s\n", e.what(), args.c_str()); } }
   ~TrainPause() { resume(); }
 };
 
@@ -97,7 +97,7 @@ struct ChunkUploader {
   }
 };
 
-// ---- backups to drives you can unplug: swarmllm backup DRIVE... | restore DRIVE... | backup --verify DRIVE... | backup --info DRIVE...  (docs/DESIGN.md, "Backups to drives you can unplug") ----------------
+// ---- backups to drives you can unplug: synczero backup DRIVE... | restore DRIVE... | backup --verify DRIVE... | backup --info DRIVE...  (docs/DESIGN.md, "Backups to drives you can unplug") ----------------
 static std::vector<std::string> positional_args(size_t from) {
   static const std::set<std::string> valued = {"--name", "--max-volume-bytes", "--master", "--owner-key"};
   std::vector<std::string> v; for (size_t i = from; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { if (valued.count(A[i])) i++; continue; } v.push_back(A[i]); }
@@ -105,9 +105,9 @@ static std::vector<std::string> positional_args(size_t from) {
 }
 static std::string volume_dir(const std::string& drive, const std::string& name) { return std::filesystem::exists(drive + "/volume.txt") ? drive : drive + "/" + name; }   // (a volume directory itself, or the drive it is on)
 static int cmd_backup() {
-  const std::string name = opt("--name", "swarmllm-backup"); const std::vector<std::string> drives = positional_args(1);
+  const std::string name = opt("--name", "synczero-backup"); const std::vector<std::string> drives = positional_args(1);
   if (has_flag("--verify") || has_flag("--info")) {
-    if (drives.empty()) { fprintf(stderr, "usage: swarmllm backup --verify DRIVE... | --info DRIVE...   (the drives, or the directories with a volume.txt, of a backup)\n"); return 2; }
+    if (drives.empty()) { fprintf(stderr, "usage: synczero backup --verify DRIVE... | --info DRIVE...   (the drives, or the directories with a volume.txt, of a backup)\n"); return 2; }
     std::vector<std::string> vd; for (auto& d : drives) vd.push_back(volume_dir(d, name));
     const bool hashes = has_flag("--verify"); backup::Check c = backup::check(vd, hashes, [](const std::string& s) { printf("  %s\n", s.c_str()); });
     if (c.id.empty()) { for (auto& p : c.problems) fprintf(stderr, "  %s\n", p.c_str()); return 1; }
@@ -117,10 +117,10 @@ static int cmd_backup() {
            c.h.weights_only ? ", weights only" : ", with the Adam state", c.h.corpus ? ", with the corpus" : "");
     printf("  %d volume(s), %zu files, %s%s\n", c.volumes ? c.volumes : (int)vd.size(), c.items, hs((double)c.bytes).c_str(), c.complete ? " - COMPLETE" : "");
     for (auto& p : c.problems) printf("  PROBLEM: %s\n", p.c_str());
-    if (c.complete) printf("  into a swarm of this shape: swarmllm node --new --d %d --layers %d --heads %d --ctx %d --ff %d ... and then swarmllm restore %s\n", cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, drives[0].c_str());
+    if (c.complete) printf("  into a swarm of this shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d ... and then synczero restore %s\n", cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, drives[0].c_str());
     return c.complete ? 0 : 1;
   }
-  if (drives.empty()) { fprintf(stderr, "usage: swarmllm backup DRIVE [DRIVE...] [--max-volume-bytes N] [--corpus] [--weights-only] [--name DIR] [--master HOST:PORT]\n  DRIVE: a directory on a drive you can unplug (more of them if the model does not fit on one: the backup goes on on the next)\n"); return 2; }
+  if (drives.empty()) { fprintf(stderr, "usage: synczero backup DRIVE [DRIVE...] [--max-volume-bytes N] [--corpus] [--weights-only] [--name DIR] [--master HOST:PORT]\n  DRIVE: a directory on a drive you can unplug (more of them if the model does not fit on one: the backup goes on on the next)\n"); return 2; }
   const size_t maxv = parse_size(opt("--max-volume-bytes", "0")); const bool weights_only = has_flag("--weights-only"), corpus = has_flag("--corpus");
   for (auto& d : drives) { std::error_code ec; if (!std::filesystem::is_directory(d, ec)) { fprintf(stderr, "%s is not a directory (is the drive connected?)\n", d.c_str()); return 1; }
     if (std::filesystem::exists(d + "/" + name + "/volume.txt", ec)) { fprintf(stderr, "%s/%s already holds a finished backup volume: choose another drive, or another --name\n", d.c_str(), name.c_str()); return 1; } }   // (before anything is paused or copied)
@@ -143,7 +143,7 @@ static int cmd_backup() {
     for (auto& cp : s.get("copies").a) { auto it = addr.find(cp.get("node").s); if (it == addr.end() || !cp.get("fresh").b) continue;
       r = net::rpc(it->second.first, it->second.second, "GET " + shard, nullptr, 2000, 300000); if (r.ok) { got = true; break; } }
     if (!got) throw std::runtime_error("no live fresh copy of shard " + shard);
-    const long v = atol(r.line.c_str() + 3); if (version < 0) version = v; else if (v != version) throw std::runtime_error("shard " + shard + " is at version " + std::to_string(v) + " but others are at " + std::to_string(version) + ": the model changed while it was copied (pause its training: swarmllm ctl train off)");
+    const long v = atol(r.line.c_str() + 3); if (version < 0) version = v; else if (v != version) throw std::runtime_error("shard " + shard + " is at version " + std::to_string(v) + " but others are at " + std::to_string(version) + ": the model changed while it was copied (pause its training: synczero ctl train off)");
     std::string wimg, oimg; split_bundle(r.payload, wimg, oimg);
     if (nshards == 0) { long s0 = -1; if (!weights_only && oimg.size() >= 16 && memcmp(oimg.data(), "SWOPT001", 8) == 0) { uint64_t sv = 0; memcpy(&sv, oimg.data() + 8, 8); s0 = (long)sv; } w.set_model(version, s0); }
     if (!w.put("shard", shard + ".bin", wimg, err)) throw std::runtime_error(err);
@@ -168,19 +168,19 @@ static int cmd_backup() {
     { Json st0 = Json::parse(http_call(http, "GET", "/status")); const auto& srcs = st0.get("data").get("sources").a;   // where the corpus came from goes with it
       if (!srcs.empty()) { Json arr = Json::array(); for (auto& x : srcs) arr.push(x); if (!w.put("meta", "sources.json", arr.dump(), err)) throw std::runtime_error(err); } }
   }
-  { Json s2 = Json::parse(http_call(http, "GET", "/status")); for (auto& s : s2.get("shards").a) if ((long)s.get("version").num() != version) throw std::runtime_error("the model changed while it was copied (shard " + s.get("name").s + " is at version " + std::to_string((long)s.get("version").num()) + ", the copy is of version " + std::to_string(version) + "): try again with the swarm's training paused (swarmllm ctl train off)"); }
+  { Json s2 = Json::parse(http_call(http, "GET", "/status")); for (auto& s : s2.get("shards").a) if ((long)s.get("version").num() != version) throw std::runtime_error("the model changed while it was copied (shard " + s.get("name").s + " is at version " + std::to_string((long)s.get("version").num()) + ", the copy is of version " + std::to_string(version) + "): try again with the swarm's training paused (synczero ctl train off)"); }
   if (!w.finish(err)) throw std::runtime_error(err);
   printf("backup %s done: version %ld, optimizer step %ld, %d shards (%s)%s on %zu volume(s):\n", h.id.c_str(), version, step, nshards, hs((double)shard_bytes).c_str(), corpus ? (", corpus " + std::to_string(chunks) + " chunks (" + hs((double)chunk_bytes) + ")").c_str() : "", w.volume_dirs().size());
   for (auto& d : w.volume_dirs()) printf("  %s\n", d.c_str());
-  printf("check it with: swarmllm backup --verify %s\n", drives[0].c_str());
+  printf("check it with: synczero backup --verify %s\n", drives[0].c_str());
   return 0;
 }
 
 
-// swarmllm restore DRIVE...: put a backup back into a running swarm of the same shape - the weights AND the Adam state, so training goes on exactly where the backup was taken - and the corpus, if the backup has one and the swarm has none.
+// synczero restore DRIVE...: put a backup back into a running swarm of the same shape - the weights AND the Adam state, so training goes on exactly where the backup was taken - and the corpus, if the backup has one and the swarm has none.
 static int cmd_restore() {
-  const std::string name = opt("--name", "swarmllm-backup"); const std::vector<std::string> drives = positional_args(1);
-  if (drives.empty()) { fprintf(stderr, "usage: swarmllm restore DRIVE... [--no-corpus] [--weights-only] [--master HOST:PORT]   (every drive of the backup: swarmllm backup --info DRIVE says what it is)\n"); return 2; }
+  const std::string name = opt("--name", "synczero-backup"); const std::vector<std::string> drives = positional_args(1);
+  if (drives.empty()) { fprintf(stderr, "usage: synczero restore DRIVE... [--no-corpus] [--weights-only] [--master HOST:PORT]   (every drive of the backup: synczero backup --info DRIVE says what it is)\n"); return 2; }
   std::vector<std::string> vd; for (auto& d : drives) vd.push_back(volume_dir(d, name));
   backup::Check c = backup::check(vd, true, [](const std::string& s) { printf("  %s\n", s.c_str()); });
   if (!c.complete) { for (auto& p : c.problems) fprintf(stderr, "  PROBLEM: %s\n", p.c_str()); fprintf(stderr, "this is not the whole backup (or it is damaged): give every drive of it\n"); return 1; }
@@ -188,12 +188,12 @@ static int cmd_restore() {
   const std::string http = resolve_http(opt("--master", "")); Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
   if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff) {
-    fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: swarmllm node --new --d %d --layers %d --heads %d --ctx %d --ff %d ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff); return 1; }
+    fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff); return 1; }
   { std::string bt; for (auto& m : c.manifest) if (m.kind == "meta" && m.name == "tokenizer.bpe") { auto f = c.files.find("meta/tokenizer.bpe"); if (f != c.files.end()) backup::read_file(f->second, bt); }
     bpe::Tokenizer btk; const std::string have = !bt.empty() && bpe::Tokenizer::parse(bt, btk) ? btk.hash() : "", want = st.get("master").get("tokenizer").is_null() ? "" : st.get("master").get("tokenizer").get("hash").s;
     if (have != want) {
       std::string msg = std::string("the backup ") + (have.empty() ? std::string("has no tokenizer") : "has the tokenizer " + have.substr(0, 16)) + " and the swarm " + (want.empty() ? std::string("has none") : "has " + want.substr(0, 16)) + ": a model reads the tokens it was trained on.";
-      if (!have.empty()) msg += "\nA swarm with the backup's tokenizer: swarmllm node --new ... --tokenizer FILE, where FILE is meta/tokenizer.bpe inside the backup's directory (" + volume_dir(drives[0], name) + ").";
+      if (!have.empty()) msg += "\nA swarm with the backup's tokenizer: synczero node --new ... --tokenizer FILE, where FILE is meta/tokenizer.bpe inside the backup's directory (" + volume_dir(drives[0], name) + ").";
       fprintf(stderr, "%s\n", msg.c_str()); return 1; } }
   std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   std::map<std::string, std::pair<std::string, int>> addr; for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; const auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
@@ -218,14 +218,14 @@ static int cmd_restore() {
   if (!r.get("ok").b) throw std::runtime_error("the leader refuses to resume serving: " + r.get("message").s + " (model left in maintenance mode)");
   printf("model restored: %d shard copies written (%s); %s\n", copies, hs((double)bytes).c_str(), r.get("message").s.c_str());
   if (c.h.corpus && !has_flag("--no-corpus")) {
-    if (st.get("data").get("bytes").num() > 0) printf("the swarm already holds a corpus (%s): the backup's corpus was not restored (swarmllm data clear, then restore again, to replace it)\n", hs(st.get("data").get("bytes").num()).c_str());
+    if (st.get("data").get("bytes").num() > 0) printf("the swarm already holds a corpus (%s): the backup's corpus was not restored (synczero data clear, then restore again, to replace it)\n", hs(st.get("data").get("bytes").num()).c_str());
     else { ChunkUploader up; up.http = http; size_t n = 0;
       for (auto& m : c.manifest) if (m.kind == "data") { std::string b; auto f = c.files.find("data/" + m.name); if (f == c.files.end() || !backup::read_file(f->second, b)) throw std::runtime_error("the backup has no chunk " + m.name); up.upload(b); n++; }
       up.commit(); printf("corpus restored: %zu chunks, %s (the leader copies every chunk to %d nodes)\n", n, hs((double)up.total).c_str(), (int)st.get("replication").num(2));
       for (auto& m : c.manifest) if (m.kind == "meta" && m.name == "sources.json") { std::string b; auto f = c.files.find("meta/sources.json"); if (f == c.files.end() || !backup::read_file(f->second, b)) continue;
-        size_t k = 0; for (auto& x : Json::parse(b).a) { auth::admin_call(http, "/admin/data/source", x.dump()); k++; } printf("sources of the corpus restored: %zu (swarmllm data sources)\n", k); } }
+        size_t k = 0; for (auto& x : Json::parse(b).a) { auth::admin_call(http, "/admin/data/source", x.dump()); k++; } printf("sources of the corpus restored: %zu (synczero data sources)\n", k); } }
   }
-  printf("the swarm goes on from here: %s\n", st.get("life").get("train_intent").b ? "its own training resumes from the restored step by itself" : "swarmllm ctl train on makes it train by itself");
+  printf("the swarm goes on from here: %s\n", st.get("life").get("train_intent").b ? "its own training resumes from the restored step by itself" : "synczero ctl train on makes it train by itself");
   return 0;
 }
 
@@ -267,7 +267,7 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
   return 0;
 }
 
-// ---- the corpus in the swarm: swarmllm data add PATH... [--chunk 4M] | list | clear  (docs/DESIGN.md, "The corpus lives in the swarm") ----------------------------------------------------
+// ---- the corpus in the swarm: synczero data add PATH... [--chunk 4M] | list | clear  (docs/DESIGN.md, "The corpus lives in the swarm") ----------------------------------------------------
 // `add` cuts the files into chunks and stores each on a node the leader names (the leader's repair then makes the other copies); the chunks are committed to the corpus in batches,
 // in order, so an interrupted add leaves a corpus that ends cleanly at a chunk. The corpus is the files' bytes one after the other with a newline between files, exactly what
 // `train --data DIRECTORY` reads, so `dtrain` on the swarm's corpus equals `train` on the same files.
@@ -276,7 +276,7 @@ static int cmd_data(const std::string& http) {
   if (what == "clear") { printf("%s\n", auth::admin_call(http, "/admin/data/clear", "{}").c_str()); return 0; }
   if (what == "list") {
     Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data");
-    if (d.is_null() || d.get("shards").num() == 0) { printf("the swarm holds no corpus (swarmllm data add FILE)\n"); return 0; }
+    if (d.is_null() || d.get("shards").num() == 0) { printf("the swarm holds no corpus (synczero data add FILE)\n"); return 0; }
     printf("corpus in the swarm: %s in %ld chunks | at least %d copies of every chunk (replication %d) | being copied %ld, lost %ld, unlisted %ld\n", hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), (int)d.get("copies_min").num(), (int)st.get("replication").num(2),
            (long)d.get("under_replicated").num(), (long)d.get("lost").num(), (long)d.get("orphans").num());
     if (d.get("shards").num() <= 40) {
@@ -303,7 +303,7 @@ static int cmd_data(const std::string& http) {
   }
   if (what == "sources") {   // where the corpus came from: dataset, revision, license, which bytes of the corpus (recorded by `data add` from a directory's .source.json, see scripts/hf_fetch.py)
     Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data"); const auto& src = d.get("sources").a;
-    if (src.empty()) { printf("no source is recorded for the corpus (%s in the swarm). `swarmllm data add DIR` records the .source.json that scripts/hf_fetch.py writes; for your own text: --source-name NAME --source-license LICENSE [--source-url URL]\n", hs(d.get("bytes").num()).c_str()); return 0; }
+    if (src.empty()) { printf("no source is recorded for the corpus (%s in the swarm). `synczero data add DIR` records the .source.json that scripts/hf_fetch.py writes; for your own text: --source-name NAME --source-license LICENSE [--source-url URL]\n", hs(d.get("bytes").num()).c_str()); return 0; }
     printf("the corpus (%s) comes from %zu source(s):\n", hs(d.get("bytes").num()).c_str(), src.size()); int i = 0;
     for (auto& s : src) {
       printf("  %d. %s%s  license %s  %s of text (corpus bytes %.0f .. %.0f)%s%s\n", ++i, s.get("dataset").s.c_str(), s.get("revision").s.empty() ? "" : ("  revision " + s.get("revision").s.substr(0, 10)).c_str(), s.get("license").s.empty() ? "UNKNOWN" : s.get("license").s.c_str(), hs(s.get("bytes").num()).c_str(), s.get("offset").num(), s.get("offset").num() + s.get("bytes").num(),
@@ -312,9 +312,9 @@ static int cmd_data(const std::string& http) {
     }
     return 0;
   }
-  if (what != "add") { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M] [--source FILE | --source-name NAME --source-license LICENSE [--source-url URL]] | list | sources | cat [FILE] | clear\n"); return 2; }
+  if (what != "add") { fprintf(stderr, "usage: synczero data add PATH... [--chunk 4M] [--source FILE | --source-name NAME --source-license LICENSE [--source-url URL]] | list | sources | cat [FILE] | clear\n"); return 2; }
   std::vector<std::string> paths; for (size_t i = 2; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { i++; continue; } paths.push_back(A[i]); }
-  if (paths.empty()) { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M]   (files, or directories of files)\n"); return 2; }
+  if (paths.empty()) { fprintf(stderr, "usage: synczero data add PATH... [--chunk 4M]   (files, or directories of files)\n"); return 2; }
   const size_t chunk = parse_size(opt("--chunk", "4M")); if (chunk < 1024 || chunk > (32u << 20)) { fprintf(stderr, "--chunk must be between 1K and 32M\n"); return 2; }
   std::vector<std::string> files; std::vector<size_t> file_path; for (size_t pi = 0; pi < paths.size(); pi++) { auto v = corpus_files(paths[pi]); if (v.empty() || (v.size() == 1 && !std::filesystem::exists(v[0]))) { fprintf(stderr, "nothing to add at %s\n", paths[pi].c_str()); return 1; } for (auto& f : v) { files.push_back(f); file_path.push_back(pi); } }
   const double base_bytes = Json::parse(http_call(http, "GET", "/status")).get("data").get("bytes").num(); const bool had = base_bytes > 0;   // a corpus that already has data gets a newline before the next file, as `train --data DIRECTORY` puts one between files
@@ -348,22 +348,22 @@ static int cmd_data(const std::string& http) {
       if (have) { Json out = Json::object(); for (auto& kv : rec.o) if (kv.first != "offset" && kv.first != "bytes") out.set(kv.first, kv.second); out.set("offset", off).set("bytes", path_bytes[pi]); rec = out;   // (these two are the corpus' own bookkeeping: whatever a file says about them is dropped)
         try { Json r = Json::parse(auth::admin_call(http, "/admin/data/source", rec.dump())); if (r.get("ok").b) recorded++; else fprintf(stderr, "(the leader did not record the source of %s: %s)\n", paths[pi].c_str(), r.get("message").s.c_str()); } catch (std::exception& e) { fprintf(stderr, "(the source of %s was not recorded: %s)\n", paths[pi].c_str(), e.what()); } }
       off += path_bytes[pi]; }
-    if (recorded) printf("recorded %d source(s) of the text (swarmllm data sources)\n", recorded); else printf("note: no source recorded for this text (a .source.json in the directory, or --source-name NAME --source-license LICENSE): swarmllm data sources shows where a corpus came from\n"); }
+    if (recorded) printf("recorded %d source(s) of the text (synczero data sources)\n", recorded); else printf("note: no source recorded for this text (a .source.json in the directory, or --source-name NAME --source-license LICENSE): synczero data sources shows where a corpus came from\n"); }
   Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data");
-  printf("added %s in %zu chunks (%s .. %s) from %zu file(s); the swarm's corpus is now %s in %ld chunks; the leader copies every chunk to %d nodes (swarmllm ctl status shows the DATA line)\n", hs((double)total).c_str(), nchunks, first.c_str(), last.c_str(), files.size(),
+  printf("added %s in %zu chunks (%s .. %s) from %zu file(s); the swarm's corpus is now %s in %ld chunks; the leader copies every chunk to %d nodes (synczero ctl status shows the DATA line)\n", hs((double)total).c_str(), nchunks, first.c_str(), last.c_str(), files.size(),
          hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), (int)st.get("replication").num(2));
   return 0;
 }
 
-// ---- the tokenizer: swarmllm tokenizer train PATH... --vocab 8192 --out tokenizer.bpe [--max-bytes 200M] | stats TOKENIZER PATH... | encode TOKENIZER TEXT | decode TOKENIZER ID... (src/bpe.hpp) ----
+// ---- the tokenizer: synczero tokenizer train PATH... --vocab 8192 --out tokenizer.bpe [--max-bytes 200M] | stats TOKENIZER PATH... | encode TOKENIZER TEXT | decode TOKENIZER ID... (src/bpe.hpp) ----
 static int cmd_tokenizer() {
   const std::string what = A.size() > 1 ? A[1] : "";
   auto positional = [&](size_t from) { std::vector<std::string> v; for (size_t i = from; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { i++; continue; } v.push_back(A[i]); } return v; };
-  auto load = [&](const std::string& f, bpe::Tokenizer& t) { std::ifstream in(f, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); if (!in || !bpe::Tokenizer::parse(txt, t)) { fprintf(stderr, "%s is not a tokenizer file (swarmllm tokenizer train ... makes one)\n", f.c_str()); return false; } return true; };
+  auto load = [&](const std::string& f, bpe::Tokenizer& t) { std::ifstream in(f, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); if (!in || !bpe::Tokenizer::parse(txt, t)) { fprintf(stderr, "%s is not a tokenizer file (synczero tokenizer train ... makes one)\n", f.c_str()); return false; } return true; };
   auto corpus = [&](const std::vector<std::string>& paths, size_t max_bytes) { std::string text; for (auto& p : paths) { std::string t = load_corpus(p); if (!text.empty()) text += '\n'; text += t; if (max_bytes && text.size() >= max_bytes) break; }
     if (max_bytes && text.size() > max_bytes) { text.resize(max_bytes); const size_t nl = text.rfind('\n'); if (nl != std::string::npos && nl > max_bytes / 2) text.resize(nl + 1); } return text; };
   if (what == "train") {
-    const auto paths = positional(2); if (paths.empty()) { fprintf(stderr, "usage: swarmllm tokenizer train PATH... [--vocab 8192] [--out tokenizer.bpe] [--max-bytes 200M]   (files or directories of text; documents separated by a line <|endoftext|>)\n"); return 2; }
+    const auto paths = positional(2); if (paths.empty()) { fprintf(stderr, "usage: synczero tokenizer train PATH... [--vocab 8192] [--out tokenizer.bpe] [--max-bytes 200M]   (files or directories of text; documents separated by a line <|endoftext|>)\n"); return 2; }
     const int vocab = (int)optd("--vocab", 8192); if (vocab < 257 || vocab > 262144) { fprintf(stderr, "--vocab must be between 257 and 262144\n"); return 2; }
     const std::string text = corpus(paths, parse_size(opt("--max-bytes", "0"))); if (text.empty()) { fprintf(stderr, "no text at %s\n", paths[0].c_str()); return 1; }
     const auto t0 = std::chrono::steady_clock::now(); bpe::Tokenizer tk = bpe::train(text, vocab, 2, [&](int done, int want) { fprintf(stderr, "  %d of %d merges\n", done, want); });
@@ -374,7 +374,7 @@ static int cmd_tokenizer() {
     return 0;
   }
   if (what == "stats") {
-    const auto args = positional(2); if (args.size() < 2) { fprintf(stderr, "usage: swarmllm tokenizer stats TOKENIZER PATH...\n"); return 2; }
+    const auto args = positional(2); if (args.size() < 2) { fprintf(stderr, "usage: synczero tokenizer stats TOKENIZER PATH...\n"); return 2; }
     bpe::Tokenizer tk; if (!load(args[0], tk)) return 1; const std::string text = corpus({args.begin() + 1, args.end()}, parse_size(opt("--max-bytes", "0")));
     const auto ids = tk.encode(text); std::vector<size_t> use(tk.vocab(), 0); for (int id : ids) use[id]++; size_t used = 0; for (auto u : use) used += u > 0;
     printf("%s of text -> %zu tokens: %.2f bytes per token; %zu of %d symbols occur; hash %.16s\n", hs((double)text.size()).c_str(), ids.size(), (double)text.size() / std::max<size_t>(1, ids.size()), used, tk.vocab(), tk.hash().c_str());
@@ -383,13 +383,13 @@ static int cmd_tokenizer() {
     return 0;
   }
   if (what == "encode" || what == "decode") {
-    const auto args = positional(2); if (args.empty()) { fprintf(stderr, "usage: swarmllm tokenizer %s TOKENIZER %s\n", what.c_str(), what == "encode" ? "TEXT   (or: --file PATH)" : "ID..."); return 2; }
+    const auto args = positional(2); if (args.empty()) { fprintf(stderr, "usage: synczero tokenizer %s TOKENIZER %s\n", what.c_str(), what == "encode" ? "TEXT   (or: --file PATH)" : "ID..."); return 2; }
     bpe::Tokenizer tk; if (!load(args[0], tk)) return 1;
     if (what == "encode") { std::string text; const std::string f = opt("--file", ""); if (!f.empty()) { std::ifstream in(f, std::ios::binary); text.assign((std::istreambuf_iterator<char>(in)), {}); } else if (args.size() > 1) text = args[1]; else text.assign((std::istreambuf_iterator<char>(std::cin)), {});
       const auto ids = tk.encode(text); for (size_t i = 0; i < ids.size(); i++) printf("%s%d", i ? " " : "", ids[i]); puts(""); return 0; }
     std::vector<int> ids; for (size_t i = 1; i < args.size(); i++) ids.push_back(atoi(args[i].c_str())); { const std::string out = tk.decode(ids); fwrite(out.data(), 1, out.size(), stdout); } puts(""); return 0;   // (binary-safe: a token may be a NUL byte)
   }
-  fprintf(stderr, "usage: swarmllm tokenizer train PATH... [--vocab 8192] [--out tokenizer.bpe] [--max-bytes 200M] | stats TOKENIZER PATH... | encode TOKENIZER TEXT | decode TOKENIZER ID...\n"); return 2;
+  fprintf(stderr, "usage: synczero tokenizer train PATH... [--vocab 8192] [--out tokenizer.bpe] [--max-bytes 200M] | stats TOKENIZER PATH... | encode TOKENIZER TEXT | decode TOKENIZER ID...\n"); return 2;
 }
 
 static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0fs", s); else if (s < 5400) snprintf(b, 32, "%.0fm%02.0fs", s / 60, std::fmod(s, 60)); else snprintf(b, 32, "%.1fh", s / 3600); return b; }
@@ -424,7 +424,7 @@ static int cmd_pull(const std::string& local_dir, const std::string& master_http
 }
 
 // The model while no node runs: "hibernating" (docs/DESIGN.md, "A living model that hibernates"). Everything a node stores stays on its disk - the shards, the optimizer state, the swarm's own state - so
-// the model is exactly where it was, ready; this says so from a node's data directory, with nothing awake (`swarmllm ctl status` when no swarm answers).
+// the model is exactly where it was, ready; this says so from a node's data directory, with nothing awake (`synczero ctl status` when no swarm answers).
 static bool print_hibernation(const std::string& dir) {
   std::ifstream f(dir + "/master-state/master.txt"); if (!f) return false;
   std::string k, swarm_id, args; bool intent = false; long version = -1; int shards = 0, R = 0; Config c;
@@ -447,10 +447,10 @@ static bool print_hibernation(const std::string& dir) {
   printf("HIBERNATING  no swarm is awake on this network. The model is stored in this machine's directory %s and ready: start a node and it wakes.\n", dir.c_str());
   printf("  swarm %.8s | model d=%d, %d layers, %d heads, context %d (%zu parameters in %d shards) at version %ld%s | replication %d\n", swarm_id.c_str(), c.d, c.layers, c.heads, c.ctx, count_params(c), shards, version, step >= 0 ? (", optimizer step " + std::to_string(step)).c_str() : "", R);
   printf("  this node keeps %zu of the %d shards (%s: %s)%s\n", mine.size(), shards, hs((double)bytes).c_str(), held.c_str(), (int)mine.size() < shards ? " - the others are on other nodes; the swarm is awake once every shard has a node" : " - the whole model: this node alone can wake the swarm");
-  printf("  %s\n", intent ? ("the swarm trains by itself (" + (args.empty() ? std::string("default options") : args) + "): as soon as the model is whole again and a node that holds the owner's key is up, training goes on from the last snapshot").c_str() : "training: off (swarmllm ctl train on makes the swarm train by itself)");
+  printf("  %s\n", intent ? ("the swarm trains by itself (" + (args.empty() ? std::string("default options") : args) + "): as soon as the model is whole again and a node that holds the owner's key is up, training goes on from the last snapshot").c_str() : "training: off (synczero ctl train on makes the swarm train by itself)");
   return true;
 }
-static std::string node_dir_for_status() { const std::string home_s = os::home_dir(); const char* home = home_s.c_str(); return opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); }
+static std::string node_dir_for_status() { const std::string home_s = os::home_dir(); const char* home = home_s.c_str(); return opt("--dir", std::string(home && *home ? home : ".") + "/.synczero/worker"); }
 
 // What to show for a node/route/copy entry: its short label (random worker IDs are long), else the name.
 static std::string lab(const Json& j, const char* base) { std::string l = j.get("label").s; return l.empty() ? j.get(base).s : l; }
@@ -517,7 +517,7 @@ static void print_cluster(const Json& s) {
              under ? (" | " + std::to_string(under) + " being copied").c_str() : "", lost ? (" | " + std::to_string(lost) + " LOST (no live copy)").c_str() : "", orph ? (" | " + std::to_string(orph) + " unlisted chunks, to be dropped").c_str() : ""); } }
   { auto& t = s.get("master").get("tokenizer"); if (!t.is_null()) printf("TOKENS  the model reads and writes tokens: %d symbols (tokenizer %.16s)\n", (int)t.get("vocab").num(), t.get("hash").s.c_str()); }
   { auto& d = s.get("data"); if (!d.is_null() && !d.get("sources").a.empty()) { std::string l; for (auto& x : d.get("sources").a) { if (!l.empty()) l += ", "; l += x.get("dataset").s + " (" + (x.get("license").s.empty() ? "license unknown" : x.get("license").s) + ", " + hs(x.get("bytes").num()) + ")"; }
-      printf("SOURCES %s   (swarmllm data sources)\n", l.substr(0, 400).c_str()); } }
+      printf("SOURCES %s   (synczero data sources)\n", l.substr(0, 400).c_str()); } }
   { auto& b = s.get("budget"); if (!b.is_null() && b.get("capacity").num() > 0) {   // fair use: what the swarm can serve and what each node may use of it
       const double ssum = b.get("sum_of_budgets").num(), serve = b.get("serve_capacity").num();
       printf("BUDGET  the swarm can serve %.0f tokens/s%s; %.0f%% is reserved for training, leaving %.0f tokens/s to share among the nodes (sum %.1f <= %.1f) | load %.0f%%\n", b.get("capacity").num(), b.get("capacity_estimated").b ? " (an estimate; the owner can set it: ctl budget capacity N)" : "",
@@ -555,7 +555,7 @@ static void print_status(Cluster& cl) {
 static int cmd_grow(const std::string& src, const std::string& dst) {
   GrowSpec g; g.add_layers = (int)optd("--add-layers", 0); g.at = (int)optd("--at", -1); g.new_ff = (int)optd("--ff", 0);
   const uint64_t seed = (uint64_t)optd("--seed", 1); const std::string ck = opt("--ckpt", ""), out_ck = opt("--out-ckpt", "");
-  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff)) { fprintf(stderr, "usage: swarmllm grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
+  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff)) { fprintf(stderr, "usage: synczero grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
   if (!ck.empty() && out_ck.empty()) { fprintf(stderr, "--ckpt needs --out-ckpt (where the grown checkpoint goes)\n"); return 1; }
   if (std::filesystem::exists(dst + "/cluster.txt")) { fprintf(stderr, "%s already holds a model: grow writes a NEW directory\n", dst.c_str()); return 1; }
   Cluster cl; cl.open(src, true);   // RAM-resident: the source is never modified
@@ -614,7 +614,7 @@ static std::string make_owner_key(const std::string& path) {
   crypto::KeyPair k = crypto::KeyPair::generate();
   if (!auth::save_key(path, k)) throw std::runtime_error("cannot write the owner key to " + path);
   fprintf(stderr, "owner key written to %s (public key %.16s...). Whoever holds this file can train, push to and administer this swarm: keep it safe, back it up, and give it to nobody.\n"
-                  "Commands that change the swarm (dtrain, push, ctl grow ...) find it there, or use --owner-key FILE / $SWARMLLM_OWNER_KEY.\n", path.c_str(), k.pk_hex().c_str());
+                  "Commands that change the swarm (dtrain, push, ctl grow ...) find it there, or use --owner-key FILE / $SYNCZERO_OWNER_KEY.\n", path.c_str(), k.pk_hex().c_str());
   return k.pk_hex();
 }
 
@@ -624,9 +624,9 @@ static std::string make_owner_key(const std::string& path) {
 static std::string resolve_api() {
   const std::string given = opt("--node", opt("--master", ""));
   if (!given.empty()) { try { http_call(given, "GET", "/health"); return given; } catch (std::exception&) { throw std::runtime_error("no answer from " + given); } }
-  const std::string home_s = os::home_dir(); const char* home = home_s.c_str(); const std::string dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker");
+  const std::string home_s = os::home_dir(); const char* home = home_s.c_str(); const std::string dir = opt("--dir", std::string(home && *home ? home : ".") + "/.synczero/worker");
   { std::ifstream f(dir + "/api.port"); int p = 0; if (f >> p && p > 0) { const std::string a = "127.0.0.1:" + std::to_string(p); try { http_call(a, "GET", "/health"); return a; } catch (std::exception&) {} } }
-  throw std::runtime_error("no node of the swarm is running on this machine: the swarm is used by running a node of it (swarmllm node --disk .. --ram .. --threads ..); or pass --node HOST:PORT, the API address a node prints when it starts (with --token if that node is not on this machine)");
+  throw std::runtime_error("no node of the swarm is running on this machine: the swarm is used by running a node of it (synczero node --disk .. --ram .. --threads ..); or pass --node HOST:PORT, the API address a node prints when it starts (with --token if that node is not on this machine)");
 }
 static int api_error(int code, const std::string& body) {
   std::string msg = body; try { Json j = Json::parse(body); const std::string m = j.get("error").get("message").s; if (!m.empty()) msg = m; } catch (...) {}
@@ -635,8 +635,8 @@ static int api_error(int code, const std::string& body) {
   return 1;
 }
 // One streamed request; the text is handed to `piece` as it arrives. chat: /v1/messages (the text is framed as "User: ... Assistant:"), else /v1/completions (continued as is).
-static std::string token_header() {   // --token T / $SWARMLLM_TOKEN: a node token (swarmllm token); without one a request from this machine is its node's operator's
-  std::string t = opt("--token", ""); if (t.empty()) if (const char* e = getenv("SWARMLLM_TOKEN")) t = e;
+static std::string token_header() {   // --token T / $SYNCZERO_TOKEN: a node token (synczero token); without one a request from this machine is its node's operator's
+  std::string t = opt("--token", ""); if (t.empty()) if (const char* e = getenv("SYNCZERO_TOKEN")) t = e;
   return t.empty() ? "" : "Authorization: Bearer " + t + "\r\n";
 }
 static int stream_text(const std::string& addr, bool chat, const Json& messages_or_prompt, int max_tokens, double temp, const std::function<void(const std::string&)>& piece) {
@@ -650,7 +650,7 @@ static int stream_text(const std::string& addr, bool chat, const Json& messages_
     return true; }, &err, token_header());
   return code == 200 ? 0 : api_error(code, err);
 }
-// swarmllm ask "TEXT" [--chat] [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]    (no TEXT: it is read from standard input)
+// synczero ask "TEXT" [--chat] [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]    (no TEXT: it is read from standard input)
 // The model is a BASE model: by default the text is continued as it is (like `sample`); --chat frames it as a conversation turn ("User: ... Assistant:").
 static int cmd_ask() {
   std::string text; if (A.size() > 1 && A[1].rfind("--", 0) != 0) text = A[1]; else { std::string l; while (std::getline(std::cin, l)) text += l + "\n"; if (!text.empty() && text.back() == '\n') text.pop_back(); }
@@ -660,7 +660,7 @@ static int cmd_ask() {
   const int rc = stream_text(addr, chat, in, (int)optd("--max-tokens", 200), optd("--temperature", 0.8), [](const std::string& s) { fputs(s.c_str(), stdout); fflush(stdout); });
   puts(""); return rc;
 }
-// swarmllm chat [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]: a conversation in the terminal (/quit, /reset, /temp T, /max N).
+// synczero chat [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]: a conversation in the terminal (/quit, /reset, /temp T, /max N).
 static int cmd_chat() {
   const std::string addr = resolve_api(); Json messages = Json::array(); double temp = optd("--temperature", 0.8); int maxt = (int)optd("--max-tokens", 200); const bool tty = os::is_tty(0);
   if (tty) printf("chatting with the swarm through %s\n(a small BASE model: it continues text, it does not follow instructions. /quit to leave, /reset to forget, /temp T, /max N)\n", addr.c_str());
@@ -683,11 +683,11 @@ static int cmd_chat() {
 }
 
 
-// ---- `swarmllm` with no arguments (or `swarmllm setup`): become a node of the swarm by answering a few questions ---------------------------------------------------------------------------
+// ---- `synczero` with no arguments (or `synczero setup`): become a node of the swarm by answering a few questions ---------------------------------------------------------------------------
 // For someone who does not know the command line: the program says what a node is, asks what this machine may give (disk, RAM, CPU threads: always explicit, never more than said), finds the swarm on the
-// network or asks where it is - or offers to create one - writes the answers down (~/.swarmllm/node.conf) and starts the node. Next time `swarmllm` alone starts the same node without asking;
-// `swarmllm setup` asks again.
-static std::string conf_path() { return auth::home_dir() + "/.swarmllm/node.conf"; }
+// network or asks where it is - or offers to create one - writes the answers down (~/.synczero/node.conf) and starts the node. Next time `synczero` alone starts the same node without asking;
+// `synczero setup` asks again.
+static std::string conf_path() { return auth::home_dir() + "/.synczero/node.conf"; }
 static std::string trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
 static bool read_conf(std::vector<std::string>& args, std::string& when) {
   std::ifstream f(conf_path()); if (!f) return false; std::string line; args.clear(); when.clear();
@@ -695,14 +695,73 @@ static bool read_conf(std::vector<std::string>& args, std::string& when) {
   return !args.empty() && args[0] == "node";
 }
 static bool write_conf(const std::vector<std::string>& args) {
-  std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.swarmllm", ec); std::ofstream f(conf_path()); if (!f) return false;
+  std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.synczero", ec); std::ofstream f(conf_path()); if (!f) return false;
   char when[40] = ""; time_t t = time(nullptr); struct tm tmv; if (os::local_time(t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
-  f << "# swarmllm: the settings of this machine's node (made by `swarmllm setup`; `swarmllm` alone starts it, `swarmllm setup` asks again). One argument per line.\n# made " << when << "\n";
+  f << "# synczero: the settings of this machine's node (made by `synczero setup`; `synczero` alone starts it, `synczero setup` asks again). One argument per line.\n# made " << when << "\n";
   for (auto& a : args) f << a << "\n"; return (bool)f;
 }
-static std::string line_of(const std::vector<std::string>& args) { std::string s = "swarmllm"; for (auto& a : args) s += " " + (a.find(' ') == std::string::npos ? a : "'" + a + "'"); return s; }
+static std::string line_of(const std::vector<std::string>& args) { std::string s = "synczero"; for (auto& a : args) s += " " + (a.find(' ') == std::string::npos ? a : "'" + a + "'"); return s; }
+
+// ---- `synczero service install|uninstall|status|run`: the node starts by itself and comes back after a crash --------------------------------------------------------------------------------
+// install: Linux - a systemd USER unit (~/.config/systemd/user/synczero.service: runs the program without arguments, i.e. the node set up with `synczero setup`; Restart=on-failure); it starts when the
+// user logs in, or at boot after `sudo loginctl enable-linger $USER`. Windows - a scheduled task at logon that runs `synczero.exe service run`. run: a small supervisor (the same on every system, it is
+// what the Windows task runs): starts the node, passes a stop signal on to it, and starts it again after a crash (10 s, then doubling to 5 minutes; a node that ran for 10 minutes starts the count again).
+static std::string service_program() {   // the program to run: the installed launcher of a release (an update replaces it, the service keeps pointing at it), else this program
+  const std::string root = update::install_root();
+#ifdef _WIN32
+  if (!root.empty()) return root + "\\synczero.exe";
+#else
+  if (!root.empty()) return root + "/synczero";
+#endif
+  return os::exe_path();
+}
+static int service_run() {
+  sig::block_stop_signals(); static std::atomic<bool> stopping{false}; static std::atomic<long> child{0};
+  sig::on_stop([] { stopping = true; const long c = child.load(); if (c > 0) os::stop(c); });
+  const std::string prog = service_program(); const std::string log = auth::home_dir() + "/.synczero/service.log"; std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.synczero", ec);
+  int delay = 10; fprintf(stderr, "synczero service: keeping %s running (log: %s)\n", prog.c_str(), log.c_str());
+  while (!stopping) {
+    os::SpawnOpts o; o.log_file = log; const auto t0 = std::chrono::steady_clock::now(); const long pid = os::spawn(prog, {prog}, o); int rc = -1;
+    if (pid < 0) fprintf(stderr, "synczero service: cannot start %s\n", prog.c_str()); else { child = pid; while (!os::reap(pid, &rc)) std::this_thread::sleep_for(std::chrono::milliseconds(500)); child = 0; }
+    if (stopping || rc == 0) return stopping ? 0 : rc;   // (stopped, or the node ended on purpose)
+    const double ran = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); if (ran > 600) delay = 10;
+    fprintf(stderr, "synczero service: the node ended with code %d after %.0f s; starting it again in %d s\n", rc, ran, delay);
+    for (int i = 0; i < delay * 2 && !stopping; i++) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    delay = std::min(300, delay * 2);
+  }
+  return 0;
+}
+static int service_cmd(const std::string& what) {
+  std::string out; const std::string prog = service_program();
+  if (what == "run") return service_run();
+  if (what != "install" && what != "uninstall" && what != "status") { fprintf(stderr, "usage: synczero service install | uninstall | status\n  install: the node of this machine (set up with `synczero setup`) starts by itself when you log in and is started again after a crash\n"); return 2; }
+#ifdef _WIN32
+  if (what == "install") {
+    std::vector<std::string> a; std::string when; if (!read_conf(a, when)) { fprintf(stderr, "no node is set up here yet: run `synczero` once (it asks a few questions), then `synczero service install`\n"); return 1; }
+    if (!update::run({"schtasks", "/Create", "/TN", "synczero", "/SC", "ONLOGON", "/TR", "\"" + prog + "\" service run", "/F"}, &out)) { fprintf(stderr, "cannot create the scheduled task: %s\n", out.c_str()); return 1; }
+    update::run({"schtasks", "/Run", "/TN", "synczero"}, &out);
+    printf("installed: a scheduled task \"synczero\" starts the node when you log in, and again after a crash (log: %s)\nstop it: synczero service uninstall\n", (auth::home_dir() + "/.synczero/service.log").c_str()); return 0;
+  }
+  if (what == "uninstall") { update::run({"schtasks", "/End", "/TN", "synczero"}, &out); const bool ok = update::run({"schtasks", "/Delete", "/TN", "synczero", "/F"}, &out); printf("%s\n", ok ? "removed: the node no longer starts by itself (a running one is stopped)" : ("nothing to remove: " + out).c_str()); return ok ? 0 : 1; }
+  update::run({"schtasks", "/Query", "/TN", "synczero"}, &out); printf("%s\n", out.c_str()); return 0;
+#else
+  const std::string unit_dir = auth::home_dir() + "/.config/systemd/user", unit = unit_dir + "/synczero.service";
+  if (!update::run({"systemctl", "--user", "--version"}, &out)) { fprintf(stderr, "systemd is not available here (systemctl --user failed). `synczero service run` does the same job in a terminal or from cron: it starts the node and starts it again after a crash.\n"); return 1; }
+  if (what == "install") {
+    std::vector<std::string> a; std::string when; if (!read_conf(a, when)) { fprintf(stderr, "no node is set up here yet: run `synczero` once (it asks a few questions), then `synczero service install`\n"); return 1; }
+    std::error_code ec; std::filesystem::create_directories(unit_dir, ec);
+    { std::ofstream f(unit); if (!f) { fprintf(stderr, "cannot write %s\n", unit.c_str()); return 1; }
+      f << "[Unit]\nDescription=synczero node (a computer of the swarm)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=" << prog << "\nRestart=on-failure\nRestartSec=10\nKillSignal=SIGTERM\nTimeoutStopSec=300\n\n[Install]\nWantedBy=default.target\n"; }
+    update::run({"systemctl", "--user", "daemon-reload"}, &out);
+    if (!update::run({"systemctl", "--user", "enable", "--now", "synczero.service"}, &out)) { fprintf(stderr, "cannot start the service: %s\n", out.c_str()); return 1; }
+    printf("installed: %s\nthe node runs now, starts when you log in, and is started again after a crash.\nTo start it at BOOT without logging in: sudo loginctl enable-linger $USER\nlook: synczero service status | journalctl --user -u synczero -f      remove: synczero service uninstall\n", unit.c_str()); return 0;
+  }
+  if (what == "uninstall") { update::run({"systemctl", "--user", "disable", "--now", "synczero.service"}, &out); std::error_code ec; const bool had = std::filesystem::remove(unit, ec); update::run({"systemctl", "--user", "daemon-reload"}, &out); printf("%s\n", had ? "removed: the node no longer starts by itself (a running one is stopped)" : "nothing to remove"); return 0; }
+  update::run({"systemctl", "--user", "status", "synczero.service", "--no-pager"}, &out); printf("%s\n", out.c_str()); return 0;
+#endif
+}
 static size_t mem_total_bytes() { return os::mem_total_bytes(); }
-// Returns the arguments of `swarmllm node ...` that the person chose (empty: nothing to start). `in` is where the answers come from (a terminal, or a pipe in the tests).
+// Returns the arguments of `synczero node ...` that the person chose (empty: nothing to start). `in` is where the answers come from (a terminal, or a pipe in the tests).
 static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   auto ask = [&](const std::string& q, const std::string& def) -> std::string {
     printf("%s%s%s: ", q.c_str(), def.empty() ? "" : " [", def.empty() ? "" : (def + "]").c_str()); fflush(stdout);
@@ -710,14 +769,14 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
     l = trim(l); if (!tty) printf("%s\n", l.c_str()); return l.empty() ? def : l; };
   auto yes = [&](const std::string& q, bool def) { for (;;) { const std::string a = ask(q + (def ? " (y/n)" : " (y/n)"), def ? "y" : "n"); if (a[0] == 'y' || a[0] == 'Y') return true; if (a[0] == 'n' || a[0] == 'N') return false; printf("  please answer y or n\n"); } };
   auto size_ok = [&](const std::string& s, const char* what) -> bool { const size_t v = parse_size(s); if (v == 0) { printf("  '%s' is not a size for the %s: write it like 8G, 500M or 2T\n", s.c_str(), what); return false; } return true; };
-  printf("\nswarmllm - a language model that lives on many computers\n\n"
+  printf("\nsynczero - a language model that lives on many computers\n\n"
          "This computer can become a NODE of the swarm. A node keeps a part of the model on its disk, computes with some of its CPU threads and answers requests. You decide how much of this\n"
          "machine it may use; it will never use more than you say here, and you can stop it any time (Ctrl-C: it finishes cleanly).\n\n");
-  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); const std::string home = auth::home_dir(); std::error_code ec; std::filesystem::create_directories(home + "/.swarmllm", ec);
-  const std::error_code ec0 = ec; const auto spc = std::filesystem::space(home + "/.swarmllm", ec); const size_t freeb = ec ? 0 : (size_t)spc.available; (void)ec0;
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); const std::string home = auth::home_dir(); std::error_code ec; std::filesystem::create_directories(home + "/.synczero", ec);
+  const std::error_code ec0 = ec; const auto spc = std::filesystem::space(home + "/.synczero", ec); const size_t freeb = ec ? 0 : (size_t)spc.available; (void)ec0;
   printf("This computer has %u CPU threads, %s of memory and %s free on the disk that holds your home directory.\n\n", hw, hs((double)ram).c_str(), hs((double)freeb).c_str());
   std::vector<std::string> a = {"node"};
-  const std::string dir = ask("Where may the node keep its data (the model's pieces)?", home + "/.swarmllm/worker"); a.push_back("--dir"); a.push_back(dir);
+  const std::string dir = ask("Where may the node keep its data (the model's pieces)?", home + "/.synczero/worker"); a.push_back("--dir"); a.push_back(dir);
   std::string disk; do disk = ask("How much DISK space may it use for its part of the model?", "8G"); while (!size_ok(disk, "disk"));
   if (parse_size(disk) > freeb && freeb > 0) printf("  note: that is more than the %s that is free now\n", hs((double)freeb).c_str());
   std::string mem; do mem = ask("How much MEMORY (RAM) may it use?", ram >= (4ull << 30) ? "1G" : "512M"); while (!size_ok(mem, "memory"));
@@ -747,17 +806,17 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
     }
   }
   printf("\nThis is what will be started (you can run exactly this line yourself any time):\n\n    %s\n\n", line_of(a).c_str());
-  if (!write_conf(a)) printf("(could not save the settings in %s)\n", conf_path().c_str()); else printf("The settings are saved: next time `swarmllm` alone starts this node without asking; `swarmllm setup` asks again.\n");
-  if (!yes("Start the node now?", true)) { printf("Not started. Start it later with: swarmllm\n"); return {}; }
+  if (!write_conf(a)) printf("(could not save the settings in %s)\n", conf_path().c_str()); else printf("The settings are saved: next time `synczero` alone starts this node without asking; `synczero setup` asks again.\n");
+  if (!yes("Start the node now?", true)) { printf("Not started. Start it later with: synczero\n"); return {}; }
   return a;
 }
 
 // A build that does not pass the arithmetic self-test (src/numerics.hpp) would make a swarm's results differ in the last bits: it does not take part.
 static bool require_verified_numerics() {
   if (numerics_verified()) return true;
-  fprintf(stderr, "This build of swarmllm does not compute the reference arithmetic (its self-test hash is %s, the reference's %016llx), so it would make a swarm's results differ in the last bits. It refuses to take part.\n"
+  fprintf(stderr, "This build of synczero does not compute the reference arithmetic (its self-test hash is %s, the reference's %016llx), so it would make a swarm's results differ in the last bits. It refuses to take part.\n"
           "Likely causes: a compiler flag that changes floating-point results (-ffast-math, -ffp-contract=fast), or a CPU or OS whose floating point is not IEEE-754.\n"
-          "Build it with this repository's CMakeLists.txt, or use a release. (swarmllm version says more.)\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
+          "Build it with this repository's CMakeLists.txt, or use a release. (synczero version says more.)\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
   return false;
 }
 
@@ -767,14 +826,16 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
     const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
-    if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: swarmllm setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
-    else if (!again && !os::is_tty(0)) { fprintf(stderr, "swarmllm takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: swarmllm node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
+    if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: synczero setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
+    else if (!again && !os::is_tty(0)) { fprintf(stderr, "synczero takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: synczero node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
     else { try { A = interactive_setup(std::cin, os::is_tty(0)); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; } if (A.empty()) return 0; }
   }
+  if (A.size() >= 2 && A[0] == "service") return service_cmd(A[1]);
+  if (A.size() == 1 && A[0] == "service") return service_cmd("");
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
   auth::trainer_key_override() = opt("--trainer-key", "");   // the node key of a node the owner allowed to train (the swarm runs its trainer with it)
-  auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)
-  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "version" || A[0] == "grow" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
+  auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SYNCZERO_OWNER_KEY, ~/.synczero/owner.key, ~/.synczero/worker/owner.key)
+  if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "version" || A[0] == "grow" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: synczero init|status|train|sample|serve <cluster_dir> [options]\n"
       "  cluster-init --dir D --layers 8 --d 128 --replication 2 | master --dir D --port 7000 --http 7080\n  data add PATH... [--chunk 4M] [--source FILE | --source-name N --source-license L] | data list | data sources | data cat [FILE] | data clear   (the corpus that lives in the swarm; dtrain without --data trains on it)\n  tokenizer train PATH... --vocab 8192 --out FILE | tokenizer stats FILE PATH... | tokenizer encode FILE TEXT | tokenizer decode FILE ID...   (a byte-pair-encoding tokenizer learned from text)\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8 [--seed S]\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
@@ -787,13 +848,13 @@ int main(int argc, char** argv) {
       if (A[1] == "verify" && A.size() > 4) { const std::string m = slurp(A[4]); printf("%d\n", crypto::verify_hex(A[2], m, A[3]) ? 1 : 0); return 0; }
       return 2;
     }
-    if (A[0] == "owner") {   // swarmllm owner show | init [--out FILE]
-      if (A.size() > 1 && A[1] == "init") { const std::string out = opt("--out", auth::home_dir() + "/.swarmllm/owner.key"); std::filesystem::create_directories(std::filesystem::path(out).parent_path()); const std::string pk = make_owner_key(out); printf("public key: %s\n", pk.c_str()); return 0; }
-      const std::string f = auth::find_owner_key(); crypto::KeyPair k; if (f.empty() || !auth::load_key(f, k)) { fprintf(stderr, "no owner key found (looked at --owner-key, $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)\n"); return 1; }
+    if (A[0] == "owner") {   // synczero owner show | init [--out FILE]
+      if (A.size() > 1 && A[1] == "init") { const std::string out = opt("--out", auth::home_dir() + "/.synczero/owner.key"); std::filesystem::create_directories(std::filesystem::path(out).parent_path()); const std::string pk = make_owner_key(out); printf("public key: %s\n", pk.c_str()); return 0; }
+      const std::string f = auth::find_owner_key(); crypto::KeyPair k; if (f.empty() || !auth::load_key(f, k)) { fprintf(stderr, "no owner key found (looked at --owner-key, $SYNCZERO_OWNER_KEY, ~/.synczero/owner.key, ~/.synczero/worker/owner.key)\n"); return 1; }
       printf("owner key: %s\npublic key: %s\n", f.c_str(), k.pk_hex().c_str()); return 0;
     }
-    if (A[0] == "token") {   // swarmllm token [--days 30] [--dir NODE_DIR]: a bearer token for THIS node (use it as ANTHROPIC_AUTH_TOKEN / --token): requests carrying it are charged to this node's budget
-      const std::string dir = opt("--dir", auth::home_dir() + "/.swarmllm/worker"); crypto::KeyPair k; std::string id; { std::ifstream f(dir + "/worker.id"); f >> id; }
+    if (A[0] == "token") {   // synczero token [--days 30] [--dir NODE_DIR]: a bearer token for THIS node (use it as ANTHROPIC_AUTH_TOKEN / --token): requests carrying it are charged to this node's budget
+      const std::string dir = opt("--dir", auth::home_dir() + "/.synczero/worker"); crypto::KeyPair k; std::string id; { std::ifstream f(dir + "/worker.id"); f >> id; }
       if (!auth::load_key(dir + "/node.key", k) || id.empty()) { fprintf(stderr, "no node here: %s has no worker.id / node.key (start a node first, or give --dir)\n", dir.c_str()); return 1; }
       printf("%s\n", auth::make_node_token(k, id, (long)(optd("--days", 30) * 86400)).c_str()); return 0;
     }
@@ -808,31 +869,31 @@ int main(int argc, char** argv) {
       printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
-    if (A[0] == "release") {   // swarmllm release push PACKAGE.tar.gz: the owner puts a release into the swarm; its nodes install it by themselves, one at a time (src/update.hpp)
-      if (A.size() < 3 || A[1] != "push") { fprintf(stderr, "usage: swarmllm release push swarmllm-VERSION-PLATFORM.(tar.gz|zip) [--version V] [--platform P] [--numerics CLASS] [--master HOST:PORT]\nneeds the owner key; the nodes check the signature with it, so nothing else vouches for the release\n"); return 2; }
+    if (A[0] == "release") {   // synczero release push PACKAGE.tar.gz: the owner puts a release into the swarm; its nodes install it by themselves, one at a time (src/update.hpp)
+      if (A.size() < 3 || A[1] != "push") { fprintf(stderr, "usage: synczero release push synczero-VERSION-PLATFORM.(tar.gz|zip) [--version V] [--platform P] [--numerics CLASS] [--master HOST:PORT]\nneeds the owner key; the nodes check the signature with it, so nothing else vouches for the release\n"); return 2; }
       std::ifstream in(A[2], std::ios::binary); if (!in) { fprintf(stderr, "cannot read %s\n", A[2].c_str()); return 1; } const std::string pkg((std::istreambuf_iterator<char>(in)), {});
       std::string ver = opt("--version", ""), plat = opt("--platform", ""), numc = opt("--numerics", ""); std::string base = std::filesystem::path(A[2]).filename().string();
-      if ((ver.empty() || plat.empty()) && base.rfind("swarmllm-", 0) == 0) { std::string rest = base.substr(9); size_t e = rest.find(".tar.gz"); if (e == std::string::npos) e = rest.find(".zip"); if (e != std::string::npos) rest.resize(e); size_t d = rest.find("-linux-"); if (d == std::string::npos) d = rest.find("-windows-"); if (d != std::string::npos) { if (ver.empty()) ver = rest.substr(0, d); if (plat.empty()) plat = rest.substr(d + 1); } }
-      if (ver.empty() || plat.empty()) { fprintf(stderr, "which release is this? name the file swarmllm-VERSION-PLATFORM.tar.gz (or .zip) or pass --version and --platform\n"); return 2; }
-      const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "no owner key found (--owner-key FILE, $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key): only the owner can put a release into the swarm\n"); return 1; }
+      if ((ver.empty() || plat.empty()) && base.rfind("synczero-", 0) == 0) { std::string rest = base.substr(9); size_t e = rest.find(".tar.gz"); if (e == std::string::npos) e = rest.find(".zip"); if (e != std::string::npos) rest.resize(e); size_t d = rest.find("-linux-"); if (d == std::string::npos) d = rest.find("-windows-"); if (d != std::string::npos) { if (ver.empty()) ver = rest.substr(0, d); if (plat.empty()) plat = rest.substr(d + 1); } }
+      if (ver.empty() || plat.empty()) { fprintf(stderr, "which release is this? name the file synczero-VERSION-PLATFORM.tar.gz (or .zip) or pass --version and --platform\n"); return 2; }
+      const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "no owner key found (--owner-key FILE, $SYNCZERO_OWNER_KEY, ~/.synczero/owner.key): only the owner can put a release into the swarm\n"); return 1; }
 #ifdef _WIN32
       if (numc.empty()) numc = numerics_class();   // (a Windows owner: the package is checked in CI to compute what this program computes)
 #endif
       if (numc.empty() && plat != update::platform_name()) { numc = numerics_class(); fprintf(stderr, "(the package is for %s and cannot be run here: its arithmetic class is taken to be this program's, %s - the release build checks that)\n", plat.c_str(), numc.c_str()); }
       if (numc.empty()) {   // what arithmetic does the program in the package compute? Unpack it and ask it.
-        char tmpl[] = "/tmp/swarmllm-release-XXXXXX"; if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; } const std::string td = tmpl; std::string said;
-        if (update::run({"tar", "-xzf", A[2], "-C", td, "--no-same-owner"})) for (auto& e : std::filesystem::directory_iterator(td)) if (e.is_directory()) update::run({e.path().string() + "/swarmllm", "version"}, &said);
+        char tmpl[] = "/tmp/synczero-release-XXXXXX"; if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; } const std::string td = tmpl; std::string said;
+        if (update::run({"tar", "-xzf", A[2], "-C", td, "--no-same-owner"})) for (auto& e : std::filesystem::directory_iterator(td)) if (e.is_directory()) update::run({e.path().string() + "/synczero", "version"}, &said);
         std::filesystem::remove_all(td); const size_t a = said.find("arithmetic: "); if (a != std::string::npos) { std::istringstream is(said.substr(a + 12)); is >> numc; }
         if (numc.empty()) { fprintf(stderr, "cannot tell which arithmetic the package computes (its program does not run here): pass --numerics portable-1\n"); return 1; }
       }
       const update::Manifest m = update::Manifest::make(*ok, ver, plat, numc, pkg); if (!m.well_formed()) { fprintf(stderr, "version, platform or arithmetic class has a character that does not belong in a release name\n"); return 2; }
       try { const std::string r = auth::admin_call(resolve_http(opt("--master", "")), "/admin/update", m.line() + "\n" + pkg); Json j = Json::parse(r);
         if (!j.get("ok").b) { fprintf(stderr, "refused: %s\n", j.get("message").s.c_str()); return 1; }
-        printf("release %s (%s, arithmetic %s, %.1f MB) is in the swarm: %s\n(watch it spread: swarmllm ctl status - the UPDATE line)\n", ver.c_str(), plat.c_str(), numc.c_str(), pkg.size() / 1e6, j.get("message").s.c_str()); return 0;
+        printf("release %s (%s, arithmetic %s, %.1f MB) is in the swarm: %s\n(watch it spread: synczero ctl status - the UPDATE line)\n", ver.c_str(), plat.c_str(), numc.c_str(), pkg.size() / 1e6, j.get("message").s.c_str()); return 0;
       } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     }
     if (A[0] == "version") {
-      printf("swarmllm %s\narithmetic: %s (%s)\n", SWARMLLM_VERSION, numerics_class().c_str(), numerics_build().c_str());
+      printf("synczero %s\narithmetic: %s (%s)\n", SYNCZERO_VERSION, numerics_class().c_str(), numerics_build().c_str());
       if (!numerics_verified()) printf("THIS BUILD DOES NOT COMPUTE THE REFERENCE ARITHMETIC (self-test hash %s, expected %016llx): it would refuse to join a swarm.\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
       return 0;
     }
@@ -844,7 +905,7 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "master") {   if (!require_verified_numerics()) return 3;   // control port for workers + the public HTTP API (Anthropic/OpenAI/admin) on --http. Started by hand to create a swarm's first leader, or by a worker that won an election (--child).
       const std::string mdir = opt("--dir", ""); bool child = false; for (auto& a : A) if (a == "--child") child = true;
-      Master m(mdir); DistBackend be(m); std::string host = opt("--host", "127.0.0.1"), name = opt("--name", "swarmllm-0"); int http = (int)optd("--http", 7080);
+      Master m(mdir); DistBackend be(m); std::string host = opt("--host", "127.0.0.1"), name = opt("--name", "synczero-0"); int http = (int)optd("--http", net::default_http_port());
       for (auto& a : A) if (a == "--batch") m.set_batching(true);
       m.set_host_node(opt("--node-id", ""));   // set when a node runs this master: requests from this machine are that node's operator's
       unsigned long term = (unsigned long)optd("--term", 0);
@@ -852,14 +913,14 @@ int main(int argc, char** argv) {
       else {
         unsigned long seen = 0; std::string where;
         if (other_leader_alive(mdir, m.swarm_id(), seen, where)) {
-          fprintf(stderr, "a leader (term %lu) is already running at %s: this swarm does not need another master here. Add this machine as a worker instead: swarmllm worker --master %s ...\n", seen, where.c_str(), where.c_str()); return 2; }
+          fprintf(stderr, "a leader (term %lu) is already running at %s: this swarm does not need another master here. Add this machine as a worker instead: synczero worker --master %s ...\n", seen, where.c_str(), where.c_str()); return 2; }
         if (term == 0) term = std::max(m.term(), seen) + 1;
       }
       m.set_term(term); m.set_announce_file(opt("--announce", ""));
       Server srv(be, name); std::thread([&] { srv.run(host, http); }).detach();
       for (int i = 0; i < 100 && srv.port() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
       m.set_info(host, srv.port());
-      m.run(host, (int)optd("--port", 7000)); return 0;
+      m.run(host, (int)optd("--port", net::default_ctl_port())); return 0;
     }
     if (A[0] == "worker") {
       sig::block_stop_signals();   // before any thread exists: the node's stop signals are taken by one thread (src/signals.hpp)
@@ -878,7 +939,7 @@ int main(int argc, char** argv) {
       { const std::string wb = opt("--write-budget", "auto"); wo.write_budget = wb == "auto" ? -1 : (long long)parse_size(wb); }   // bytes per 24 h for deferrable writes; 0 = unlimited
       wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
-      wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
+      wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.synczero/worker"); wo.nice = (int)optd("--nice", 10);
       wo.eligible = !nomaster; wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
@@ -890,7 +951,7 @@ int main(int argc, char** argv) {
       const bool holds_state = std::filesystem::exists(wo.dir + "/master-state/master.txt");
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
         std::string want_id; { std::ifstream f(wo.dir + "/swarm.id"); f >> want_id; }   // a directory that belongs to the swarm only follows it
-        const bool after_update = getenv("SWARMLLM_AFTER_UPDATE") != nullptr; os::unset_env("SWARMLLM_AFTER_UPDATE"); const auto t_start = std::chrono::steady_clock::now();
+        const bool after_update = getenv("SYNCZERO_AFTER_UPDATE") != nullptr; os::unset_env("SYNCZERO_AFTER_UPDATE"); const auto t_start = std::chrono::steady_clock::now();
         for (;;) {
           std::vector<beacon::Info> m; for (auto& i : beacon::discover(4.0, false)) if (want_id.empty() || i.swarm_id == want_id) m.push_back(i);   // (the whole window: a swarm announces every 2 s, and a second one must be heard before this node decides)
           if (m.size() == 1) {
@@ -899,7 +960,7 @@ int main(int argc, char** argv) {
           if (m.size() > 1) { std::string l; for (auto& i : m) l += " " + i.swarm_id.substr(0, 8); fprintf(stderr, "more than one swarm announces itself on this network (%s): there must be only one. Stop the others, or choose a leader with --master HOST:PORT.\n", l.substr(1).c_str()); return 2; }
           if (holds_state && !nomaster && after_update && std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() < 25.0) { fprintf(stderr, "restarted by an update: looking for the swarm's leader (the other nodes may be electing one) ...\n"); continue; }
           if (holds_state && !nomaster) {   // nobody leads: this node has the swarm's state, so it takes over after the usual silence (an election of one)
-            wo.master_host = "127.0.0.1"; wo.master_port = 7000; fprintf(stderr, "no swarm announces itself, but this node holds the state of one: it will lead it again\n"); break; }
+            wo.master_host = "127.0.0.1"; wo.master_port = net::default_ctl_port(); fprintf(stderr, "no swarm announces itself, but this node holds the state of one: it will lead it again\n"); break; }
           if (is_new) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create the swarm.)
             static std::mt19937 rng{std::random_device{}()}; std::this_thread::sleep_for(std::chrono::milliseconds(std::uniform_int_distribution<int>(0, 2000)(rng)));
             if (!beacon::discover(2.5, false).empty()) continue;   // somebody else created it meanwhile: the loop above now tells this node so
@@ -909,12 +970,12 @@ int main(int argc, char** argv) {
             if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", wo.dir + "/owner.key"));
             const std::string tokt = tokenizer_option(c);   // (the model's vocabulary is the tokenizer's)
             Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), owner_pk, tokt);
-            wo.lead_now = true; wo.http_hint = opt("--http-port", "7080"); wo.master_host = "127.0.0.1"; wo.master_port = 7000;
+            wo.lead_now = true; wo.http_hint = opt("--http-port", std::to_string(net::default_http_port())); wo.master_host = "127.0.0.1"; wo.master_port = net::default_ctl_port();
             fprintf(stderr, "no swarm found: creating it (%zu parameters, %zu shards, replication %d); this node leads it and is a worker like any other\n", count_params(c), shard_names(c).size(), R);
             break; }
           fprintf(stderr, "no swarm has announced itself on this network yet - waiting (give --master HOST:PORT, or start the swarm with --new and the model's size)\n");
         }
-      } else if (cpos == std::string::npos) { wo.master_host = mh; wo.master_port = 7000; } else { wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); }
+      } else if (cpos == std::string::npos) { wo.master_host = mh; wo.master_port = net::default_ctl_port(); } else { wo.master_host = mh.substr(0, cpos); wo.master_port = atoi(mh.c_str() + cpos + 1); }
       wo.disk_quota = disk; wo.ram_quota = ram; wo.prefetch = prefetch;
       wo.policy = opt("--ram-policy", "scan") == "lru" ? ShardCache::Policy::Lru : ShardCache::Policy::Scan; wo.threads = (int)optd("--threads", 2); wo.kv_frac = optd("--kv-max", 0.5);
       set_threads(wo.threads); Worker(wo).run(); return 0;
@@ -937,13 +998,13 @@ int main(int argc, char** argv) {
     if (A[0] == "tokenizer") return cmd_tokenizer();
     if (A[0] == "backup") return cmd_backup();
     if (A[0] == "restore") return cmd_restore();
-    if (A[0] == "ctl") {  // swarmllm ctl HOST:HTTPPORT status | health | replication N
+    if (A[0] == "ctl") {  // synczero ctl HOST:HTTPPORT status | health | replication N
       const bool has_addr = A[1].find(':') != std::string::npos; const size_t k = has_addr ? 2 : 1;   // "ctl status" finds the leader on the network by itself
       std::string what = A.size() > k ? A[k] : "status"; std::string addr;
       try { addr = resolve_http(has_addr ? A[1] : ""); }
       catch (std::exception&) { if (!has_addr && (what == "status" || what == "health") && print_hibernation(node_dir_for_status())) return what == "health" ? 3 : 0; throw; }   // nothing awake, but this machine keeps the model: hibernation
       if (what == "replication") { printf("%s\n", auth::admin_call(addr, "/admin/replication", "{\"replication\":" + A[k + 1] + "}").c_str()); return 0; }
-      if (what == "budget") {   // swarmllm ctl [HOST:HTTP] budget [capacity N|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]: the fair-use policy (the owner's)
+      if (what == "budget") {   // synczero ctl [HOST:HTTP] budget [capacity N|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]: the fair-use policy (the owner's)
         Json b = Json::object(); bool any = false;
         for (size_t i = k + 1; i + 1 < A.size(); i += 2) {
           const std::string key = A[i], v = A[i + 1]; const double num = v == "auto" ? 0 : atof(v.c_str()); any = true;
@@ -953,22 +1014,22 @@ int main(int argc, char** argv) {
         if (!any) { print_cluster(Json::parse(http_call(addr, "GET", "/status"))); return 0; }
         printf("%s\n", auth::admin_call(addr, "/admin/budget", b.dump()).c_str()); return 0;
       }
-      if (what == "trainer") {   // swarmllm ctl [HOST:HTTP] trainer [list | allow NODE | remove NODE]: which nodes may train besides the owner's (the owner allows a node, e.g. one that runs around the clock)
+      if (what == "trainer") {   // synczero ctl [HOST:HTTP] trainer [list | allow NODE | remove NODE]: which nodes may train besides the owner's (the owner allows a node, e.g. one that runs around the clock)
         const std::string sub = A.size() > k + 1 ? A[k + 1] : "list";
         if (sub == "allow" || sub == "remove") {
-          if (A.size() <= k + 2) { fprintf(stderr, "usage: swarmllm ctl trainer allow NODE | remove NODE   (NODE: the node's ID, or the start of it, as ctl status shows it)\n"); return 2; }
+          if (A.size() <= k + 2) { fprintf(stderr, "usage: synczero ctl trainer allow NODE | remove NODE   (NODE: the node's ID, or the start of it, as ctl status shows it)\n"); return 2; }
           const std::string who = A[k + 2]; Json r = Json::parse(auth::admin_call(addr, "/admin/trainer", Json::object().set(sub, who).dump()));
           if (!r.get("ok").b) { fprintf(stderr, "%s\n", r.get("message").s.c_str()); return 1; }
-          if (sub == "allow") printf("node %s may train from now on: the owner's key is not needed on it. It signs training runs with its own key and nothing else (no push, no corpus, no policy); `swarmllm ctl trainer remove %s` takes it back\n", net::disp(r.get("node").s).c_str(), who.c_str());
+          if (sub == "allow") printf("node %s may train from now on: the owner's key is not needed on it. It signs training runs with its own key and nothing else (no push, no corpus, no policy); `synczero ctl trainer remove %s` takes it back\n", net::disp(r.get("node").s).c_str(), who.c_str());
           else printf("node %s may not train any more (a run it has started ends at its next lease)\n", net::disp(r.get("node").s).c_str());
           return 0;
         }
         Json st = Json::parse(http_call(addr, "GET", "/status")); const auto& tl = st.get("master").get("trainers").a;
-        if (tl.empty()) printf("no node has been allowed to train: only the owner's key trains (swarmllm ctl trainer allow NODE)\n");
+        if (tl.empty()) printf("no node has been allowed to train: only the owner's key trains (synczero ctl trainer allow NODE)\n");
         else { printf("nodes the owner allowed to train (besides the owner's key):\n"); for (auto& e : tl) printf("  %s  (key %.16s...)\n", e.get("label").s.c_str(), e.get("pk").s.c_str()); }
         return 0;
       }
-      if (what == "train") {   // swarmllm ctl [HOST:HTTP] train [on [OPTIONS] | off | status]: should the swarm train by itself?
+      if (what == "train") {   // synczero ctl [HOST:HTTP] train [on [OPTIONS] | off | status]: should the swarm train by itself?
         const std::string sub = A.size() > k + 1 ? A[k + 1] : "status";
         if (sub == "on" || sub == "off") {
           std::string args; for (size_t i = k + 2; i < A.size(); i++) { if (A[i] == "--owner-key" || A[i] == "--master") { i++; continue; } args += (args.empty() ? "" : " ") + A[i]; }
@@ -979,11 +1040,11 @@ int main(int argc, char** argv) {
           Json st = Json::parse(http_call(addr, "GET", "/status")); const long able = (long)st.get("life").get("trainer_nodes").num();
           printf("the swarm trains by itself from now on%s%s: whenever the model is whole, a node that holds the owner's key keeps one trainer running - also after the whole swarm was switched off and on again\n", args.empty() ? "" : " with ", intent::normalize(args).c_str());
           if (!able) printf("note: no running node holds the owner's key (<dir>/owner.key): training starts when one is up\n");
-          if (st.get("data").get("shards").num() == 0) printf("note: the swarm holds no corpus yet: swarmllm data add FILE\n");
+          if (st.get("data").get("shards").num() == 0) printf("note: the swarm holds no corpus yet: synczero data add FILE\n");
           return 0;
         }
         Json st = Json::parse(http_call(addr, "GET", "/status")); const Json& lf = st.get("life"); const Json& tr = st.get("training");
-        printf("the swarm %s%s\n", lf.get("train_intent").b ? "trains by itself" : "does not train by itself", lf.get("train_intent").b ? (" (" + (lf.get("train_args").s.empty() ? std::string("default options") : lf.get("train_args").s) + ")").c_str() : " (swarmllm ctl train on)");
+        printf("the swarm %s%s\n", lf.get("train_intent").b ? "trains by itself" : "does not train by itself", lf.get("train_intent").b ? (" (" + (lf.get("train_args").s.empty() ? std::string("default options") : lf.get("train_args").s) + ")").c_str() : " (synczero ctl train on)");
         printf("state: %s | training: %s", lf.get("state").s.c_str(), lf.get("training").s.c_str());
         if (tr.get("active").b) printf(" (trainer %s, step %ld, loss %.3f)", tr.get("trainer").s.c_str(), (long)tr.get("step").num(), tr.get("loss").num());
         printf(" | nodes that can run the trainer: %ld, running one: %ld\n", (long)lf.get("trainer_nodes").num(), (long)lf.get("trainers_running").num());
@@ -991,7 +1052,7 @@ int main(int argc, char** argv) {
         return 0;
       }
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
-      if (what == "grow") {   // swarmllm ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
+      if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
         const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
         Json r = Json::parse(auth::admin_call(addr, "/admin/grow", body)); puts(r.get("message").s.c_str()); return r.get("ok").b ? 0 : 1;
       }
@@ -1030,7 +1091,7 @@ int main(int argc, char** argv) {
     if (tk && tk->vocab() != cl.cfg.vocab) { fprintf(stderr, "error: %s has %d symbols but the model's vocabulary is %d\n", tokenizer_file(dir).c_str(), tk->vocab(), cl.cfg.vocab); return 1; }
     if (cmd == "status") { print_status(cl); if (tk) printf("tokenizer: %d symbols (hash %.16s)\n", tk->vocab(), tk->hash().c_str()); return 0; }
     Model m(cl.cfg, cl.resolver());
-    if (cmd == "diff") {   // swarmllm diff DIR_A DIR_B : per tensor, how many weights differ (bitwise) and by how much
+    if (cmd == "diff") {   // synczero diff DIR_A DIR_B : per tensor, how many weights differ (bitwise) and by how much
       Cluster cb; cb.open(A.size() > 2 ? A[2] : ""); Model mb(cb.cfg, cb.resolver()); size_t nd_total = 0;
       for (auto& sp : model_specs(cl.cfg)) {
         const float* x = m.W(sp.name); const float* y = mb.W(sp.name); size_t n = spec_numel(sp), nd = 0; double mx = 0;
@@ -1116,7 +1177,7 @@ int main(int argc, char** argv) {
       m.generate(t, (int)optd("--n", 200), (float)optd("--temp", 0.8), 40, rng, [&](int b) { if (!tk) { putchar(b); return true; } if (b == tk->end_of_text()) return false; const std::string s = tk->token_bytes(b); fwrite(s.data(), 1, s.size(), stdout); return true; }); puts("");
       return 0;
     }
-    if (cmd == "eval") {   // swarmllm eval MODEL_DIR --data FILE_OR_DIR [--windows 200]: how well does the model predict text it has not seen? Evenly spaced windows over all of it; bits per byte, whatever the tokenizer
+    if (cmd == "eval") {   // synczero eval MODEL_DIR --data FILE_OR_DIR [--windows 200]: how well does the model predict text it has not seen? Evenly spaced windows over all of it; bits per byte, whatever the tokenizer
       std::string data = load_corpus(opt("--data", "")); const int T = cl.cfg.ctx, nwin = std::max(1, (int)optd("--windows", 200)); const size_t span = tk ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;
       if (data.size() < 2 * span) { fprintf(stderr, "need --data with at least %zu bytes\n", 2 * span); return 1; }
       std::vector<int> s(T + 1); double nats = 0, bytes = 0, toks = 0; const size_t room = data.size() - span - 1;
@@ -1127,7 +1188,7 @@ int main(int argc, char** argv) {
       printf("%d windows of %d tokens (%.0f bytes of text, %.2f bytes per token): loss %.4f nats per token = %.4f bits per byte (perplexity %.2f per token)\n", nwin, T, bytes, bytes / toks, nats / toks, nats / bytes / std::log(2.0), std::exp(nats / toks));
       return 0;
     }
-    if (cmd == "serve") { LocalBackend be(m, cl, tk.get()); Server(be, opt("--name", "swarmllm-0")).run(opt("--host", "127.0.0.1"), (int)optd("--port", 8080)); return 0; }
+    if (cmd == "serve") { LocalBackend be(m, cl, tk.get()); Server(be, opt("--name", "synczero-0")).run(opt("--host", "127.0.0.1"), (int)optd("--port", 8080)); return 0; }
   } catch (std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }
   fprintf(stderr, "unknown command %s\n", cmd.c_str()); return 1;
 }

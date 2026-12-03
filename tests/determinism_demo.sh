@@ -2,7 +2,7 @@
 # Training must give the same weights whatever the number of threads. The model is sized so that EVERY pooled code path engages
 # (ctx*d = 65536). Also guards against the silent failures that look like a pass: a crash (weights stay untouched) or a run that
 # did not finish.
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_determinism}
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_determinism}
 DIMS="--d 256 --heads 8 --layers 2 --ctx 256 --ff 1024"; STEPS=3; BATCH=4
 rm -rf "$D"; mkdir -p "$D"
 awk 'BEGIN { srand(7); for (i = 0; i < 6000; i++) { printf "%d ", i; for (j = 0; j < 8; j++) printf "%c", 97 + int(rand() * 26); print "" } }' > "$D/data.txt"

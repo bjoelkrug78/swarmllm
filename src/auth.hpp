@@ -42,12 +42,15 @@ inline bool load_key(const std::string& path, crypto::KeyPair& k) {
 }
 inline bool file_exists(const std::string& p) { struct stat sb{}; return ::stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode); }
 
-// ---- the owner's key on THIS machine: --owner-key FILE, $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key ---------------------------------
+// ---- the owner's key on THIS machine: --owner-key FILE, $SYNCZERO_OWNER_KEY, ~/.synczero/owner.key, ~/.synczero/worker/owner.key ---------------------------------
 inline std::string& owner_key_override() { static std::string p; return p; }
 inline std::string find_owner_key() {
   std::vector<std::string> c; if (!owner_key_override().empty()) c.push_back(owner_key_override());
-  if (const char* e = getenv("SWARMLLM_OWNER_KEY")) if (*e) c.push_back(e);
-  c.push_back(home_dir() + "/.swarmllm/owner.key"); c.push_back(home_dir() + "/.swarmllm/worker/owner.key");
+  if (const char* e = getenv("SYNCZERO_OWNER_KEY")) if (*e) c.push_back(e);
+  c.push_back(home_dir() + "/.synczero/owner.key"); c.push_back(home_dir() + "/.synczero/worker/owner.key");
+  // (the project was called swarmllm until December 2026: an owner key kept under the old name keeps working)
+  if (const char* e = getenv("SWARM" "LLM_OWNER_KEY")) if (*e) c.push_back(e);
+  c.push_back(home_dir() + "/.swarm" "llm/owner.key"); c.push_back(home_dir() + "/.swarm" "llm/worker/owner.key");
   for (auto& p : c) if (file_exists(p)) return p;
   return "";
 }
@@ -57,11 +60,11 @@ inline const crypto::KeyPair* owner_key() {   // null if there is none here (the
   return state == 1 ? &k : nullptr;
 }
 
-// ---- the trainer's key on THIS machine (a node's own key, <dir>/node.key, when the owner has allowed that node to train): --trainer-key FILE or $SWARMLLM_TRAINER_KEY -------------------
+// ---- the trainer's key on THIS machine (a node's own key, <dir>/node.key, when the owner has allowed that node to train): --trainer-key FILE or $SYNCZERO_TRAINER_KEY -------------------
 inline std::string& trainer_key_override() { static std::string p; return p; }
 inline const crypto::KeyPair* trainer_key() {   // null if there is none here
   static std::mutex mu; static crypto::KeyPair k; static int state = 0; std::lock_guard<std::mutex> lk(mu);
-  if (state == 0) { std::string p = trainer_key_override(); if (p.empty()) if (const char* e = getenv("SWARMLLM_TRAINER_KEY")) p = e; state = (!p.empty() && file_exists(p) && load_key(p, k)) ? 1 : 2; }
+  if (state == 0) { std::string p = trainer_key_override(); if (p.empty()) if (const char* e = getenv("SYNCZERO_TRAINER_KEY")) p = e; state = (!p.empty() && file_exists(p) && load_key(p, k)) ? 1 : 2; }
   return state == 1 ? &k : nullptr;
 }
 // Which of the paths of the leader's admin API a TRAINER may use: the calls a training run makes, nothing that changes who may do what.
@@ -69,7 +72,7 @@ inline bool trainer_may(const std::string& path) { return path == "/admin/train"
 
 // ---- admin requests (HTTP) -----------------------------------------------------------------------------------------------------------------------------------
 inline std::string admin_message(const std::string& method, const std::string& path, const std::string& body, long expiry, const std::string& nonce) {
-  return "swarmllm-admin-v1\n" + method + "\n" + path + "\n" + crypto::sha512_hex(body) + "\n" + std::to_string(expiry) + "\n" + nonce;
+  return "synczero-admin-v1\n" + method + "\n" + path + "\n" + crypto::sha512_hex(body) + "\n" + std::to_string(expiry) + "\n" + nonce;
 }
 inline std::string admin_header_value(const crypto::KeyPair& owner, const std::string& method, const std::string& path, const std::string& body) {
   uint8_t n[16]; crypto::random_bytes(n, 16); const std::string nonce = crypto::hex(n, 16); const long expiry = unix_now() + 60;
@@ -107,17 +110,17 @@ inline bool verify_trainer(const std::set<std::string>& allowed, const std::stri
   const size_t d = header.find('.'); if (header.empty() || d == std::string::npos) { why = "this needs the owner's credential (X-Swarm-Owner header); sign the request with the owner key"; return false; }
   const std::string pk = header.substr(0, d);
   if (!trainer_may(path)) { why = "a trainer's credential is good for training only: this needs the owner's"; return false; }
-  if (!allowed.count(pk)) { why = "this key is not allowed to train this swarm (the owner allows a node with: swarmllm ctl trainer allow NODE)"; return false; }
+  if (!allowed.count(pk)) { why = "this key is not allowed to train this swarm (the owner allows a node with: synczero ctl trainer allow NODE)"; return false; }
   return verify_admin(pk, header.substr(d + 1), method, path, body, nc, why);
 }
 
 // ---- leases (bearer, for the trainer's commands to workers and for push) ------------------------------------------------------------------------------------------
 inline std::string make_lease(const crypto::KeyPair& owner, long ttl_s) {
-  const long exp = unix_now() + ttl_s; return "L1." + std::to_string(exp) + "." + owner.sign_hex("swarmllm-lease-v1\n" + std::to_string(exp));
+  const long exp = unix_now() + ttl_s; return "L1." + std::to_string(exp) + "." + owner.sign_hex("synczero-lease-v1\n" + std::to_string(exp));
 }
 // A TRAINER's lease: L2.<expiry>.<public key>.<signature>. Workers accept it for the commands of a training run if the key is on the swarm's list - never for push or for the corpus.
 inline std::string make_trainer_lease(const crypto::KeyPair& k, long ttl_s) {
-  const long exp = unix_now() + ttl_s; const std::string pk = crypto::hex(k.pk, 32); return "L2." + std::to_string(exp) + "." + pk + "." + k.sign_hex("swarmllm-lease-v2\n" + std::to_string(exp) + "\n" + pk);
+  const long exp = unix_now() + ttl_s; const std::string pk = crypto::hex(k.pk, 32); return "L2." + std::to_string(exp) + "." + pk + "." + k.sign_hex("synczero-lease-v2\n" + std::to_string(exp) + "\n" + pk);
 }
 // A lease for this process's commands, renewed before it runs out; "" if there is no owner key (and no trainer key) here.
 inline std::string current_lease() {
@@ -138,11 +141,11 @@ struct LeaseCache {
     const size_t a = token.find('.', 3); if (a == std::string::npos) { why = "bad credential"; return false; }
     const long expiry = atol(token.substr(3, a - 3).c_str()); const long t = unix_now();
     if (expiry < t - 30) { why = "the credential has expired (or clocks differ by more than a few minutes)"; return false; }
-    std::string pk, sig, msg = "swarmllm-lease-v1\n" + std::to_string(expiry);
+    std::string pk, sig, msg = "synczero-lease-v1\n" + std::to_string(expiry);
     if (l2) {
       const size_t b = token.find('.', a + 1); if (b == std::string::npos) { why = "bad credential"; return false; }
-      pk = token.substr(a + 1, b - a - 1); sig = token.substr(b + 1); msg = "swarmllm-lease-v2\n" + std::to_string(expiry) + "\n" + pk;
-      if (!trainers.count(pk)) { why = "this key is not allowed to train this swarm (the owner allows a node with: swarmllm ctl trainer allow NODE)"; return false; }
+      pk = token.substr(a + 1, b - a - 1); sig = token.substr(b + 1); msg = "synczero-lease-v2\n" + std::to_string(expiry) + "\n" + pk;
+      if (!trainers.count(pk)) { why = "this key is not allowed to train this swarm (the owner allows a node with: synczero ctl trainer allow NODE)"; return false; }
       if (trainer_only) *trainer_only = true;
     } else { pk = owner_pk_hex; sig = token.substr(a + 1); }
     { std::lock_guard<std::mutex> lk(mu); auto it = ok.find(token); if (it != ok.end()) return true; }
@@ -155,24 +158,24 @@ struct LeaseCache {
 // ---- nodes ----------------------------------------------------------------------------------------------------------------------------------------------------
 // Every node has a key pair of its own (<dir>/node.key); the leader learns the public key from the node's heartbeat and binds it to the node's ID, so nobody else can speak
 // for that ID. A node's operator uses the swarm with
-//   a node token  N1.<id>.<expiry>.<signature>  - a bearer made with `swarmllm token` (Claude Code: ANTHROPIC_AUTH_TOKEN), charged to that node's budget, or
+//   a node token  N1.<id>.<expiry>.<signature>  - a bearer made with `synczero token` (Claude Code: ANTHROPIC_AUTH_TOKEN), charged to that node's budget, or
 //   the node's gateway: a request that reaches it from THIS machine is vouched for with  X-Swarm-Node: <id>.<time>.<signature>  where the signature covers the address of the
 //   gateway's connection to the leader, so it is good for that one connection only.
 inline std::string make_node_token(const crypto::KeyPair& k, const std::string& id, long ttl_s) {
-  const long exp = unix_now() + ttl_s; return "N1." + id + "." + std::to_string(exp) + "." + k.sign_hex("swarmllm-node-v1\n" + id + "\n" + std::to_string(exp));
+  const long exp = unix_now() + ttl_s; return "N1." + id + "." + std::to_string(exp) + "." + k.sign_hex("synczero-node-v1\n" + id + "\n" + std::to_string(exp));
 }
 inline bool parse_node_token(const std::string& tok, std::string& id, long& expiry, std::string& sig) {   // "N1.<id>.<expiry>.<sig>"
   if (tok.rfind("N1.", 0) != 0) return false; const size_t a = tok.find('.', 3), b = a == std::string::npos ? a : tok.find('.', a + 1); if (b == std::string::npos) return false;
   id = tok.substr(3, a - 3); expiry = atol(tok.substr(a + 1, b - a - 1).c_str()); sig = tok.substr(b + 1); return !id.empty() && id.size() <= 64;
 }
-inline std::string node_token_message(const std::string& id, long expiry) { return "swarmllm-node-v1\n" + id + "\n" + std::to_string(expiry); }
+inline std::string node_token_message(const std::string& id, long expiry) { return "synczero-node-v1\n" + id + "\n" + std::to_string(expiry); }
 inline std::string make_assertion(const crypto::KeyPair& k, const std::string& id, const std::string& conn) {
-  const long ts = unix_now(); return id + "." + std::to_string(ts) + "." + k.sign_hex("swarmllm-gw-v1\n" + id + "\n" + std::to_string(ts) + "\n" + conn);
+  const long ts = unix_now(); return id + "." + std::to_string(ts) + "." + k.sign_hex("synczero-gw-v1\n" + id + "\n" + std::to_string(ts) + "\n" + conn);
 }
 inline bool parse_assertion(const std::string& v, std::string& id, long& ts, std::string& sig) {   // "<id>.<time>.<sig>"
   const size_t a = v.find('.'), b = a == std::string::npos ? a : v.find('.', a + 1); if (b == std::string::npos) return false;
   id = v.substr(0, a); ts = atol(v.substr(a + 1, b - a - 1).c_str()); sig = v.substr(b + 1); return !id.empty() && id.size() <= 64;
 }
-inline std::string assertion_message(const std::string& id, long ts, const std::string& conn) { return "swarmllm-gw-v1\n" + id + "\n" + std::to_string(ts) + "\n" + conn; }
+inline std::string assertion_message(const std::string& id, long ts, const std::string& conn) { return "synczero-gw-v1\n" + id + "\n" + std::to_string(ts) + "\n" + conn; }
 
 }  // namespace swarm::auth

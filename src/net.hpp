@@ -17,6 +17,10 @@
 
 
 namespace swarm::net {
+// The ports a leader listens on by default: 7000 (control) and 7080 (HTTP API). SYNCZERO_CTL_PORT / SYNCZERO_HTTP_PORT change them, so that two swarms (a long run and a test) can share a machine.
+inline int env_port(const char* name, int dflt) { const char* e = getenv(name); const int v = e ? atoi(e) : 0; return v > 0 && v < 65536 ? v : dflt; }
+inline int default_ctl_port() { return env_port("SYNCZERO_CTL_PORT", 7000); }
+inline int default_http_port() { return env_port("SYNCZERO_HTTP_PORT", 7080); }
 
 inline void nodelay(int fd) { int one = 1; sock::setopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }  // small RPCs must not wait for delayed ACKs
 inline void set_timeout(int fd, int ms) { sock::set_timeout_ms(fd, ms); }   // (seconds and microseconds on Linux, a number of milliseconds on Windows: sock.hpp)
@@ -70,7 +74,7 @@ inline std::string disp(const std::string& id) { return is_node_id(id) ? id.subs
 // A connection that has run the Noise XX handshake carries ENCRYPTED, authenticated records and knows who is at the other end (Conn::peer: the peer's Ed25519 identity key, hex). Everything above - recv_msg,
 // send_msg, rpc, every handler - is unchanged: Conn::fill and Conn::write do the records. Policy: a connection to or from a loopback address stays plain text (the same machine: nothing to protect on the
 // wire, and encryption would cost CPU for nothing); every other connection between nodes is secure, and a node refuses a plain-text caller that does not come from loopback.
-// SWARMLLM_SECURE=always makes loopback secure too (the tests do that); =never switches it off (nobody should).
+// SYNCZERO_SECURE=always makes loopback secure too (the tests do that); =never switches it off (nobody should).
 inline bool recv_fd(int fd, void* p, size_t n) { char* c = (char*)p; while (n) { ssize_t r = sock::recv(fd, c, n, 0); if (r <= 0) return false; c += r; n -= (size_t)r; } return true; }
 inline bool send_fd(int fd, const char* p, size_t n) { while (n) { ssize_t r = sock::send(fd, p, n, sock::kNoSignal); if (r <= 0) return false; p += r; n -= (size_t)r; } return true; }
 using Identity = secure::StaticIdentity;   // the X25519 key of this process, certified by an Ed25519 identity (signed once, here: not on every connection)
@@ -80,7 +84,7 @@ inline Identity& identity() {   // a process that has not been given a key (a co
 }
 inline void set_identity(const crypto::KeyPair& k) { Identity& i = identity(); i = Identity(i.xs, k.seed, k.pk); }   // a node speaks with its own key (call before the first connection)
 inline bool is_loopback(const std::string& host) { return host == "localhost" || host.rfind("127.", 0) == 0; }
-inline const char* secure_mode() { static const char* m = [] { const char* e = getenv("SWARMLLM_SECURE"); return e && *e ? e : "auto"; }(); return m; }
+inline const char* secure_mode() { static const char* m = [] { const char* e = getenv("SYNCZERO_SECURE"); return e && *e ? e : "auto"; }(); return m; }
 inline bool want_secure(const std::string& host) { const std::string m = secure_mode(); return m == "always" || (m != "never" && !is_loopback(host)); }
 inline bool peer_is_loopback(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; return getpeername(fd, (sockaddr*)&a, &l) == 0 && a.sin_family == AF_INET && (ntohl(a.sin_addr.s_addr) >> 24) == 127; }
 inline std::atomic<unsigned long long> secure_conns{0}, plain_conns{0};   // connections this process has accepted / opened, by kind (for tests and diagnostics)

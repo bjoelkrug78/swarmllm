@@ -19,6 +19,7 @@
 #include <sstream>
 #include <unistd.h>
 #include <thread>
+#include "avail.hpp"
 #include "backend.hpp"
 #include "dashboard.hpp"
 #include "json.hpp"
@@ -47,7 +48,7 @@ class Master {
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
-  explicit Master(const std::string& dir) : dir_(dir) { load(); load_tokenizer(); started_ = now(); }
+  explicit Master(const std::string& dir) : dir_(dir) { load(); load_tokenizer(); started_ = now(); if (const char* e = getenv("SYNCZERO_TEST_AVAIL_TAU_S")) avail_tau_s_ = std::max(2.0, atof(e)); }
   // owner_pk_hex: the public key of the swarm's owner (see auth.hpp); "" = an open swarm that has no owner (anyone who can reach it may train, push, administer).
   static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& owner_pk_hex = "", const std::string& tokenizer_text = "") {
     std::filesystem::create_directories(dir);
@@ -122,7 +123,7 @@ class Master {
     printf("[master] control %s:%d  term %lu  R=%d  shards=%zu  params=%zu\n", host.c_str(), port_, term_, R, sh.size(), count_params(cfg));
     { // tell the operator exactly what to type on a new machine
       const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = any ? "<this machine's address>" : host;
-      printf("[master] dashboard: http://%s:%d/ui\n[master] to add a worker (any machine that can reach %s:%d):   swarmllm worker --master %s:%d --disk 8G --ram 1G --threads 2\n", adv.c_str(), http_port_, adv.c_str(), port_, adv.c_str(), port_);
+      printf("[master] dashboard: http://%s:%d/ui\n[master] to add a worker (any machine that can reach %s:%d):   synczero worker --master %s:%d --disk 8G --ram 1G --threads 2\n", adv.c_str(), http_port_, adv.c_str(), port_, adv.c_str(), port_);
       if (host == "127.0.0.1") printf("[master] this master listens on 127.0.0.1 only; start it with --host 0.0.0.0 to accept workers from other machines\n");
       fflush(stdout); }
     { const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = "127.0.0.1"; ctl_adv_ = http_adv_ = adv; }
@@ -144,7 +145,7 @@ class Master {
   std::vector<std::string> sources_;   // where the corpus came from: one JSON line per source (dataset, revision, license, which bytes of the corpus), see data_source()
   std::vector<data::Shard> data_; std::unordered_map<std::string, size_t> data_size_; long next_data_ = 0; std::map<std::string, double> orphan_seen_;   // data_: the manifest, in corpus order (part of the replicated state); orphan_seen_: chunks nobody asked for, and since when
   struct DataStats { size_t shards = 0, bytes = 0, under = 0, lost = 0, orphans = 0; int min_copies = 0; } dstats_;
-  static double orphan_grace_s() { static const double v = [] { const char* e = getenv("SWARMLLM_DATA_ORPHAN_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 600.0; }(); return v; }
+  static double orphan_grace_s() { static const double v = [] { const char* e = getenv("SYNCZERO_DATA_ORPHAN_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 600.0; }(); return v; }
   // ---- continuous batching state (see infer_step_batched) ----
   struct BReq { Session* s; const std::vector<int>* win; int pos; std::vector<float>* logits; std::mutex m; std::condition_variable cv; bool done = false, ok = false;
                 BReq(Session* s_, const std::vector<int>* w, int p, std::vector<float>* l) : s(s_), win(w), pos(p), logits(l) {} };
@@ -156,7 +157,7 @@ class Master {
   // ---- request log (what the model is doing right now / just did) ----
   struct ReqInfo { uint64_t id = 0; double start = 0, end = 0; int prompt_tokens = 0, new_tokens = 0; std::string error; long version = -1; int moves = 0; };   // version: the model version it was computed with (moves: how often it was moved to a newer one)
   std::mutex rmu_; std::map<uint64_t, ReqInfo> active_reqs_; std::deque<ReqInfo> recent_reqs_;
-  // ---- training progress, reported by `swarmllm dtrain` after every step ----
+  // ---- training progress, reported by `synczero dtrain` after every step ----
   struct TrainInfo { bool active = false; std::string trainer; int step = 0, steps = 0; double loss = 0, gnorm = 0, lr = 0, tok_s = 0, updated = 0; std::deque<double> hist; };
   std::mutex trmu_; TrainInfo train_;
   // ---- tokens/s history (one sample per second, so the dashboard has a curve from its very first paint) ----
@@ -166,7 +167,7 @@ class Master {
   std::map<std::string, std::string> trainers_;                 // node id -> public key of a node the owner has allowed to train (replicated state; see auth.hpp)
   std::map<std::string, std::string> bound_pk_;                 // node id -> the public key it is bound to (first heartbeat wins; in the replicated state: nobody can take over an ID)
   std::map<std::string, std::pair<long, double>> known_;        // node id -> (first seen, availability) from the replicated state, so a new leader does not forget how long nodes have been around
-  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_; update::Manifest upd_; std::string upd_grant_, upd_paused_; double upd_grant_t_ = 0, upd_since_ = 0; std::map<std::string, int> upd_grants_;   // upd_: the release the owner has put into the swarm; upd_grant_: the node that is installing it now
+  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_; update::Manifest upd_; double avail_tau_s_ = 259200; std::string upd_grant_, upd_paused_; double upd_grant_t_ = 0, upd_since_ = 0; std::map<std::string, int> upd_grants_;   // upd_: the release the owner has put into the swarm; upd_grant_: the node that is installing it now
   // host_node_: the node whose child process this master is ("" = a dedicated master)
   auth::LeaseCache leases_; std::mutex tokmu_; std::unordered_map<std::string, long> tok_ok_;   // verified node tokens (a signature check costs ~2 ms)
   std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
@@ -179,7 +180,7 @@ class Master {
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static bool alive(const Node& n) { return now() - n.last < 4.0; }
   static constexpr double kTrainerFreshS = 45;   // a trainer that has not reported (every few seconds, also while a step is running) for this long is gone
-  static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SWARMLLM_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
+  static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SYNCZERO_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
   net::Reply rpcm(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
     return net::rpc(host, port, "@" + std::to_string(term_) + " " + line, payload, connect_ms, io_ms);   // "@term" lets a worker refuse a deposed leader
   }
@@ -265,7 +266,7 @@ class Master {
         // (adopting a new class: not in the first seconds of a leader - its view of the nodes is still being built, and a stray node must not decide the class)
         if (numerics_.empty() || (numerics_ != numc && !kept && now() - started_ > 15.0)) { if (!numerics_.empty()) log("every node of class %s is gone: the swarm now computes with builds of class %s (a swarm that was stopped and started with another build)", numerics_.c_str(), numc.c_str()); else log("the swarm computes with builds of class %s", numc.c_str()); numerics_ = numc; dirty_ = true; }
         else if (numerics_ != numc) { static double lw = 0; if (now() - lw > 10) { log("refused a node whose build computes differently (%s, the swarm's is %s)", numc.c_str(), numerics_.c_str()); lw = now(); }
-          net::send_msg(c, "ERR numerics: this swarm computes with arithmetic version " + numerics_ + " and this node's build computes " + numc + ": its results would differ in the last bits. Use the same release of swarmllm as the other nodes (swarmllm version says which one a build is)"); return; }
+          net::send_msg(c, "ERR numerics: this swarm computes with arithmetic version " + numerics_ + " and this node's build computes " + numc + ": its results would differ in the last bits. Use the same release of synczero as the other nodes (synczero version says which one a build is)"); return; }
       }
       Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
@@ -295,10 +296,12 @@ class Master {
     std::vector<Act> acts; std::vector<DAct> dacts; Config c; uint64_t sd;
     if (training_ && now() - training_beat_.load() > trainer_silence_s()) { training_ = false; log("TRAINING mode off: the trainer has been silent for %d s (the disk copies are the served model again)", trainer_silence_s()); }   // a trainer that died must not leave the swarm in training mode
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
-      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) / 21600.0; }   // availability: a six-hour moving average of "was there"
+      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) / avail_tau_s_; }   // availability: a three-day moving average of "was there" (SYNCZERO_TEST_AVAIL_TAU_S shortens it for tests)
       update_epoch_locked();
       std::map<std::string, int> planned; int pending = 0;
       auto free_frac = [&](const Node& n) { return n.quota ? ((double)n.quota - n.used - n.pending) / n.quota : 1.0; };
+      auto avail_of = [&](const Node* n) { return n->always_on ? std::max(n->avail, 0.99) : n->avail; };   // (a node that says it runs around the clock is trusted to)
+      auto avails = [&](const std::vector<Node*>& v) { std::vector<double> a; for (Node* n : v) a.push_back(avail_of(n)); return a; };
       // ALWAYS-ON NODES (docs/DESIGN.md, "Where the whole model lives"): every shard has at least one copy on an always-on node - with ONE such node (the seed) that is the whole model on it - and the
       // rest of its R copies go wherever there is room. A node that says it runs around the clock is trusted to; with none, this changes nothing.
       int nao = 0; for (auto& [nm, n] : nodes) if (alive(n) && n.always_on) nao++;
@@ -314,7 +317,7 @@ class Master {
           for (auto& [nm, n] : nodes) {
             if (!alive(n) || n.shards.count(shard)) continue;
             if (!room(n)) continue;
-            double score = free_frac(n) - 0.01 * (n.shards.size() + planned[nm]);
+            double score = free_frac(n) - 0.01 * (n.shards.size() + planned[nm]) + 0.2 * avail_of(&n);   // (a copy goes to a node that is there more often)
             if (score > bs) { bs = score; best = &n; }
           }
           return best;
@@ -329,20 +332,25 @@ class Master {
                           if (!tn) tn = pick(); if (tn) { acts.push_back({"INIT", shard, tn->name, ""}); tn->pending += need; planned[tn->name]++; } continue; }
         // What would the reconciler do for this shard? (Counted even while training holds it back, so that the trainer can open a repair window: `repairs_pending` in the status.)
         const bool ao_short = !fresh.empty() && ao_fresh < A && ao_target() != nullptr;
-        const bool short_r = !fresh.empty() && (int)fresh.size() < R && (!stale.empty() || pick() != nullptr);
-        const bool extra = !fresh.empty() && ((int)fresh.size() > R || ((int)fresh.size() == R && !stale.empty()));
+        const int Rt = avail::copies_wanted(R, avails(fresh));   // R, or more when the nodes that hold the copies are not there often enough (src/avail.hpp)
+        auto drop_pick = [&]() -> Node* {   // a surplus copy that can go: the rest must stay reachable
+          if ((int)fresh.size() <= R) return nullptr;
+          std::vector<Node*> cand; for (Node* n : fresh) if (!(n->always_on && ao_fresh <= A)) cand.push_back(n); if (cand.empty()) return nullptr;
+          Node* w = *std::min_element(cand.begin(), cand.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
+          const size_t wi = (size_t)(std::find(fresh.begin(), fresh.end(), w) - fresh.begin()); return avail::may_drop(R, avails(fresh), wi) ? w : nullptr;
+        };
+        const bool short_r = !fresh.empty() && (int)fresh.size() < Rt && (!stale.empty() || pick() != nullptr);
+        const bool extra = !fresh.empty() && (drop_pick() != nullptr || ((int)fresh.size() >= R && !stale.empty()));
         if (ao_short || short_r || extra) pending++;
         if (maintenance_ || training_) continue;   // a weight update (push / training) is running: its writer owns the versions, repairing now would race with it (a FETCH would copy a worker's RAM training state). Repair resumes afterwards - or in a window the trainer opens.
         if (fresh.empty()) continue;  // nothing to copy from (lost, or waiting for a node to return)
         if (ao_short) { Node* tn = ao_target(); acts.push_back({"FETCH", shard, tn->name, fresh[0]->name}); if (!tn->shards.count(shard)) { tn->pending += need; planned[tn->name]++; } }   // the seed gets (or refreshes) its copy first
-        else if ((int)fresh.size() < R) {
+        else if ((int)fresh.size() < Rt) {
           Node* tn = !stale.empty() ? stale[0] : pick();
           if (tn) { acts.push_back({"FETCH", shard, tn->name, fresh[0]->name}); if (stale.empty()) { tn->pending += need; planned[tn->name]++; } }
-        } else if ((int)fresh.size() > R || !stale.empty()) {
-          if ((int)fresh.size() > R) {   // one copy too many: from the node with the least room - but never the only always-on copy
-            std::vector<Node*> cand; for (Node* n : fresh) if (!(n->always_on && ao_fresh <= A)) cand.push_back(n);
-            if (!cand.empty()) { Node* w = *std::min_element(cand.begin(), cand.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); }); acts.push_back({"DROP", shard, w->name, ""}); }
-          } else acts.push_back({"DROP", shard, stale[0]->name, ""});
+        } else if (drop_pick() != nullptr || !stale.empty()) {
+          if (Node* w = drop_pick()) acts.push_back({"DROP", shard, w->name, ""});   // one copy too many: from the node with the least room, if the rest are reliable enough - and never the only always-on copy
+          else acts.push_back({"DROP", shard, stale[0]->name, ""});
         }
       }
       repairs_pending_ = pending;
@@ -356,18 +364,20 @@ class Master {
           if (have.empty()) { ds.lost++; continue; }   // lost, or waiting for a node to return
           // An always-on node keeps a copy of EVERY chunk, as it keeps every shard of the model (above): the seed can then go on TRAINING alone when it wakes the swarm, not only answer.
           int ao_have = 0; for (Node* n : have) if (n->always_on) ao_have++;
+          const std::vector<double> hav = avails(have); const int Rd = avail::copies_wanted(R, hav);   // (as for the shards: more copies where the holders are not there often enough)
           Node* ao_t = nullptr;
           if (A && ao_have < A) for (auto& [nm, n] : nodes) { if (!alive(n) || !n.always_on || n.data.count(d.name)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)d.size) continue; if (!ao_t || free_frac(n) > free_frac(*ao_t)) ao_t = &n; }
           if (ao_t) {   // the seed gets its copy first (the copy that is then one too many is dropped from another node, in a later round)
             if ((int)have.size() < R) ds.under++;
             if (dacts.size() < 64) { dacts.push_back({"DFETCH", d.name, ao_t->name, have[0]->name, d.size, d.hash}); ao_t->pending += d.size; planned[ao_t->name]++; }
-          } else if ((int)have.size() < R) {
-            ds.under++; Node* best = nullptr; double bs = -1e9;
-            for (auto& [nm, n] : nodes) { if (!alive(n) || n.data.count(d.name)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)d.size) continue; const double score = free_frac(n) - 0.001 * planned[nm]; if (score > bs) { bs = score; best = &n; } }
+          } else if ((int)have.size() < Rd) {
+            if ((int)have.size() < R) ds.under++; Node* best = nullptr; double bs = -1e9;
+            for (auto& [nm, n] : nodes) { if (!alive(n) || n.data.count(d.name)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)d.size) continue; const double score = free_frac(n) - 0.001 * planned[nm] + 0.2 * avail_of(&n); if (score > bs) { bs = score; best = &n; } }
             if (best && dacts.size() < 64) { dacts.push_back({"DFETCH", d.name, best->name, have[0]->name, d.size, d.hash}); best->pending += d.size; planned[best->name]++; }
           } else if ((int)have.size() > R && dacts.size() < 64) {
             std::vector<Node*> cand; for (Node* n : have) if (!(n->always_on && ao_have <= A)) cand.push_back(n);   // (never the only always-on copy)
-            if (!cand.empty()) { Node* w = *std::min_element(cand.begin(), cand.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); }); dacts.push_back({"DDROP", d.name, w->name, "", 0, ""}); }
+            if (!cand.empty()) { Node* w = *std::min_element(cand.begin(), cand.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
+              if (avail::may_drop(R, hav, (size_t)(std::find(have.begin(), have.end(), w) - have.begin()))) dacts.push_back({"DDROP", d.name, w->name, "", 0, ""}); }
           }
         }
         // chunks that are not in the manifest (an ingest that never finished, a corpus that was cleared): the space is freed after a grace period
@@ -645,7 +655,7 @@ class Master {
     }
     if (bearer.rfind("N1.", 0) == 0) {   // a node's token
       std::string id, sig; long exp = 0; if (!auth::parse_node_token(bearer, id, exp, sig)) { a.bad = true; a.why = "malformed node token"; return a; }
-      if (exp < auth::unix_now()) { a.bad = true; a.why = "this node token has expired (make a new one with: swarmllm token)"; return a; }
+      if (exp < auth::unix_now()) { a.bad = true; a.why = "this node token has expired (make a new one with: synczero token)"; return a; }
       std::string pk; bool running = false; { std::lock_guard<std::mutex> lk(mu_); auto it = bound_pk_.find(id); if (it != bound_pk_.end()) pk = it->second; running = node_running_locked(id); }
       if (pk.empty()) { a.bad = true; a.why = "this swarm does not know the node '" + id.substr(0, 8) + "'"; return a; }
       if (!running) { a.bad = true; a.why = "the node '" + id.substr(0, 8) + "' is not running: the swarm is used by running a node, and a token only works while its node is part of the swarm"; return a; }
@@ -667,7 +677,7 @@ class Master {
   Admission admit_request(const Headers& h, int prompt_tokens, int max_tokens) {
     Admission ad; Asker w = identify(h);
     if (w.bad) { ad.ok = false; ad.code = 401; ad.message = w.why; return ad; }
-    if (!w.member) { ad.ok = false; ad.code = 403; ad.message = "the swarm is used by running a node of it: start one on this machine (swarmllm node --disk .. --ram .. --threads ..) and talk to its API address, or use `swarmllm ask`"; return ad; }
+    if (!w.member) { ad.ok = false; ad.code = 403; ad.message = "the swarm is used by running a node of it: start one on this machine (synczero node --disk .. --ram .. --threads ..) and talk to its API address, or use `synczero ask`"; return ad; }
     double pc; { std::lock_guard<std::mutex> lk(mu_); pc = policy_.prompt_cost; }
     if (active_.load() >= kMaxActive) { ad.ok = false; ad.code = 429; ad.message = "the swarm is serving as many requests as it can: try again in a moment"; ad.retry_after = 2; return ad; }
     ad.cost = std::max(1, max_tokens) + pc * prompt_tokens; ad.who = (int)w.kind; ad.key = w.key;
@@ -740,7 +750,7 @@ class Master {
     log("corpus: %zu chunk(s) added, now %zu chunks, %zu bytes", add.size(), data_.size(), total);
     return Json::object().set("ok", true).set("shards", data_.size()).set("bytes", total);
   }
-  // POST /admin/data/source {dataset, revision, license, url, ...,"offset","bytes"}: where a part of the corpus came from - provenance the owner can read back (`swarmllm data sources`), kept in the replicated state.
+  // POST /admin/data/source {dataset, revision, license, url, ...,"offset","bytes"}: where a part of the corpus came from - provenance the owner can read back (`synczero data sources`), kept in the replicated state.
   // Only known fields are kept, cut to a length: whatever the body says, a record stays small and one line.
   Json data_source(const Json& b, int& code) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -982,7 +992,7 @@ class Master {
     { int able = 0, running = 0; for (auto& [nm, n] : nodes) if (alive(n)) { if (n.trainer >= 1) able++; if (n.trainer >= 2) running++; }
       const bool awake = !any_lost; const char* tstate = train_act ? ((train_.trainer.empty() ? trainer_id_ : train_.trainer).rfind("auto-", 0) == 0 ? "auto" : "manual") : (intent_on_ ? "waiting" : "off");   // "auto": the swarm's own trainer; "manual": a dtrain somebody started
       std::string note;
-      if (intent_on_ && !train_act) note = owner_pk_.empty() ? "this swarm has no owner key: nothing can run its trainer" : data_.empty() ? "the swarm holds no corpus yet (swarmllm data add FILE): training starts by itself as soon as there is one" : !awake ? "the model is not complete yet: it waits for more nodes" : able == 0 ? "no running node may run the trainer (the owner's key, or a node the owner allowed: swarmllm ctl trainer allow NODE): start one and training goes on" : "a node that may train is starting the trainer";
+      if (intent_on_ && !train_act) note = owner_pk_.empty() ? "this swarm has no owner key: nothing can run its trainer" : data_.empty() ? "the swarm holds no corpus yet (synczero data add FILE): training starts by itself as soon as there is one" : !awake ? "the model is not complete yet: it waits for more nodes" : able == 0 ? "no running node may run the trainer (the owner's key, or a node the owner allowed: synczero ctl trainer allow NODE): start one and training goes on" : "a node that may train is starting the trainer";
       Json seeds = Json::array(); { const auto names = shard_names(cfg); for (auto& [nm, n] : nodes) if (n.always_on) { size_t held = 0; for (auto& sn : names) if (n.shards.count(sn)) held++; seeds.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("alive", alive(n)).set("shards", held).set("of", names.size())); } }
       life.set("state", awake ? "awake" : "waking").set("training", tstate).set("train_intent", intent_on_).set("train_args", intent_args_).set("trainer_nodes", able).set("trainers_running", running).set("note", note).set("repairs_pending", repairs_pending_.load()).set("always_on", seeds); }
     Json out = Json::object();

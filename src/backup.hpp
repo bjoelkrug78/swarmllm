@@ -2,7 +2,7 @@
 //
 // The living model cannot go into git: it grows, and it is spread over the nodes' disks. A backup is a copy of the WHOLE model - every shard's weights and Adam state, optionally the corpus - on
 // one or more VOLUMES, each a directory on a drive you can take away. When the model outgrows a drive, the backup goes on on the next one: every volume is self-describing, and the last one
-// carries the manifest of the whole, so a restore knows which volumes it needs and which is missing. Layout of one volume (`DRIVE/swarmllm-backup/`, the name is yours to choose):
+// carries the manifest of the whole, so a restore knows which volumes it needs and which is missing. Layout of one volume (`DRIVE/synczero-backup/`, the name is yours to choose):
 //     volume.txt        what this volume is (backup id, number, the swarm, the model's shape, version and optimizer step) and every file in it with its size and hash
 //     shards/NAME.bin   a shard's weights, exactly the node's file;  shards/NAME.opt  its Adam state (SWOPT001: step, moments)
 //     data/dNNNNNN      a chunk of the corpus, in the order of the manifest
@@ -27,7 +27,7 @@ namespace fs = std::filesystem;
 
 struct Item { std::string kind, name; size_t size = 0; std::string hash; int volume = 0; };   // kind: "shard" (a file under shards/), "data" (a chunk of the corpus, under data/) or "meta" (the corpus' provenance records, meta/sources.json)
 struct Header { std::string id, swarm_id, config; long version = 0, step = -1, created = 0; int replication = 0; bool weights_only = false, corpus = false; };
-struct Volume { Header h; int number = 0; bool last = false; int volumes = 0; std::vector<Item> items, manifest; std::string dir; };   // dir: the volume's directory (DRIVE/swarmllm-backup)
+struct Volume { Header h; int number = 0; bool last = false; int volumes = 0; std::vector<Item> items, manifest; std::string dir; };   // dir: the volume's directory (DRIVE/synczero-backup)
 
 inline std::string file_of(const std::string& vdir, const Item& it) { return vdir + (it.kind == "shard" ? "/shards/" : it.kind == "meta" ? "/meta/" : "/data/") + it.name; }
 
@@ -46,7 +46,7 @@ inline bool read_file(const std::string& path, std::string& out) {
 
 inline std::string volume_text(const Volume& v) {
   std::ostringstream o; const Header& h = v.h;
-  o << "swarmllm-backup 1\nid " << h.id << "\nvolume " << v.number << "\nswarm " << h.swarm_id << "\nconfig " << h.config << "\nreplication " << h.replication << "\nversion " << h.version << "\nstep " << h.step
+  o << "synczero-backup 1\nid " << h.id << "\nvolume " << v.number << "\nswarm " << h.swarm_id << "\nconfig " << h.config << "\nreplication " << h.replication << "\nversion " << h.version << "\nstep " << h.step
     << "\ncreated " << h.created << "\nweights_only " << (h.weights_only ? 1 : 0) << "\ncorpus " << (h.corpus ? 1 : 0) << "\n";
   for (auto& it : v.items) o << "item " << it.kind << ' ' << it.name << ' ' << it.size << ' ' << it.hash << "\n";
   if (v.last) { o << "last 1\nvolumes " << v.volumes << "\n"; for (auto& it : v.manifest) o << "m " << it.volume << ' ' << it.kind << ' ' << it.name << ' ' << it.size << ' ' << it.hash << "\n"; }
@@ -56,7 +56,7 @@ inline std::string volume_text(const Volume& v) {
 // Reads DRIVE/NAME/volume.txt.
 inline bool read_volume(const std::string& vdir, Volume& v, std::string& err) {
   std::ifstream f(vdir + "/volume.txt"); if (!f) { err = vdir + " holds no finished backup volume (no volume.txt)"; return false; }
-  std::string line; if (!std::getline(f, line) || line != "swarmllm-backup 1") { err = vdir + "/volume.txt is not a swarmllm backup (version 1)"; return false; }
+  std::string line; if (!std::getline(f, line) || line != "synczero-backup 1") { err = vdir + "/volume.txt is not a synczero backup (version 1)"; return false; }
   v = Volume(); v.dir = vdir;
   while (std::getline(f, line)) {
     std::istringstream ls(line); std::string k; if (!(ls >> k)) continue;

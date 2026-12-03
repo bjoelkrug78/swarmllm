@@ -1,4 +1,4 @@
-// Distributed trainer (`swarmllm dtrain`): runs optimizer steps over the worker pipeline.
+// Distributed trainer (`synczero dtrain`): runs optimizer steps over the worker pipeline.
 //
 // One step: the trainer samples the batch (a pure function of seed and step), pushes it forward through the hops, the last hop
 // computes loss and starts backward, the earlier hops recompute their activations and run backward (gradients accumulate on the
@@ -33,7 +33,7 @@
 namespace swarm {
 
 struct DTrainOpts {
-  std::string master = "127.0.0.1:7080", data;   // data: the corpus on THIS machine (a file, or a directory of files); empty: the corpus that lives in the swarm (swarmllm data add)
+  std::string master = "127.0.0.1:" + std::to_string(net::default_http_port()), data;   // data: the corpus on THIS machine (a file, or a directory of files); empty: the corpus that lives in the swarm (synczero data add)
   int steps = 100, batch = 8, retries = 6, log_every = 1, stop_after = 0;   // stop_after: pause after this step (the schedule still covers `steps`); run again to continue
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
   int dp = 1;   // data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
@@ -73,13 +73,13 @@ class DistTrainer {
         if (!k) {   // no owner key here: a node the owner has allowed to train may do it with its own key (--trainer-key)
           const crypto::KeyPair* t = auth::trainer_key(); bool allowed = false; if (t) for (auto& e : st.get("master").get("trainers").a) if (e.get("pk").s == crypto::hex(t->pk, 32)) allowed = true;
           if (t && allowed) { printf("training as a node the owner has allowed to train (key %.16s...)\n", crypto::hex(t->pk, 32).c_str()); goto owner_ok; }
-          if (t) { fprintf(stderr, "this node's key (%.16s...) is not allowed to train this swarm: the owner allows it with `swarmllm ctl trainer allow NODE`\n", crypto::hex(t->pk, 32).c_str()); return 1; }
-          fprintf(stderr, "this swarm has an owner (public key %s...) and training needs the owner's key: give it with --owner-key FILE, $SWARMLLM_OWNER_KEY or ~/.swarmllm/owner.key (or train as a node the owner allowed: --trainer-key)\n", owner.c_str()); return 1; }
+          if (t) { fprintf(stderr, "this node's key (%.16s...) is not allowed to train this swarm: the owner allows it with `synczero ctl trainer allow NODE`\n", crypto::hex(t->pk, 32).c_str()); return 1; }
+          fprintf(stderr, "this swarm has an owner (public key %s...) and training needs the owner's key: give it with --owner-key FILE, $SYNCZERO_OWNER_KEY or ~/.synczero/owner.key (or train as a node the owner allowed: --trainer-key)\n", owner.c_str()); return 1; }
         if (k->pk_hex().rfind(owner, 0) != 0) { fprintf(stderr, "the owner key %s is not this swarm's: the swarm's owner has public key %s... (this key: %.16s...)\n", auth::find_owner_key().c_str(), owner.c_str(), k->pk_hex().c_str()); return 1; }
       } }
     owner_ok:
     const int T = cfg_.ctx;
-    if (swarm_data_) { std::string e; if (!load_layout(e)) { fprintf(stderr, "no corpus to train on: %s\n(give --data FILE, or put a corpus into the swarm first: swarmllm data add FILE)\n", e.c_str()); return 1; } }
+    if (swarm_data_) { std::string e; if (!load_layout(e)) { fprintf(stderr, "no corpus to train on: %s\n(give --data FILE, or put a corpus into the swarm first: synczero data add FILE)\n", e.c_str()); return 1; } }
     const size_t total = swarm_data_ ? layout_.total : data.size();
     if ((int)total < 4 * (T + 1)) { fprintf(stderr, "need %s with at least %d bytes\n", swarm_data_ ? "a corpus in the swarm" : "--data", 4 * (T + 1)); return 1; }
     size_t ntr = total - total / 20;
@@ -92,7 +92,7 @@ class DistTrainer {
     if (done >= last) { printf("nothing to do: the model is already at step %ld\n", done); return 0; }
     if (standing) printf("a standing run: no end, constant learning rate %g after the warm-up; stop it with SIGINT or SIGTERM (it ends with a final snapshot)\n", (double)o_.lr);
     take_hold(true);
-    if (refused_) { fprintf(stderr, "cannot train: %s\n(`swarmllm ctl train` says which trainer it is; `ctl train off` ends the swarm's own)\n", refusal_.c_str()); return 3; }
+    if (refused_) { fprintf(stderr, "cannot train: %s\n(`synczero ctl train` says which trainer it is; `ctl train off` ends the swarm's own)\n", refusal_.c_str()); return 3; }
     { std::lock_guard<std::mutex> lk(ka_mu_); ka_master_ = o_.master; }
     struct Beat { DistTrainer* t; ~Beat() { t->ka_stop_ = true; if (t->ka_.joinable()) t->ka_.join(); } } beat{this};   // (destroyed before `resume`: the leader hears that this trainer is alive until it lets go)
     ka_ = std::thread([this] { while (!ka_stop_.load()) { for (int i = 0; i < 50 && !ka_stop_.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); std::string m; { std::lock_guard<std::mutex> lk(ka_mu_); m = ka_master_; } if (!ka_stop_.load()) try { auth::admin_call(m, "/admin/train", "{\"keepalive\":true}"); } catch (...) {} } });

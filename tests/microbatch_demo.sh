@@ -2,17 +2,17 @@
 # Micro-batch pipelining: the batch is cut into groups of sequences that flow through the hops one behind the other, so more than one worker computes at a time.
 # The result must not depend on the number of groups: weights bit-identical for 1, 2 and 4 micro-batches and to single-process training. Then the speed on a
 # model large enough for computing to dominate the cost of a call (all workers share this one machine, so the gain is limited by its cores).
-export SWARMLLM_BEACON=off
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_microbatch}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_microbatch}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 fail=0; PIDS=""; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
-wipe_ram() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $PIDS 2>/dev/null; wipe_ram' EXIT
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
 cluster() {  # name dims...  : 4 workers, R=2
   local n=$1; shift; kill $PIDS 2>/dev/null; sleep 1.2; PIDS=""; wipe_ram
-  $T cluster-init --dir $D/$n/master "$@" --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$n/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-  $T master --dir $D/$n/master --port 7000 --http 7080 > $D/$n.master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
-  for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$n/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --threads 4 > $D/$n.w0$i.log 2>&1 & PIDS="$PIDS $!"; done
+  $T cluster-init --dir $D/$n/master "$@" --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/$n/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+  $T master --dir $D/$n/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/$n.master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
+  for i in 1 2 3 4; do $T worker --name w0$i --dir $D/$n/w0$i --port $((7100+i)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 4 > $D/$n.w0$i.log 2>&1 & PIDS="$PIDS $!"; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1
 }
 run() {  # name microbatches steps batch : trains, prints "fingerprint tok/s"

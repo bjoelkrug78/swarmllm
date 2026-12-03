@@ -7,13 +7,13 @@
 #      is dressed up - a forged node header, a claim to be local, headers sent in a second packet to get past the node's API port
 #   3) under load: a hog is throttled (429 + Retry-After) while a light node still gets everything within its share; a request beyond a node's bucket is only
 #      served while the swarm has idle capacity (borrowing), and refused when it is busy
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47316}   # a private beacon port
-export SWARMLLM_BENCH_GFLOPS=1                               # every node measures the same speed: shares follow the thread counts exactly
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_fairuse}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47316}   # a private beacon port
+export SYNCZERO_BENCH_GFLOPS=1                               # every node measures the same speed: shares follow the thread counts exactly
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_fairuse}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
-cleanup() { kill ${NP[@]} $FLOOD_PIDS 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]warmllm master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} $FLOOD_PIDS 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT; FLOOD_PIDS=""
 LANIP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^127\.' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
 HOSTFLAG=""; [ -n "$LANIP" ] && HOSTFLAG="--host $LANIP --api-host 0.0.0.0"
@@ -34,7 +34,7 @@ node 1 4 --new $DIMS --replication 2; P1=$(port 1); node 2 2; node 3 2; node 4 1
 for i in 2 3 4; do port $i > /dev/null; done
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$P1 health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$P1 health)" = green ] && ok "green with 4 nodes" || { bad "not green"; exit 1; }
-LEADER=$(status | jget 'd["master"]["address"]'); export SWARMLLM_OWNER_KEY=$D/n1/owner.key
+LEADER=$(status | jget 'd["master"]["address"]'); export SYNCZERO_OWNER_KEY=$D/n1/owner.key
 
 echo; echo "== 1) the budgets: shares follow contribution and add up to less than the compute"
 $T ctl $LEADER budget capacity 200 train-reserve 0.25 burst 20 ramp 1 > /dev/null 2>&1 && ok "the owner set the policy: capacity 200 tokens/s, 25% reserved for training, bucket = 20 s, ramp-up 1 s" || bad "ctl budget failed"
@@ -61,7 +61,7 @@ BEFORE=$(brow 2 spent); C=$(post 127.0.0.1:$(port 2) 20); AFTER=$(brow 2 spent)
 [ "$C" = 200 ] && python3 -I -c "import sys; sys.exit(0 if $AFTER > $BEFORE else 1)" && ok "a request through node 2's own gateway is charged to node 2 (used $BEFORE -> $AFTER), the others untouched: $(brow 1 spent) / $(brow 3 spent) / $(brow 4 spent)" || bad "gateway attribution: HTTP $C, $BEFORE -> $AFTER"
 grep -qi "^x-ratelimit-rate-tokens-per-second" $D/hdr && ok "the response says what the node's rate is and what is left: $(grep -i '^x-ratelimit' $D/hdr | tr -d '\r' | tr '\n' ' ')" || bad "no rate-limit headers"
 TOK3=$($T token --dir $D/n3); B3=$(brow 3 spent); C=$(post $LEADER 20 "Authorization: Bearer $TOK3")
-[ "$C" = 200 ] && python3 -I -c "import sys; sys.exit(0 if $(brow 3 spent) > $B3 else 1)" && ok "node 3's token (swarmllm token) sent straight to the leader is charged to node 3" || bad "token attribution: HTTP $C"
+[ "$C" = 200 ] && python3 -I -c "import sys; sys.exit(0 if $(brow 3 spent) > $B3 else 1)" && ok "node 3's token (synczero token) sent straight to the leader is charged to node 3" || bad "token attribution: HTTP $C"
 C=$(post $LEADER 20 "x-api-key: ${TOK3:0:60}ffff${TOK3:66}"); [ "$C" = 401 ] && ok "a forged token: HTTP $C - $(jget 'd["error"]["message"][:70]' < $D/resp)" || bad "forged token: HTTP $C"
 mkdir -p $D/fake; cp $D/n3/worker.id $D/fake/; $T owner init --out $D/fake/node.key > /dev/null 2>&1; FAKE=$($T token --dir $D/fake); C=$(post $LEADER 20 "Authorization: Bearer $FAKE")
 [ "$C" = 401 ] && ok "node 3's ID with somebody else's key: HTTP $C - $(jget 'd["error"]["message"][:70]' < $D/resp)" || bad "foreign key: HTTP $C"
@@ -70,7 +70,7 @@ C=$(post 127.0.0.1:$(port 2) 20 "Authorization: Bearer x"); [ "$C" = 200 ] && ok
 OWNERLEASE=$(python3 -I - $D/n1/owner.key <<PY
 import sys, time; sys.path.insert(0, "$HERE/tests"); import ed25519_ref as e
 seed = bytes.fromhex(open(sys.argv[1]).read().split()[0]); exp = int(time.time()) + 300
-print("L1.%d.%s" % (exp, e.sign(seed, ("swarmllm-lease-v1\n%d" % exp).encode()).hex()))
+print("L1.%d.%s" % (exp, e.sign(seed, ("synczero-lease-v1\n%d" % exp).encode()).hex()))
 PY
 )
 C=$(post $LEADER 20 "Authorization: Bearer $OWNERLEASE"); [ "$C" = 200 ] && ok "the owner's lease works as an API token too (the owner is not limited by a budget)" || bad "owner lease: HTTP $C"

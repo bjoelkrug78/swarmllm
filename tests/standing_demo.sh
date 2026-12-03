@@ -4,21 +4,21 @@
 # written, the final model becomes the live one). Checked: (1) the stop is clean and the weights at the step it stopped on are bit-identical to single-process
 # training with the same constant schedule on the same (directory) corpus; (2) a new file in the corpus directory is picked up; (3) three of four workers are
 # rebooted (RAM state gone) while the run goes on: it waits, goes back to the newest snapshot every shard has, replays - and ends bit-identical again.
-export SWARMLLM_BEACON=off
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_standing}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_standing}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; BATCH=4; SNAP=25; fail=0; WP=(); MP=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/corpus"
-wipe_all() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
-wipe_ram_of() { for d in /dev/shm/swarmllm-*; do [ "$(head -1 "$d/owner" 2>/dev/null)" = "$1" ] && rm -rf "$d"; done; }
+wipe_all() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+wipe_ram_of() { for d in /dev/shm/synczero-*; do [ "$(head -1 "$d/owner" 2>/dev/null)" = "$1" ] && rm -rf "$d"; done; }
 cleanup() { kill $MP ${WP[@]} $TP 2>/dev/null; wipe_all; }
 trap cleanup EXIT; wipe_all
 fp() { $T sum "$1" | cut -d' ' -f1; }
-worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:7000 --threads 2 --no-api > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
+worker() { $T worker --name w0$2 --dir $D/$1/w0$2 --port $((7100+$2)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 --no-api > $D/$1.w0$2.log 2>&1 & WP[$2]=$!; }
 start_cluster() {
   kill $MP ${WP[@]} 2>/dev/null; sleep 1.2; wipe_all
-  $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-  $T master --dir $D/$1/master --port 7000 --http 7080 > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
+  $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/$1/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+  $T master --dir $D/$1/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/$1.master.log 2>&1 & MP=$!; sleep 0.4
   for i in 1 2 3 4; do worker $1 $i; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1
 }

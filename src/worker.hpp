@@ -65,14 +65,14 @@ struct WorkerOpts {
   // host empty: detected (the address this machine uses to reach the master); advertise: what to tell the master instead (NAT, containers).
   // port 0: the OS picks a free one. nice: scheduling priority (higher = politer to whatever else runs on the machine).
   std::string name, dir, host, advertise, master_host = "127.0.0.1";
-  int port = 0, master_port = 7000, threads = 1, nice = 0;
+  int port = 0, master_port = net::default_ctl_port(), threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
-  bool autoupdate = true;   // install the owner's newer releases by itself (--no-autoupdate; SWARMLLM_AUTOUPDATE=off)
+  bool autoupdate = true;   // install the owner's newer releases by itself (--no-autoupdate; SYNCZERO_AUTOUPDATE=off)
   std::string location;     // where this node says it is: LAT,LON[,NAME] (--location); coordinates are rounded to 0.1 degree (about 11 km)
   bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
   bool lead_now = false; std::string http_hint;   // this node has just CREATED the swarm (worker --new): it starts the master role at once, as the first leader (http_hint: the API port to try)
-  std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/swarmllm-<hash of the data directory> (must be RAM)
+  std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/synczero-<hash of the data directory> (must be RAM)
   long long write_budget = -1;   // bytes per rolling 24 h this worker may write to its disk for DEFERRABLE writes (periodic snapshots); -1 = by media type (SSD 50 GB, HDD 500 GB), 0 = unlimited
   int ram_idle_s = 600;   // no training for this long: write the RAM state to disk and go back to ordinary files (0 = never)
   size_t disk_quota = 0, ram_quota = 0;   // bytes; 0 = unlimited
@@ -90,8 +90,8 @@ class Worker {
     // MEMORY THAT COMES BACK. By default glibc gives every thread its own arena and raises its thresholds as the process frees big blocks, so after a training step
     // everything the step used stays in the arenas for good - and malloc_trim cannot return the top of an arena that is not the main one. Measured on a node whose shards
     // are 28 MB: ~200 MB resident for ever, of which 0.7 MB was in use. With ONE arena (the main one: its top is trimmed by malloc_trim) an idle node is back to its
-    // 6 MB, the peak during training is a third of what it was, and neither training nor serving is slower (docs/DESIGN.md, "Space"). SWARMLLM_MALLOC=default: glibc's own.
-    if (!getenv("SWARMLLM_MALLOC")) os::limit_malloc_arenas();
+    // 6 MB, the peak during training is a third of what it was, and neither training nor serving is slower (docs/DESIGN.md, "Space"). SYNCZERO_MALLOC=default: glibc's own.
+    if (!getenv("SYNCZERO_MALLOC")) os::limit_malloc_arenas();
     install_stop_handler();   // (before any thread of the node exists)
     fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
     lock_dir(); identity(); node_identity(); init_update();
@@ -141,7 +141,7 @@ class Worker {
   // The master is a role, not a machine. Every heartbeat reply tells a follower who leads, who else is in the swarm and the master's small durable
   // state, which is replicated into <dir>/master-state. If the leader stays silent, an eligible node stands for election: one vote per node per
   // term, a majority wins, a candidate whose copy of the state is behind cannot win. The winner starts the master role as a child process
-  // (`swarmllm master --term N`) that dies with this one. A master that hears of a newer term steps down; workers refuse commands of an older term.
+  // (`synczero master --term N`) that dies with this one. A master that hears of a newer term steps down; workers refuse commands of an older term.
   std::mutex lmu_;
   std::string leader_host_, leader_http_, swarm_id_, voted_for_, owner_pk_; int leader_port_ = 0;   // owner_pk_: the swarm's owner (hex public key) from the replicated state; "" = an open swarm
   auth::LeaseCache leases_; std::set<std::string> trainers_;   // trainers_: public keys of the nodes the owner allowed to train (replicated state; guarded by lmu_ like owner_pk_)
@@ -206,12 +206,12 @@ class Worker {
   }
   void note_once(const std::string& msg) { static std::mutex m; static std::map<std::string, double> seen; std::lock_guard<std::mutex> lk(m); const double t = now_s(); auto it = seen.find(msg); if (it != seen.end() && t - it->second < 600) return; seen[msg] = t; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), msg.c_str()); fflush(stderr); }
   void init_update() {
-    loc_token_ = parse_location(o_.location); upd_root_ = update::install_root(); const char* e = getenv("SWARMLLM_AUTOUPDATE");
+    loc_token_ = parse_location(o_.location); upd_root_ = update::install_root(); const char* e = getenv("SYNCZERO_AUTOUPDATE");
     if (!o_.autoupdate || (e && std::string(e) == "off")) { upd_root_.clear(); printf("[worker %s] automatic updates are switched off\n", net::disp(o_.name).c_str()); return; }
     if (upd_root_.empty()) { printf("[worker %s] this program is not a release install (no START-HERE.txt next to it): it does not update itself\n", net::disp(o_.name).c_str()); return; }
     std::error_code ec; fs::create_directories(o_.dir + "/update", ec); update::cleanup_old(upd_root_);
     printf("[worker %s] automatic updates: this is release %s in %s; a newer one that the owner puts into the swarm is installed by itself\n", net::disp(o_.name).c_str(), update::running_version().c_str(), upd_root_.c_str());
-    if (const char* pl = getenv("SWARMLLM_UPDATE_PROBATION_S")) prob_limit_ = std::max(5.0, atof(pl));
+    if (const char* pl = getenv("SYNCZERO_UPDATE_PROBATION_S")) prob_limit_ = std::max(5.0, atof(pl));
     prob_ = update::probation_load(prob_file());
     if (!prob_.empty()) {
       if (prob_.version != update::running_version()) { fs::remove(prob_file(), ec); prob_ = update::Probation(); }   // (another program runs: the update was replaced or undone)
@@ -225,7 +225,7 @@ class Worker {
   void probation_tick() {   // after an update: healthy for 30 s -> keep it; not healthy in time -> back to the previous program
     if (prob_.empty()) return; const double t = now_s(); double ok; { std::lock_guard<std::mutex> lk(lmu_); ok = last_ok_; }
     if (t - ok < 5) { if (hb_since_ == 0) hb_since_ = t; } else hb_since_ = 0;
-    if (hb_since_ > 0 && t - hb_since_ >= std::min(30.0, prob_limit_ / 2) && !getenv("SWARMLLM_TEST_NEVER_HEALTHY")) {
+    if (hb_since_ > 0 && t - hb_since_ >= std::min(30.0, prob_limit_ / 2) && !getenv("SYNCZERO_TEST_NEVER_HEALTHY")) {
       std::error_code ec; fs::remove(prob_file(), ec); fprintf(stderr, "[worker %s] release %s works here (the leader has been heard steadily): kept\n", net::disp(o_.name).c_str(), prob_.version.c_str()); fflush(stderr); prob_ = update::Probation(); return; }
     if (t - prob_t0_ > prob_limit_) rollback_now("it was not healthy within " + std::to_string((int)prob_limit_) + " s", true);
   }
@@ -317,7 +317,7 @@ class Worker {
   double last_rival_ = 0;
   void check_rival() {
     { std::lock_guard<std::mutex> lk(lmu_); if (child_ <= 0 || now_s() - last_rival_ < 3.0) return; last_rival_ = now_s(); }
-    static const bool dbg = getenv("SWARMLLM_DEBUG_RIVAL") != nullptr; const auto heard = beacon::discover_all(0.9);
+    static const bool dbg = getenv("SYNCZERO_DEBUG_RIVAL") != nullptr; const auto heard = beacon::discover_all(0.9);
     if (dbg) { std::lock_guard<std::mutex> lk(lmu_); fprintf(stderr, "[worker %s] rival check: my master term %lu control %d; announcements heard: %zu", net::disp(o_.name).c_str(), child_term_, leader_port_, heard.size()); for (auto& i : heard) fprintf(stderr, " [swarm %.6s term %lu control %d]", i.swarm_id.c_str(), i.term, i.ctl_port); fprintf(stderr, " (my swarm %.6s)\n", swarm_id_.c_str()); }
     for (auto& i : heard) {
       std::lock_guard<std::mutex> lk(lmu_);
@@ -366,7 +366,7 @@ class Worker {
     std::error_code ec; fs::remove(af, ec);
     std::string http_hint = "0"; { std::ifstream f(sd + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; int v; if (ls >> k >> v && k == "http_port") http_hint = std::to_string(v); } }
     if (http_hint == "0" && !o_.http_hint.empty()) http_hint = o_.http_hint;   // a swarm created here has no API port yet: the conventional one
-    const pid_t pid = (pid_t)os::spawn(exe, {"swarmllm", "master", "--dir", sd, "--host", lh, "--port", "0", "--http", http_hint, "--term", t, "--child", "--node-id", o_.name, "--announce", af});
+    const pid_t pid = (pid_t)os::spawn(exe, {"synczero", "master", "--dir", sd, "--host", lh, "--port", "0", "--http", http_hint, "--term", t, "--child", "--node-id", o_.name, "--announce", af});
     if (pid < 0) { perror("spawn"); return; }
     int ctl = 0, http = 0;
     for (int i = 0; i < 100; i++) { std::ifstream f(af); if (f >> ctl >> http) break; ctl = 0; if (os::reap(pid)) { fprintf(stderr, "[worker] the master role could not start\n"); return; } usleep(100000); }
@@ -385,12 +385,12 @@ class Worker {
     const std::string p = o_.dir + "/node.key";
     if (!auth::load_key(p, node_key_)) { node_key_ = crypto::KeyPair::generate(); auth::save_key(p, node_key_); }
     net::set_identity(node_key_);   // this node's connections to other machines are made with its own key: whoever is at the other end knows WHICH node this is
-    if (const char* e = getenv("SWARMLLM_BENCH_GFLOPS")) bench_ = std::max(0.01, atof(e));   // (a test or an operator can fix it)
+    if (const char* e = getenv("SYNCZERO_BENCH_GFLOPS")) bench_ = std::max(0.01, atof(e));   // (a test or an operator can fix it)
   }
   // How fast is one thread of this machine? Measured in the background once the node is up and listening (a node must not make the swarm wait for it: a node that has just
   // been restarted has to answer at once): the best of three short runs, reported with the heartbeats (until then the leader assumes an average machine).
   void measure_speed() {
-    if (getenv("SWARMLLM_BENCH_GFLOPS")) return;
+    if (getenv("SYNCZERO_BENCH_GFLOPS")) return;
     std::thread([this] {
       const int n = 192; std::vector<float> a((size_t)n * n, 0.5f), b((size_t)n * n, 0.25f), c((size_t)n * n); ThreadPool tp(1); double best = 0;
       for (int round = 0; round < 3; round++) {
@@ -402,8 +402,8 @@ class Worker {
     }).detach();
   }
   // ---- the swarm trains by itself (docs/DESIGN.md, "A living model that hibernates") -----------------------------------------------------------------------------
-  // A node that holds the owner's key (<dir>/owner.key) can train the swarm. When the swarm's state says that it should train by itself (`swarmllm ctl train on`), such a node keeps ONE
-  // trainer running as a child process (`swarmllm dtrain --steps 0 ...`): it starts it when the model is whole and nobody else trains, starts it again when it ends or when the options
+  // A node that holds the owner's key (<dir>/owner.key) can train the swarm. When the swarm's state says that it should train by itself (`synczero ctl train on`), such a node keeps ONE
+  // trainer running as a child process (`synczero dtrain --steps 0 ...`): it starts it when the model is whole and nobody else trains, starts it again when it ends or when the options
   // change, and stops it - cleanly, with a final snapshot - when the intent is turned off or when this node is told to stop (SIGTERM / SIGINT). So when the first nodes come back after
   // the whole swarm was off, training goes on from the last snapshot by itself; nobody starts anything. (The trainer needs the owner's key and nothing else is special about the node.)
   std::atomic<int> trainer_state_{0};   // sent with every heartbeat: 0 no owner key here, 1 this node can run the trainer, 2 it does
@@ -424,14 +424,14 @@ class Worker {
     try {
       const Json st = Json::parse(net::http_call(http, "GET", "/status"));
       if (st.get("health").s == "red") { why = "the model is not complete yet (some shard has no live copy)"; return false; }
-      if (st.get("data").get("shards").num() == 0) { why = "the swarm holds no corpus yet (swarmllm data add FILE)"; return false; }
+      if (st.get("data").get("shards").num() == 0) { why = "the swarm holds no corpus yet (synczero data add FILE)"; return false; }
       return true;   // (whether somebody else trains is the leader's to say: it refuses a second trainer while the first one keeps reporting, and this node tries again later)
     } catch (std::exception& e) { why = e.what(); return false; }
   }
   pid_t spawn_trainer(const std::string& args) {
     const std::string exe = os::exe_path(); if (exe.empty()) return -1;
     std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; }
-    std::vector<std::string> v = {"swarmllm", "dtrain"}; bool no_grow = false, has_grow = false;
+    std::vector<std::string> v = {"synczero", "dtrain"}; bool no_grow = false, has_grow = false;
     for (auto& t : intent::split(args)) { if (t == "--no-grow") no_grow = true; else { if (t == "--grow") has_grow = true; v.push_back(t); } }   // (the first occurrence of an option wins: the owner's own come first)
     if (!no_grow && !has_grow) v.push_back("--grow");   // THE SWARM GROWS BY DEFAULT: a block is added when the disks have room and more training at this size no longer helps (`ctl train on --no-grow` for a model of one size)
     const bool owner = fs::exists(o_.dir + "/owner.key");   // the owner's key if it is here, else this node's own key as an allowed trainer
@@ -451,7 +451,7 @@ class Worker {
       for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const int able = may_train();
-        if (able != was_able) { was_able = able; if (able) { fprintf(stderr, "[worker %s] this node %s: it keeps the swarm's trainer running whenever the model is whole and the swarm has a corpus (swarmllm ctl train off stops that)\n", net::disp(o_.name).c_str(), able == 1 ? "holds the owner's key" : "has been allowed by the owner to train"); fflush(stderr); } else { fprintf(stderr, "[worker %s] this node may not run the swarm's trainer (any more)\n", net::disp(o_.name).c_str()); fflush(stderr); } }
+        if (able != was_able) { was_able = able; if (able) { fprintf(stderr, "[worker %s] this node %s: it keeps the swarm's trainer running whenever the model is whole and the swarm has a corpus (synczero ctl train off stops that)\n", net::disp(o_.name).c_str(), able == 1 ? "holds the owner's key" : "has been allowed by the owner to train"); fflush(stderr); } else { fprintf(stderr, "[worker %s] this node may not run the swarm's trainer (any more)\n", net::disp(o_.name).c_str()); fflush(stderr); } }
         std::string args; const bool on = able && read_intent(args); pid_t child; bool down; { std::lock_guard<std::mutex> lk(trmu_); child = trainer_pid_; down = shutting_down_; }
         trainer_state_ = child > 0 ? 2 : (able ? 1 : 0);   // (told to the leader with every heartbeat)
         if (!able && child <= 0) continue;
@@ -507,7 +507,7 @@ class Worker {
   size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static size_t rss_bytes() { return os::rss_bytes(); }
-  static void sync_drop(const std::string& p) { if (os::lazy_flush()) return; int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; os::sync_data(fd); os::drop_file_cache(fd); ::close(fd); }  // the disk tier must not secretly live in the page cache (Windows: SWARMLLM_LAZY_FLUSH=1 flushes in the background instead, see os::flush_later)
+  static void sync_drop(const std::string& p) { if (os::lazy_flush()) return; int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; os::sync_data(fd); os::drop_file_cache(fd); ::close(fd); }  // the disk tier must not secretly live in the page cache (Windows: SYNCZERO_LAZY_FLUSH=1 flushes in the background instead, see os::flush_later)
   static std::string read_nocache(const std::string& p) {
     int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return {};
     std::string d(os::file_size(fd), '\0');
@@ -605,7 +605,7 @@ class Worker {
   }
   std::string ram_default_dir() const {   // keyed by the DATA DIRECTORY: a RAM state can only ever be adopted by the directory it belongs to
     if (!o_.ram_dir.empty()) return o_.ram_dir;
-    char h[32]; snprintf(h, sizeof h, "%012llx", (unsigned long long)(std::hash<std::string>{}(fs::absolute(o_.dir).string()) & 0xffffffffffffull)); return os::ram_root() + "/swarmllm-" + h;
+    char h[32]; snprintf(h, sizeof h, "%012llx", (unsigned long long)(std::hash<std::string>{}(fs::absolute(o_.dir).string()) & 0xffffffffffffull)); return os::ram_root() + "/synczero-" + h;
   }
   std::atomic<double> last_train_{0};
   bool ram_ready() {   // callers hold mu_
@@ -625,12 +625,12 @@ class Worker {
   void ram_account() { ram_train_ = ram_bytes(); }
   // A training step allocates and frees buffers as big as the shards (gradients, activations, the moments of an update). glibc keeps what it freed in its arenas, so without
   // this a node that has trained for a while holds on to the peak of its working set for ever (measured: ~200 MB resident on an idle node whose shards are 28 MB).
-  // Ten seconds after the last training command (SWARMLLM_TRIM_IDLE_S) the free memory goes back to the operating system.
+  // Ten seconds after the last training command (SYNCZERO_TRIM_IDLE_S) the free memory goes back to the operating system.
   std::atomic<bool> trim_needed_{false};
   void trim_idle() {
-    static const double idle = [] { const char* e = getenv("SWARMLLM_TRIM_IDLE_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 10.0; }();
+    static const double idle = [] { const char* e = getenv("SYNCZERO_TRIM_IDLE_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 10.0; }();
     if (!(trim_needed_.load() && now_s() - last_train_.load() > idle && trim_needed_.exchange(false))) return;
-    static const bool dbg = getenv("SWARMLLM_DEBUG_MEM") != nullptr; const os::HeapInfo b = os::heap_info();
+    static const bool dbg = getenv("SYNCZERO_DEBUG_MEM") != nullptr; const os::HeapInfo b = os::heap_info();
     os::heap_trim();
     if (dbg) { const os::HeapInfo a = os::heap_info(); fprintf(stderr, "[worker %s] heap before trim: in use %.1f MB, free in arenas %.1f MB, mmapped %.1f MB | after: in use %.1f MB, free %.1f MB, mmapped %.1f MB | resident %.1f MB\n", net::disp(o_.name).c_str(),
                                        b.uordblks / 1048576.0, b.fordblks / 1048576.0, b.hblkhd / 1048576.0, a.uordblks / 1048576.0, a.fordblks / 1048576.0, a.hblkhd / 1048576.0, rss_bytes() / 1048576.0); }
@@ -1128,7 +1128,7 @@ class Worker {
   }
 
   // ====================== training ======================
-  // Driven by `swarmllm dtrain`. A worker keeps nothing per batch except gradient accumulators: activations are RECOMPUTED in the
+  // Driven by `synczero dtrain`. A worker keeps nothing per batch except gradient accumulators: activations are RECOMPUTED in the
   // backward hop. Every call names the shard versions it expects, so a stale replica can never compute with old weights. An
   // optimizer update is STAGED (new weights + AdamW state in *.next files, here and on every replica) and only then COMMITTED, so
   // a failure never leaves the model half-updated: the step is aborted and redone.
@@ -1348,7 +1348,7 @@ class Worker {
     std::istringstream is(line); std::string cmd, shard; is >> cmd >> shard;
     auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
-    if (cmd == "PING") { static const int delay = [] { const char* e = getenv("SWARMLLM_TEST_PING_DELAY_MS"); return e ? atoi(e) : 0; }(); if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay)); return reply("OK " + o_.name); }   // (the delay: tests make a node look far away)
+    if (cmd == "PING") { static const int delay = [] { const char* e = getenv("SYNCZERO_TEST_PING_DELAY_MS"); return e ? atoi(e) : 0; }(); if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay)); return reply("OK " + o_.name); }   // (the delay: tests make a node look far away)
     if (cmd == "PUT" || (cmd.size() > 1 && cmd[0] == 'T')) {   // training and push change the model: only the owner may. (A swarm without an owner key is open.)
       std::string pk, why; unsigned long seq; std::set<std::string> tr; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; tr = trainers_; }
       bool trainer_only = false;

@@ -13,10 +13,10 @@ SCHEME (bits per weight, scales included):  fp32 32 | fp16 16 | bf16 16 | q8_b32
 Measure what the rounding costs on held-out text with the model's own evaluation (a run of one step at learning rate 0 changes nothing and prints the held-out loss):
 
     for s in fp32 bf16 q8_b32 q4_b32; do
-      scripts/quantize_probe.py MODEL /tmp/q_$s $s && build/swarmllm train /tmp/q_$s --data CORPUS --steps 1 --lr 0 --batch 1 --val-windows 512 --log-every 100000 2>&1 | grep held-out | tail -1
+      scripts/quantize_probe.py MODEL /tmp/q_$s $s && build/synczero train /tmp/q_$s --data CORPUS --steps 1 --lr 0 --batch 1 --val-windows 512 --log-every 100000 2>&1 | grep held-out | tail -1
     done
 
-Needs numpy (this is a measuring tool, not part of the program; the swarmllm executable has no such dependency).
+Needs numpy (this is a measuring tool, not part of the program; the synczero executable has no such dependency).
 """
 import os
 import shutil
@@ -73,7 +73,7 @@ def main():
     shutil.copy(src + "/cluster.txt", dst + "/cluster.txt")
     shutil.copy(src + "/node0/node.txt", dst + "/node0/node.txt")
     raw = bytearray(open(src + "/node0/weights.bin", "rb").read())
-    assert raw[:8] == b"TINYLLM1", "not a swarmllm weights file"
+    assert raw[:8] == b"TINYLLM1", "not a synczero weights file"
     n = struct.unpack_from("<Q", raw, 8)[0]
     fn = SCHEMES[scheme]
     changed = total = 0

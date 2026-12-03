@@ -1,4 +1,4 @@
-# The Windows port (docs/DESIGN.md, "Windows"): built with clang in MSYS2 (clang64) on a GitHub runner, statically linked, so that the result is ONE swarmllm.exe.
+# The Windows port (docs/DESIGN.md, "Windows"): built with clang in MSYS2 (clang64) on a GitHub runner, statically linked, so that the result is ONE synczero.exe.
 # Stage by stage; the log's tail is published as an annotation (a job's log can only be downloaded with a login, annotations are public).
 name: windows
 on:

@@ -2,7 +2,7 @@
 # Growing a model must not change what it computes, and a grown training run must continue where the old one was: train 8 steps, grow the model AND its
 # checkpoint (2 new blocks in the middle, a wider MLP), then (a) the grown model samples exactly the same text, (b) the grown run resumes at step 9 and
 # its loss there is bit-for-bit the loss the old model has at step 9 (same data, same weights), (c) it keeps training smoothly, (d) the source is untouched.
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_growth}
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_growth}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 64"; COMMON="--steps 14 --batch 4 --lr 3e-3 --seed 9 --log-every 1"; fail=0
 rm -rf "$D"; mkdir -p "$D"; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"

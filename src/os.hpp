@@ -58,7 +58,7 @@ inline const int initialized = init_once();   // (an inline variable: initialize
 inline bool random_bytes(void* p, size_t n) { return BCryptGenRandom(nullptr, (PUCHAR)p, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0; }
 inline uint64_t file_size(int fd) { return (uint64_t)_filelengthi64(fd); }
 inline bool resize_file(int fd, uint64_t n) { return _chsize_s(fd, (__int64)n) == 0; }
-inline bool skip_flush() { static const bool v = getenv("SWARMLLM_SKIP_FSYNC") != nullptr; return v; }   // (an experiment: are the disk flushes what stalls training on Windows?)
+inline bool skip_flush() { static const bool v = getenv("SYNCZERO_SKIP_FSYNC") != nullptr; return v; }   // (an experiment: are the disk flushes what stalls training on Windows?)
 inline int sync_fd(int fd) { return skip_flush() ? 0 : _commit(fd); }
 inline long pread_n(int fd, void* b, size_t n, uint64_t off) {   // like pread(2): at an offset, not moving the file position, safe from several threads
   OVERLAPPED o{}; o.Offset = (DWORD)(off & 0xffffffffu); o.OffsetHigh = (DWORD)(off >> 32); DWORD got = 0;
@@ -91,7 +91,7 @@ inline void flush_pending() {
   for (auto& f : t) { HANDLE h = CreateFileA(f.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) { const DWORD t0 = GetTickCount(); FlushFileBuffers(h); CloseHandle(h); const DWORD ms = GetTickCount() - t0; if (ms > 300) fprintf(stderr, "[os] slow flush: %lu ms for %s\n", (unsigned long)ms, f.c_str()); } }
 }
-inline bool lazy_flush() { static const bool v = getenv("SWARMLLM_LAZY_FLUSH") != nullptr; return v; }   // opt-in: flush in the background instead of before the rename (for disks on which a flush takes seconds)
+inline bool lazy_flush() { static const bool v = getenv("SYNCZERO_LAZY_FLUSH") != nullptr; return v; }   // opt-in: flush in the background instead of before the rename (for disks on which a flush takes seconds)
 inline void flush_later(const std::string& path) {
   if (!lazy_flush()) return;
   static const bool started = [] { std::thread([] { for (;;) { Sleep(1000); flush_pending(); } }).detach(); return true; }(); (void)started;

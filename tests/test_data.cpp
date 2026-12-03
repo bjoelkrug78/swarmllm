@@ -10,7 +10,7 @@ static int fails = 0;
 
 int main() {
   {   // a directory's hidden files (.source.json: the provenance of the text, .DS_Store, ...) are not part of the corpus; the others are, in name order
-    namespace fs = std::filesystem; const std::string d = "/tmp/swarmllm_test_data_hidden_" + std::to_string(getpid()); fs::remove_all(d); fs::create_directories(d);
+    namespace fs = std::filesystem; const std::string d = "/tmp/synczero_test_data_hidden_" + std::to_string(getpid()); fs::remove_all(d); fs::create_directories(d);
     for (auto n : {"b.txt", "a.txt", ".source.json", ".hidden"}) std::ofstream(d + "/" + n) << n;
     auto v = corpus_files(d); CHECK(v.size() == 2 && v[0] == d + "/a.txt" && v[1] == d + "/b.txt"); CHECK(load_corpus(d) == "a.txt\nb.txt");
     CHECK(corpus_files(d + "/.source.json").size() == 1);   // (a file named on its own is taken as it is)

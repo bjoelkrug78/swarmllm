@@ -12,7 +12,7 @@ inline const char* dashboard_land_path() { return "M241 340 240 342 229 341 236 
 inline std::string dashboard_html(const std::string& status_json = "null") {
   std::string page = R"HTML(<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>swarmllm</title>
+<title>synczero</title>
 <style>
 :root{--bg:#fff;--fg:#1d2433;--mut:#667085;--card:#f6f8fb;--line:#e3e8ef;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--acc:#2563eb;--bar:#dbe3ee;--kv:#d97706}
 @media (prefers-color-scheme:dark){:root{--bg:#0f141b;--fg:#e6edf3;--mut:#8b98a9;--card:#161d27;--line:#263140;--bar:#263140;--acc:#5b9dff}}
@@ -30,7 +30,7 @@ table{border-collapse:collapse;width:100%}th,td{padding:6px 8px;text-align:left;
 textarea,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 8px}textarea{width:100%;min-height:54px}
 button{font:inherit;background:var(--acc);color:#fff;border:0;border-radius:8px;padding:6px 14px;cursor:pointer}pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;white-space:pre-wrap;word-break:break-all;margin:8px 0 0}
 </style></head><body><main>
-<div class="top"><h1 id="title">swarmllm</h1><span id="health" class="badge">connecting</span><span id="sub" class="small"></span></div><pre id="err" class="small" style="color:var(--bad)"></pre>
+<div class="top"><h1 id="title">synczero</h1><span id="health" class="badge">connecting</span><span id="sub" class="small"></span></div><pre id="err" class="small" style="color:var(--bad)"></pre>
 <h2>Network</h2><div class="grid" id="cards"></div>
 <h2>Throughput</h2><div class="card"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="tps">0</b><span>tokens/s now</span></div><svg id="spark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="perf"></div></div></div>
 <h2>Training</h2><div class="card" id="trcard"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="trstep">-</b><span id="trsub">no training run yet</span></div><svg id="trspark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="trinfo"></div></div></div>
@@ -75,7 +75,7 @@ function drawMap(s){
 function render(s){
   try{drawMap(s)}catch(e){$('mapnote').textContent='map error: '+e}
   var m=s.master||{},n=s.network||{},p=s.perf||{};
-  $('title').textContent='swarmllm'+(m.name?' · '+m.name:'');
+  $('title').textContent='synczero'+(m.name?' · '+m.name:'');
   var h=$('health');h.textContent=(s.maintenance?'MAINTENANCE':(s.health||'?'));h.className='badge '+(s.maintenance?'yellow':(s.health||''));
   $('sub').textContent='replication R='+s.replication+' · master '+(m.address||'?')+' · up '+dur(m.uptime_s)+' · rss '+hs(m.rss_bytes);
   var c=$('cards');c.textContent='';

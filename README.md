@@ -1,4 +1,4 @@
-# swarmllm
+# synczero
 
 A language model that is stored, served and trained across a **swarm of machines** instead of one big computer. The model is cut
 into pieces ("shards"), every piece is kept on several machines, and a request flows through the machines like an assembly line.
@@ -8,10 +8,10 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 > **One swarm, one model.** There is exactly one swarm, and it has one model that all its nodes share and keep training. A node belongs to that one swarm, and there is nothing to choose between:
 > nothing here creates, names, selects or manages several swarms, and a second one is refused. (Experts inside the one network - later - are parts of that one model, one mind.)
 >
-> **You are in the swarm or you do not use it.** The model is used by running a node of the swarm (`swarmllm node ...`), through that node's own API port, `ask` or `chat`; there is no access for machines that run no node.
+> **You are in the swarm or you do not use it.** The model is used by running a node of the swarm (`synczero node ...`), through that node's own API port, `ask` or `chat`; there is no access for machines that run no node.
 
-> **Just run it.** `./swarmllm` with **no arguments** starts a node, and asks for what it cannot know: where to keep its data, how much disk, memory and CPU threads this computer may give (it never uses more than you say), whether to join the swarm it finds on your network, give the address of one, or create a new one (then also the model's size, with defaults). It prints the exact command it will run, **saves your answers in a settings file (`~/.swarmllm/node.conf`: plain text, one argument per line)**, and starts. Next time `./swarmllm` alone reads that file and starts the same node again without asking (`./swarmllm setup` asks again; delete the file, or edit it, to change the settings). Everything below with `--disk`, `--dir`, ... is the same thing written out - for scripts, tests and several nodes on one machine - and what the questions fill in.
-> Then, from any terminal on that computer: `./swarmllm ask "The swarm "` or `./swarmllm chat` (they find the node by themselves).
+> **Just run it.** `./synczero` with **no arguments** starts a node, and asks for what it cannot know: where to keep its data, how much disk, memory and CPU threads this computer may give (it never uses more than you say), whether to join the swarm it finds on your network, give the address of one, or create a new one (then also the model's size, with defaults). It prints the exact command it will run, **saves your answers in a settings file (`~/.synczero/node.conf`: plain text, one argument per line)**, and starts. Next time `./synczero` alone reads that file and starts the same node again without asking (`./synczero setup` asks again; delete the file, or edit it, to change the settings). Everything below with `--disk`, `--dir`, ... is the same thing written out - for scripts, tests and several nodes on one machine - and what the questions fill in.
+> Then, from any terminal on that computer: `./synczero ask "The swarm "` or `./synczero chat` (they find the node by themselves).
 
 > **Status: experimental research prototype.** The model is a tiny byte-level transformer, so do not expect useful answers yet;
 > the point is the distributed system around it. Goal: thousands of machines with terabytes of disk training and serving one giant
@@ -23,7 +23,7 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 | replicated storage, self-healing, joining/leaving nodes, per-worker disk and RAM quotas | works |
 | load a trained model into the running swarm (`push`) | works |
 | monitoring: terminal view, browser dashboard, JSON | works |
-| API compatible with Anthropic Messages / OpenAI chat and completions (e.g. for Claude Code); `swarmllm ask` / `chat` on the command line | works |
+| API compatible with Anthropic Messages / OpenAI chat and completions (e.g. for Claude Code); `synczero ask` / `chat` on the command line | works |
 | one kind of node: any node creates, joins or leads a swarm, shows the dashboard and answers the API; no node is special | works |
 | distributed training: the model is split across the workers, which run forward and backward on the layers they hold and keep the gradients and replicated optimizer state; workers hand activations to each other, micro-batches keep them all busy, `--dp` adds data parallelism | works on the small model, tested with all processes on one machine. Bit-identical to single-machine training; survives a killed worker, a killed trainer and a change of leader. The model keeps answering while it trains (every published snapshot goes live); a *standing run* never ends and grows the model when the disks have room. It spreads the *model* so it can be larger than one machine; it is **not faster** than one machine (see [what "distributed" means here](#training)) |
 | privileges and fair use: the swarm has an **owner key**; only the owner may train, push or administer; only a node of the swarm may use the model (there are no guests), within a token budget per node that follows what the node contributes (and adds up to less than the swarm's compute); node identities are keys; rate and connection limits | works, tested on one machine (see [Owner key and fair use](#owner-key-and-fair-use)). **No encryption yet, and nothing checks that a volunteer computes honestly** (see [Security](#security)) |
@@ -45,51 +45,51 @@ no pretrained weights, no dependencies beyond the standard library and POSIX.
 Requirements: Linux x86-64, CMake >= 3.20, a C++20 compiler (developed with **clang 20**; GCC 8 is too old, newer GCC is untested),
 `curl` and `python3` for the examples and tests. **Any x86-64 CPU works** (a node's results do not depend on the CPU): AVX-512 is the fastest, AVX2 + FMA about 70% of that, a CPU without an FMA instruction (before 2013) is slow but correct.
 
-    git clone https://github.com/bjoelkrug78/swarmllm.git && cd swarmllm
+    git clone https://github.com/bjoelkrug78/synczero.git && cd synczero
     CXX=clang++ cmake -S . -B build
     cmake --build build -j
     ./build/test_basic && ./build/test_model        # quick self-checks, a few seconds
 
-This produces one program, `build/swarmllm`. Every node of a swarm runs it (a node stores shards, computes, can take the master role, shows the dashboard and answers the API) and it is the command-line tool too. The build tunes for the machine
-it runs on (`-march=native`: the fastest kernels for this CPU), or build what a [release](#releases) holds (`-DSWARM_RELEASE=ON`: a build for each kind of x86-64 CPU and a launcher that picks one). **Every build computes the same bits** - the arithmetic is written out in `src/fmath.hpp` and does not depend on the CPU, the instruction set or the compiler ([Portable numerics](#portable-numerics)) - so nodes built differently, on different machines, are equals in one swarm. What a swarm does bind its nodes to is the *version* of the arithmetic (`swarmllm version` prints it: `portable-1`), and every node checks at start that its own build computes it (a self-test of about 20 ms; a build made with `-ffast-math`-like flags fails it and refuses to start a node).
+This produces one program, `build/synczero`. Every node of a swarm runs it (a node stores shards, computes, can take the master role, shows the dashboard and answers the API) and it is the command-line tool too. The build tunes for the machine
+it runs on (`-march=native`: the fastest kernels for this CPU), or build what a [release](#releases) holds (`-DSWARM_RELEASE=ON`: a build for each kind of x86-64 CPU and a launcher that picks one). **Every build computes the same bits** - the arithmetic is written out in `src/fmath.hpp` and does not depend on the CPU, the instruction set or the compiler ([Portable numerics](#portable-numerics)) - so nodes built differently, on different machines, are equals in one swarm. What a swarm does bind its nodes to is the *version* of the arithmetic (`synczero version` prints it: `portable-1`), and every node checks at start that its own build computes it (a self-test of about 20 ms; a build made with `-ffast-math`-like flags fails it and refuses to start a node).
 
 ## Quick start: a swarm on one machine
 There is **one kind of node**. Every node stores shards, computes, can take over the master role, shows the dashboard and answers the API. The first node
 *creates* the swarm; every other node only says what it offers and finds the swarm by itself:
 
     # the first node creates THE swarm (model size, replication) and leads it until another node takes over; there is only one, so --new is refused where a swarm already exists
-    ./build/swarmllm node --new --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
+    ./build/synczero node --new --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
     # every other node: its quotas, nothing else - it finds the swarm on the network. (Several nodes on ONE machine each need their own --dir.)
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n3
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n3
     # look at it - through ANY node. A node prints its address when it starts ("API gateway on http://127.0.0.1:PORT") and keeps that port across restarts.
-    ./build/swarmllm ctl 127.0.0.1:PORT status          # or open http://127.0.0.1:PORT/ui in a browser
+    ./build/synczero ctl 127.0.0.1:PORT status          # or open http://127.0.0.1:PORT/ui in a browser
     # a fresh swarm holds random weights. Load the small pre-trained model that ships with the repository (it has exactly this shape; the owner key made by the first node signs the push) ...
-    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
-    ./build/swarmllm push models/demo
+    export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/synczero push models/demo
     # ... and use it from the command line: through the node that runs on this machine (a node started without --dir is found by itself; these live in /tmp/swarm: name one)
-    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7 --dir /tmp/swarm/n1
-    ./build/swarmllm chat --dir /tmp/swarm/n1
+    ./build/synczero ask "#include <" --max-tokens 100 --temperature 0.7 --dir /tmp/swarm/n1
+    ./build/synczero chat --dir /tmp/swarm/n1
 
 `worker` is the same command as `node`. A fresh swarm holds randomly initialised weights, so its answers are gibberish until it is trained or a trained model is loaded (`push`; the model must have the swarm's shape: [Loading a pre-trained model](#loading-a-pre-trained-model)); see
 [Training](#training), or follow [Getting started](#getting-started-from-nothing-to-a-model-you-can-talk-to) for the whole way from here to a model that answers. On other machines the commands are the same: nodes find the swarm on the local network
 (UDP announcement), or you give `--master HOST:PORT`. Stop everything and start one node again, any node, and it resumes the swarm from the state it holds.
 
 The first node also makes the swarm's **owner key**, `<dir>/owner.key` (here `/tmp/swarm/n1/owner.key`, mode 600), and says so when it starts. Only a node may use the model - running one is how you use the swarm - and on its own machine it needs no credential for that; **training, `push`, `ctl grow` and the other things that
-change the swarm need that key** (`export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key`, or leave it as `~/.swarmllm/owner.key`; see [Owner key and fair use](#owner-key-and-fair-use)). Back it up: it cannot be recovered.
+change the swarm need that key** (`export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key`, or leave it as `~/.synczero/owner.key`; see [Owner key and fair use](#owner-key-and-fair-use)). Back it up: it cannot be recovered.
 
 `scripts/local-cluster.sh up 4` does the same with a *dedicated* master (a process that coordinates and stores nothing) and four workers; that is the older way to start a
 swarm and is still supported:
 
     # 1. define the swarm once (model size, replication). Creates the master's state directory and the owner key (/tmp/swarm/master/owner.key).
-    ./build/swarmllm cluster-init --dir /tmp/swarm/master --d 128 --heads 4 --layers 4 --ctx 128 --replication 2
+    ./build/synczero cluster-init --dir /tmp/swarm/master --d 128 --heads 4 --layers 4 --ctx 128 --replication 2
     # 2. start the master (leave it running)
-    ./build/swarmllm master --dir /tmp/swarm/master --port 7000 --http 7080
+    ./build/synczero master --dir /tmp/swarm/master --port 7000 --http 7080
     # 3. start workers (leave them running): the master's address and what this machine offers, nothing else.
-    ./build/swarmllm worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w01
-    ./build/swarmllm worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w02
+    ./build/synczero worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w01
+    ./build/synczero worker --master 127.0.0.1:7000 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/w02
     # 4. look at it
-    ./build/swarmllm ctl 127.0.0.1:7080 status
+    ./build/synczero ctl 127.0.0.1:7080 status
 
 What happens: each node registers with the leader under its ID and starts sending a heartbeat every second. As soon as a worker is up the
 master asks it to create the model's shards and then copies every shard to a second worker (replication 2). When the health line
@@ -100,7 +100,7 @@ This walks through the whole thing once, on one machine, with real commands: bui
 Plan on about ten minutes (the training run itself takes about three). Everything listens on `127.0.0.1`: nothing leaves your machine. Run the commands from the repository directory. The text the model learns from and the pre-trained model are in the repository
 (`models/demo`), and training is deterministic - on any machine, with any compiler and instruction set ([Portable numerics](#portable-numerics)) - so you should see **exactly the same numbers and the same words as below**, except for random things (node IDs, ports, times, speeds) and sampled text (temperature above 0).
 *Short on time?* Do steps 1, 3 and 8: the swarm then answers like a trained model one minute after it starts.
-*Just want to be a node?* Run `./build/swarmllm` with **no arguments**: it explains what a node is, asks how much disk, memory and CPU this machine may give (always explicit: it never uses more than you say), finds the swarm on your network or offers to create one, saves your answers and starts the node. Next time `swarmllm` alone starts it again without asking (`swarmllm setup` asks again). The rest of this chapter does the same with explicit commands.
+*Just want to be a node?* Run `./build/synczero` with **no arguments**: it explains what a node is, asks how much disk, memory and CPU this machine may give (always explicit: it never uses more than you say), finds the swarm on your network or offers to create one, saves your answers and starts the node. Next time `synczero` alone starts it again without asking (`synczero setup` asks again). The rest of this chapter does the same with explicit commands.
 
 **1. Build** (once; see [Build](#build)) and run the quick self-checks:
 
@@ -112,26 +112,26 @@ Plan on about ten minutes (the training run itself takes about three). Everythin
 
 **3. Start a swarm of three nodes.** Use three terminals (or add `> /tmp/swarm/n1.log 2>&1 &` to each command; the directory must exist: `mkdir -p /tmp/swarm`). In every terminal, first:
 
-    export SWARMLLM_BEACON_PORT=47400     # only for a try-out next to a real swarm: a private announcement port, so that this try-out neither joins that swarm nor is refused by it
+    export SYNCZERO_BEACON_PORT=47400     # only for a try-out next to a real swarm: a private announcement port, so that this try-out neither joins that swarm nor is refused by it
 
 Terminal 1 creates THE swarm - a small model (4 layers, d = 128, 869,504 parameters, the shape of the pre-trained demo model), every piece stored on 2 nodes - and leads it. Terminals 2 and 3 only say what they offer, and find the swarm by themselves
 (a node that says `no swarm has announced itself on this network yet - waiting` just needs a few seconds):
 
-    ./build/swarmllm node --new --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n3
+    ./build/synczero node --new --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n3
 
 Node 1 says that it wrote the **owner key** (`/tmp/swarm/n1/owner.key`; you need it in steps 5 and 8), that it is creating the swarm and leading it, and, like every node, where its own dashboard and API are:
 
     owner key written to /tmp/swarm/n1/owner.key (public key 4e123bc1620cd52d...). Whoever holds this file can train, push to and administer this swarm: ...
     no swarm found: creating it (869504 parameters, 6 shards, replication 2); this node leads it and is a worker like any other
-    [master] to add a worker (any machine that can reach 127.0.0.1:38947):   swarmllm worker --master 127.0.0.1:38947 --disk 8G --ram 1G --threads 2
+    [master] to add a worker (any machine that can reach 127.0.0.1:38947):   synczero worker --master 127.0.0.1:38947 --disk 8G --ram 1G --threads 2
     [worker 65b0774e] API gateway on http://127.0.0.1:35933 (dashboard at /ui; follows the swarm's leader)
 
 Nodes 2 and 3 print `found the swarm (...), leader at ...` and a line about their new identity. Leave all three running. In a fourth terminal (again with the `export`):
 
-    ./build/swarmllm ctl status          # `ctl watch` keeps refreshing; `ctl health` prints just green, yellow or red
-    ./build/swarmllm leader              # where the swarm's leader announces itself
+    ./build/synczero ctl status          # `ctl watch` keeps refreshing; `ctl health` prints just green, yellow or red
+    ./build/synczero leader              # where the swarm's leader announces itself
 
 After about fifteen seconds the first line of `ctl status` says `GREEN` (every piece of the model has two copies), and the view lists the three nodes, which shards each holds and the owner:
 
@@ -147,14 +147,14 @@ The route is the one with the fewest network hops: the node that created the swa
 
 **4. Ask the untrained model.** This is the baseline. The weights are random, so after your prompt comes noise - random bytes, which a terminal shows as junk:
 
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1
+    ./build/synczero ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1
 
-`ask` continues the text you give it (the model is a *base* model: it does not follow instructions, it continues text) and streams the answer. It talks to the node that runs on this machine: a node started without `--dir` keeps its files in `~/.swarmllm/worker` and `ask` finds it there; these three nodes live in `/tmp/swarm/...`, so name one with `--dir /tmp/swarm/n1` (or give any node's API address with `--node HOST:PORT`).
+`ask` continues the text you give it (the model is a *base* model: it does not follow instructions, it continues text) and streams the answer. It talks to the node that runs on this machine: a node started without `--dir` keeps its files in `~/.synczero/worker` and `ask` finds it there; these three nodes live in `/tmp/swarm/...`, so name one with `--dir /tmp/swarm/n1` (or give any node's API address with `--node HOST:PORT`).
 
 **5. Train it across the swarm.** Training changes the model, so it needs the swarm's owner key, the file node 1 wrote:
 
-    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
-    ./build/swarmllm dtrain --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 50 --snapshot-every 100
+    export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/synczero dtrain --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 50 --snapshot-every 100
 
 (This swarm holds no corpus yet, so it does not train by itself; `dtrain --data` trains on a file on this machine. Once a corpus is *in* the swarm, [the swarm trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes).)
 `dtrain` finds the leader the same way and prints a line every 50 steps:
@@ -175,10 +175,10 @@ the trainer mid-run and compares the weights.)
 
 **6. Use the trained model** - any of these, from any machine that can reach a node:
 
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1    # greedy: always the same answer for the same weights
-    ./build/swarmllm ask "#include <" --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1
-    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7 --dir /tmp/swarm/n1   # sampled: the higher the temperature, the more varied
-    ./build/swarmllm chat --dir /tmp/swarm/n1                                                    # a conversation in the terminal (/quit /reset /temp 0.5 /max 300)
+    ./build/synczero ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1    # greedy: always the same answer for the same weights
+    ./build/synczero ask "#include <" --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1
+    ./build/synczero ask "#include <" --max-tokens 120 --temperature 0.7 --dir /tmp/swarm/n1   # sampled: the higher the temperature, the more varied
+    ./build/synczero chat --dir /tmp/swarm/n1                                                    # a conversation in the terminal (/quit /reset /temp 0.5 /max 300)
     curl -s localhost:7080/v1/completions -d '{"prompt":"static void ","max_tokens":60,"temperature":0}'      # HTTP; the leader's port, or any node's own port
 
 The two greedy answers after 1500 steps are, exactly:
@@ -192,11 +192,11 @@ the same address (see [Using the API](#using-the-api)). The model learned what t
 
 **7. Check what was trained.** The swarm's answers must be exactly those of the weights it trained. Copy the weights out and use them without any swarm, then train the same model on one machine and compare:
 
-    ./build/swarmllm pull /tmp/swarm/pulled                                              # the swarm's weights as a local model directory: "pulled version 1500 (869504 parameters)"
-    ./build/swarmllm sample /tmp/swarm/pulled --prompt "static void " --n 60 --temp 0     # the same text as the first greedy answer in step 6, now from the local copy
-    ./build/swarmllm init  /tmp/swarm/ref --nodes 1 --d 128 --heads 4 --layers 4 --ctx 128 --seed 1
-    ./build/swarmllm train /tmp/swarm/ref --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 500     # the same training on ONE machine (about a minute here)
-    ./build/swarmllm sum /tmp/swarm/pulled; ./build/swarmllm sum /tmp/swarm/ref
+    ./build/synczero pull /tmp/swarm/pulled                                              # the swarm's weights as a local model directory: "pulled version 1500 (869504 parameters)"
+    ./build/synczero sample /tmp/swarm/pulled --prompt "static void " --n 60 --temp 0     # the same text as the first greedy answer in step 6, now from the local copy
+    ./build/synczero init  /tmp/swarm/ref --nodes 1 --d 128 --heads 4 --layers 4 --ctx 128 --seed 1
+    ./build/synczero train /tmp/swarm/ref --data models/demo/corpus.txt --steps 1500 --batch 8 --lr 3e-3 --log-every 500     # the same training on ONE machine (about a minute here)
+    ./build/synczero sum /tmp/swarm/pulled; ./build/synczero sum /tmp/swarm/ref
 
     95e9328b38d643f9  (869504 parameters)
     95e9328b38d643f9  (869504 parameters)
@@ -208,34 +208,34 @@ The two fingerprints are the same: **training across three nodes produced exactl
 that way; 3.5 MB; trained for four minutes on the same text, [details](models/demo/README.md)). `push` writes its weights to every node that holds a piece, as a new version, while the swarm is out of service for a moment. It needs the owner key, and it refuses a model of
 another shape. It **replaces** what step 5 trained (the copy you pulled in step 7 keeps it):
 
-    ./build/swarmllm push models/demo
+    ./build/synczero push models/demo
     pushing models/demo (869504 params) as version 1501 to 3 alive nodes          # (version 1 on a swarm that was not trained first)
       emb    200.7 KB -> 2 node(s)
       l0     798.7 KB -> 2 node(s)
       ...
     done: 12 shard copies written (7.1 MB); all shards at version 1501; back in service
 
-    ./build/swarmllm ask "#include <" --max-tokens 120 --temperature 0.7 --dir /tmp/swarm/n1   # sampled, so yours will differ - something like:
+    ./build/synczero ask "#include <" --max-tokens 120 --temperature 0.7 --dir /tmp/swarm/n1   # sampled, so yours will differ - something like:
     #include <map>
     #include <string>
     #include <string>
     #include <map>
     #include <stdexcept>
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1   # exactly:  static void cryptop_keyPair of the swarm is not the swarm is needs the s
-    ./build/swarmllm sample models/demo --prompt "static void " --n 60 --temp 0         # the same text from the model directory alone, no swarm: byte for byte
-    ./build/swarmllm pull /tmp/swarm/pulled2; ./build/swarmllm sum /tmp/swarm/pulled2; ./build/swarmllm sum models/demo      # 651c34c10cf9188a, twice
+    ./build/synczero ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1   # exactly:  static void cryptop_keyPair of the swarm is not the swarm is needs the s
+    ./build/synczero sample models/demo --prompt "static void " --n 60 --temp 0         # the same text from the model directory alone, no swarm: byte for byte
+    ./build/synczero pull /tmp/swarm/pulled2; ./build/synczero sum /tmp/swarm/pulled2; ./build/synczero sum models/demo      # 651c34c10cf9188a, twice
 
 The swarm now answers exactly like the model on its own, and what came out of the swarm is the fingerprint that was put in. The loaded model carries no optimizer state, so `dtrain` could go on training it from here (fresh Adam moments); see
 [Loading a pre-trained model](#loading-a-pre-trained-model) for what `push` needs and does.
 
-**9. Stop it and bring it back.** Press Ctrl-C in the three node terminals (or `kill` them). The model is on the nodes' disks - it is *hibernating* (`swarmllm ctl status --dir /tmp/swarm/n1` says so and where the model stands). Start one node again with the same command line as before, without `--new`, and wait until it has taken over (it says
+**9. Stop it and bring it back.** Press Ctrl-C in the three node terminals (or `kill` them). The model is on the nodes' disks - it is *hibernating* (`synczero ctl status --dir /tmp/swarm/n1` says so and where the model stands). Start one node again with the same command line as before, without `--new`, and wait until it has taken over (it says
 `no swarm announces itself, but this node holds the state of one: it will lead it again`, then `election for term 2 got 1 of 1 votes` and `[master] control ...`); then start the others, which find it:
 
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2        # in another terminal; and the same for n3
-    ./build/swarmllm ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1   # the same answer as before the stop, byte for byte
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2        # in another terminal; and the same for n3
+    ./build/synczero ask "static void " --max-tokens 60 --temperature 0 --dir /tmp/swarm/n1   # the same answer as before the stop, byte for byte
 
-**10. Where next.** Leave it learning: put text into the swarm (`swarmllm data add DIRECTORY`) and the swarm trains by itself, for ever, with whatever the users leave of its compute, and picks up where it stopped after every sleep ([the model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes); `ctl train on --grow` lets it add layers when the disks have room). Add a fourth node (the same command as nodes 2 and 3, with
+**10. Where next.** Leave it learning: put text into the swarm (`synczero data add DIRECTORY`) and the swarm trains by itself, for ever, with whatever the users leave of its compute, and picks up where it stopped after every sleep ([the model that trains by itself](#the-model-that-trains-by-itself-sleeps-and-wakes); `ctl train on --grow` lets it add layers when the disks have room). Add a fourth node (the same command as nodes 2 and 3, with
 its own `--dir`) and watch the dashboard spread the model onto it; kill a node during a request or a training run and watch the swarm repair itself. Put nodes on other machines: [Running on several machines](#running-on-several-machines). See what the
 owner key and the token budgets mean: [Owner key and fair use](#owner-key-and-fair-use). Every claim above is also checked by the scripts in `tests/` ([Tests](#tests)); if something does not work, see [Troubleshooting](#troubleshooting).
 
@@ -245,29 +245,29 @@ owner key and the token budgets mean: [Owner key and fair use](#owner-key-and-fa
     every node ---TCP, heartbeat and commands every second---------------------------------------------+
     every node <---TCP---> every other node          (shard copies, pipeline hops, activations during training)
 
-Every machine needs the `swarmllm` binary (build it there). On the **first machine** (say `10.0.0.1`) create the swarm; `--host` is the address the other machines will reach this node at:
+Every machine needs the `synczero` binary (build it there). On the **first machine** (say `10.0.0.1`) create the swarm; `--host` is the address the other machines will reach this node at:
 
-    ./build/swarmllm node --new --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --host 10.0.0.1 --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm
+    ./build/synczero node --new --d 128 --heads 4 --layers 8 --ctx 128 --replication 2 --host 10.0.0.1 --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm
 
 It writes the owner key to `/data/swarm/owner.key` (keep it safe, back it up; `scp` a copy to any machine you will train or administer from) and prints, among other lines, how to join:
-`[master] to add a worker (any machine that can reach 10.0.0.1:41233): swarmllm worker --master 10.0.0.1:41233 ...` (the control port is a free port; the API is on 7080 when that is free). On **every other machine**
+`[master] to add a worker (any machine that can reach 10.0.0.1:41233): synczero worker --master 10.0.0.1:41233 ...` (the control port is a free port; the API is on 7080 when that is free). On **every other machine**
 (`10.0.0.11`, `10.0.0.12`, ...) the quotas are all it takes, and on one network the swarm is found by itself:
 
-    ./build/swarmllm node --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm
-    ./build/swarmllm node --master 10.0.0.1:41233 --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm     # the same, saying where the swarm is (needed across networks)
+    ./build/synczero node --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm
+    ./build/synczero node --master 10.0.0.1:41233 --disk 500G --ram 16G --threads 16 --force-quota --dir /data/swarm     # the same, saying where the swarm is (needed across networks)
 
 **On one local network you can leave `--master` out**: the leader announces itself every 2 seconds (UDP multicast and broadcast, port 47099), and
-a node without `--master` waits for that announcement and joins the swarm it announces. There is only one swarm: where two announce themselves a node (or `swarmllm leader`) says so and
-refuses to choose, and a directory that already belongs to the swarm will not join another one. `swarmllm leader` prints what is announced; `ctl`, `ask`, `chat`, `push`,
-`pull` and `dtrain` find the leader the same way when `--master` is missing or does not answer. Set `SWARMLLM_BEACON=off` to switch announcing
-and listening off, or `SWARMLLM_BEACON_PORT=N` to use another UDP port (for tests and for a try-out next to a real swarm: the two then cannot see each other). The announcement stays
+a node without `--master` waits for that announcement and joins the swarm it announces. There is only one swarm: where two announce themselves a node (or `synczero leader`) says so and
+refuses to choose, and a directory that already belongs to the swarm will not join another one. `synczero leader` prints what is announced; `ctl`, `ask`, `chat`, `push`,
+`pull` and `dtrain` find the leader the same way when `--master` is missing or does not answer. Set `SYNCZERO_BEACON=off` to switch announcing
+and listening off, or `SYNCZERO_BEACON_PORT=N` to use another UDP port (for tests and for a try-out next to a real swarm: the two then cannot see each other). The announcement stays
 inside one network segment; across networks give `--master`.
 
-(The older way, still supported: a dedicated `swarmllm cluster-init` + `swarmllm master --host 0.0.0.0 --port 7000 --http 7080` on one machine, which coordinates and stores nothing, and `swarmllm worker --master 10.0.0.1:7000 ...` on the others. `node` is the same program with the master role built in.)
+(The older way, still supported: a dedicated `synczero cluster-init` + `synczero master --host 0.0.0.0 --port 7000 --http 7080` on one machine, which coordinates and stores nothing, and `synczero worker --master 10.0.0.1:7000 ...` on the others. `node` is the same program with the master role built in.)
 
 That is the whole interface: what this machine offers, and - off a LAN - where the swarm is. Everything else is automatic:
 
-- **Identity**: the first time it starts, a node makes a random 128-bit ID and a key pair (`worker.id` and `node.key` in its data directory, `~/.swarmllm/worker` by default). The leader binds the node's
+- **Identity**: the first time it starts, a node makes a random 128-bit ID and a key pair (`worker.id` and `node.key` in its data directory, `~/.synczero/worker` by default). The leader binds the node's
   public key to its ID the first time it reports in; a restart with the same directory is the same node and rejoins with the shards it still holds. Tables show the first 8 characters of the ID.
   Two nodes cannot share a data directory (the second refuses to start); a second node on the same machine needs its own `--dir`. A copy of a directory on another machine is the same identity: it is refused while the original is alive.
 - **Address and port**: the node picks a free port and tells the leader the address its operating system uses to reach the leader. For a swarm that other machines join, the first node needs `--host ITS_ADDRESS`; the default `127.0.0.1` accepts local connections only.
@@ -278,16 +278,16 @@ That is the whole interface: what this machine offers, and - off a LAN - where t
   unique among live nodes), `--ram-policy`, `--prefetch`, `--kv-max`.
 - `--force-quota` is needed for `--disk` above 8G or `--ram` above 1G while the swarm is in its test phase (see [Quotas](#quotas)).
 - Network: the leader must be able to connect to every node, and nodes to each other (shard copies, pipeline hops); the ports are
-  chosen automatically, so allow the machines to reach each other, or pin them with `--port`. The machine on which you run `swarmllm push` or `dtrain`
+  chosen automatically, so allow the machines to reach each other, or pin them with `--port`. The machine on which you run `synczero push` or `dtrain`
   must reach the nodes too. **A node behind a home router (NAT) is not supported yet** - see "The volunteer worker" in
   [docs/DESIGN.md](docs/DESIGN.md).
 - **Who may do what**: only a node may use the model (a machine that runs none is refused), changing it needs the owner's key, and every node has a token budget - see [Owner key and fair use](#owner-key-and-fair-use). **What runs
   between machines is encrypted and each end knows the other's key, but the HTTP ports are plain text and there is no admission of nodes yet - read [Security](#security).**
 
-Check from anywhere that can reach a node: `./build/swarmllm ctl 10.0.0.1:7080 status` (the leader's address; `swarmllm leader` prints it), or open the node's dashboard, `http://10.0.0.1:PORT/ui` (the port a node prints, `API gateway on ...`).
+Check from anywhere that can reach a node: `./build/synczero ctl 10.0.0.1:7080 status` (the leader's address; `synczero leader` prints it), or open the node's dashboard, `http://10.0.0.1:PORT/ui` (the port a node prints, `API gateway on ...`).
 
 ## Adding and removing workers
-- **Add**: start another `swarmllm node ...` (on the same machine: with its own `--dir`). It registers within a second and the
+- **Add**: start another `synczero node ...` (on the same machine: with its own `--dir`). It registers within a second and the
   master starts putting shards on it (preferring nodes with the most free quota). With fewer workers than the replication factor the
   cluster stays yellow (shards readable but not fully replicated); you need at least as many workers as copies.
 - **Remove / crash**: stop the process. After ~4 seconds without heartbeats the master calls it `dead` and rebuilds the missing
@@ -295,23 +295,23 @@ Check from anywhere that can reach a node: `./build/swarmllm ctl 10.0.0.1:7080 s
   replacement first, wait for `GREEN`, then stop the old one.
 - **Restart**: start a node again with the **same directory** (that is where its identity and key are kept) and it rejoins with the shards it still has (stale copies
   are refreshed or dropped). A dedicated master restarts the same way: same `--dir`, it picks up its state and re-learns the nodes from heartbeats. An ID stays bound to the key it first came with; if the directory
-  (and so the key) was lost, the owner releases the ID with `swarmllm ctl HOST:7080 unbind ID` and the node comes back as a new one.
-- **Change redundancy live**: `./build/swarmllm ctl HOST:7080 replication 3` (copies are added or dropped in the background; the owner's key signs it).
+  (and so the key) was lost, the owner releases the ID with `synczero ctl HOST:7080 unbind ID` and the node comes back as a new one.
+- **Change redundancy live**: `./build/synczero ctl HOST:7080 replication 3` (copies are added or dropped in the background; the owner's key signs it).
 
 `scripts/local-cluster.sh add [NAME]` does the "add" step on a local test cluster.
 
 ## No fixed master
-The master is a **role, not a machine**. The node that creates the swarm (`node --new`; or a dedicated `swarmllm master`) leads at term 1, and every node keeps a copy of the master's
+The master is a **role, not a machine**. The node that creates the swarm (`node --new`; or a dedicated `synczero master`) leads at term 1, and every node keeps a copy of the master's
 small durable state (model shape, replication, which shards exist) that it receives with its heartbeat replies. If the leader falls silent for
 5-9 seconds, an eligible node stands for election: one vote per node per term, a majority of the electable nodes wins, a node that heard the
 leader a moment ago refuses, and a candidate whose copy of the state is behind cannot win. The winner starts the master role as a child process
-(`swarmllm master --term N --child`, which ends with its worker); within about a second it has re-learned the swarm from the heartbeats, and it
+(`synczero master --term N --child`, which ends with its worker); within about a second it has re-learned the swarm from the heartbeats, and it
 announces itself on the network. Every command a master sends carries its term and workers refuse an older one; a master that hears of a newer
 term (from a worker's heartbeat, or a `DEPOSE` message when it wakes up from being frozen) exits. A leader that sees fewer than half of its
 electable nodes stops repairing, in case it is the one that is cut off.
 
-What you notice: `ctl status` shows `term N` on the MASTER line; after a failover `swarmllm leader` shows where the API is now (the same port
-if the new leader's machine has it free, otherwise another one); starting the original `swarmllm master` again while a leader exists exits
+What you notice: `ctl status` shows `term N` on the MASTER line; after a failover `synczero leader` shows where the API is now (the same port
+if the new leader's machine has it free, otherwise another one); starting the original `synczero master` again while a leader exists exits
 with a message instead of deposing it. The trainer's commands carry the term too, so a trainer that outlived a failover is refused by the workers - it then asks the workers who leads now, waits for
 the new leader and goes on from the shards' own state, without being restarted (`tests/failover_train_demo.sh`); a node's API port keeps its address across a failover (see [the API port](#the-api-port-of-a-node)). Not covered yet:
 the swarm needs a majority of its electable nodes alive for an election - with two nodes both must be up. A node that holds the state of a swarm (it created or led it) and finds nobody
@@ -323,10 +323,10 @@ There are two ways, and they give **the same result bit for bit** (the tests che
 **1. On one machine, then deploy.** Train a local model and push it into the running swarm:
 
     # a local model with the SAME dimensions as the cluster (push refuses a mismatch; models/demo, shipped with the repository, has the quick start's)
-    ./build/swarmllm init  /tmp/swarm/local --nodes 1 --d 128 --heads 4 --layers 4 --ctx 128 --seed 1
-    ./build/swarmllm train /tmp/swarm/local --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
-    ./build/swarmllm sample /tmp/swarm/local --prompt "The " --n 200            # try it locally
-    ./build/swarmllm push  /tmp/swarm/local --master 127.0.0.1:7080            # deploy to the running swarm (needs the owner's key, like training)
+    ./build/synczero init  /tmp/swarm/local --nodes 1 --d 128 --heads 4 --layers 4 --ctx 128 --seed 1
+    ./build/synczero train /tmp/swarm/local --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
+    ./build/synczero sample /tmp/swarm/local --prompt "The " --n 200            # try it locally
+    ./build/synczero push  /tmp/swarm/local --master 127.0.0.1:7080            # deploy to the running swarm (needs the owner's key, like training)
 
 For a long run add `--ckpt DIR --ckpt-every 1000 --val-every 1000`: every 1000 steps the weights, the Adam state and the step are written to
 `DIR/ckpt.bin` (atomically, with a checksum), a bits-per-byte score on fixed held-out windows (the last 5% of the data) is printed, and a
@@ -340,11 +340,11 @@ which wears an SSD for no benefit: it measured about 3 MB/s for a 44 MB model. T
 
 **2. Across the swarm.** The workers do the forward and backward passes on the shards they hold:
 
-    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key        # training changes the model: it is signed with the swarm's owner key (see "Owner key and fair use")
-    ./build/swarmllm dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
-    ./build/swarmllm pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory (reading needs no key)
+    export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key        # training changes the model: it is signed with the swarm's owner key (see "Owner key and fair use")
+    ./build/synczero dtrain --master 127.0.0.1:7080 --data corpus.txt --steps 2000 --batch 8 --lr 3e-3
+    ./build/synczero pull   /tmp/swarm/exported --master 127.0.0.1:7080        # copy the trained weights into a local model directory (reading needs no key)
 
-`--master` is the address of any node's API port or of the leader (`swarmllm leader` prints it; with no `--master` the leader is found on the network): the commands that change the swarm find the leader through whichever node answers, because a node's API port itself forwards to the leader and refuses `/admin/` (unless the node was started with `--api-admin`). Without the owner's key `dtrain` and `push` stop at once and say so; the workers refuse their commands without it anyway.
+`--master` is the address of any node's API port or of the leader (`synczero leader` prints it; with no `--master` the leader is found on the network): the commands that change the swarm find the leader through whichever node answers, because a node's API port itself forwards to the leader and refuses `/admin/` (unless the node was started with `--api-admin`). Without the owner's key `dtrain` and `push` stop at once and say so; the workers refuse their commands without it anyway.
 
 **Training state lives in the workers' RAM.** Overwriting the weights and the Adam state at every step would wear the workers' SSDs (about 3x the
 model per replica per step), so `dtrain` keeps the working state in a RAM-backed directory on each worker and writes snapshots to disk every
@@ -359,7 +359,7 @@ trains" below). So a worker that restarts, or a leader that has just been electe
 directory whose files are picked up when new ones are added (`--rescan`, checked at every snapshot), a step that cannot be completed (too few workers for a while, three of four
 rebooted) is waited out - the run goes back to the newest snapshot every shard has and replays, bit-identically - and SIGTERM / SIGINT end it cleanly: the step in progress finishes, a final
 snapshot is written and becomes the live model. **A change of leader does not end a run** either: the trainer asks the workers who leads now, waits for the new leader and goes on from the
-shards' own state (`--reattach 300` seconds at most). `swarmllm train --lr-schedule constant` is the single-machine reference (`tests/standing_demo.sh`, `tests/failover_train_demo.sh`). A swarm with a corpus runs exactly this by itself: [the owner's node supervises one standing run](#the-model-that-trains-by-itself-sleeps-and-wakes), so a `dtrain` of your own is refused (`another trainer ... is running`) until you say `ctl train off`.
+shards' own state (`--reattach 300` seconds at most). `synczero train --lr-schedule constant` is the single-machine reference (`tests/standing_demo.sh`, `tests/failover_train_demo.sh`). A swarm with a corpus runs exactly this by itself: [the owner's node supervises one standing run](#the-model-that-trains-by-itself-sleeps-and-wakes), so a `dtrain` of your own is refused (`another trainer ... is running`) until you say `ctl train off`.
 
 **A standing run can grow the model by itself** when the swarm has room (`--grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --grow-gain 0.01`; the swarm's own trainer does it by default, `ctl train on --no-grow` stops it): at a publish, if enough steps have passed
 since the last growth, **the loss has stopped improving at this size** (it fell by less than `--grow-gain`, 1%, over the last `--grow-every` steps against the `--grow-every` before), the model has fewer than N layers and at least that share of the disks' quota would still be free after storing a new block everywhere (live copy plus the
@@ -375,7 +375,7 @@ larger than one machine be trained. Two options make the workers compute at the 
   update phase (norm, staging the new weights, commit) runs on the workers in parallel too.
 - `--dp G` is data parallelism across replicas: the batch is cut into G groups, each computed over its *own* replica of every shard (so it needs
   `--replication >= G`), and the group gradients are added in group order. That sum order is a different (equally exact) computation from plain training, so
-  the weights differ from `--dp 1` in the last bits; `swarmllm train --dp-groups G` computes the same order on one machine, and the distributed result is
+  the weights differ from `--dp 1` in the last bits; `synczero train --dp-groups G` computes the same order on one machine, and the distributed result is
   bit-identical to it (`tests/dp_demo.sh`).
 
 One trainer process still drives each step (it samples the batch and sends the tokens to the first hop). **Activations travel from worker to worker**: each hop
@@ -396,47 +396,47 @@ to 4.9M parameters.
 - It is slower per step than training on one machine (every step crosses the network several times), which does not matter for the goal of
   scale and robustness; micro-batches and data parallelism win part of that back (measured on one machine: see `docs/DESIGN.md`). Progress is shown in `ctl status`, in `ctl watch` and in the dashboard (step, loss curve, gradient norm).
 - `push` writes the new weights to every worker holding a copy as a new version while the master briefly refuses requests (HTTP 503); it resumes
-  only when all shards are consistent. Weights survive restarts of the whole swarm. `swarmllm sum DIR` prints a fingerprint of a model's
-  weights and `swarmllm diff DIR_A DIR_B` compares two models element by element.
+  only when all shards are consistent. Weights survive restarts of the whole swarm. `synczero sum DIR` prints a fingerprint of a model's
+  weights and `synczero diff DIR_A DIR_B` compares two models element by element.
 
 ## Growing a model
-A model can get bigger without starting over: `swarmllm grow SRC NEW_DIR --add-layers 2 --at 1 --ff 384` writes a **new** model directory with two
+A model can get bigger without starting over: `synczero grow SRC NEW_DIR --add-layers 2 --at 1 --ff 384` writes a **new** model directory with two
 more blocks (starting at layer 1) and a wider MLP that computes **exactly** what `SRC` computes: the new blocks start with zero output projections and
 the new MLP neurons start with zero outgoing weights, so they add exactly nothing until training moves them (`tests/test_growth.cpp` checks logits, KV
 cache path, loss and every old gradient bit for bit). Add `--ckpt DIR --out-ckpt DIR2` to grow a training checkpoint as well (weights, Adam moments, step);
-then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. **A running swarm grows too**: `swarmllm ctl grow --add-layers 2 --ff 384` (optionally with the leader's address, `--seed S`; signed with the owner's key) appends blocks and widens the MLP
+then `train NEW_DIR --ckpt DIR2 ...` continues the run on the grown model. **A running swarm grows too**: `synczero ctl grow --add-layers 2 --ff 384` (optionally with the leader's address, `--seed S`; signed with the owner's key) appends blocks and widens the MLP
 while the swarm stays up (it is out of service for a moment). The grown swarm answers exactly as before, its replicas are repaired automatically, and training
 continues from where it was (`tests/swarmgrow_demo.sh`). Details and limits: [docs/DESIGN.md](docs/DESIGN.md#growing-the-model-as-resources-arrive).
 
 ## Loading a pre-trained model
-A swarm does not have to learn everything itself. A model trained somewhere else - on one machine with `swarmllm train`, or earlier by this swarm itself and copied out with `pull` - can be **loaded into a running swarm** with `push`. The repository ships a small one to try it with,
+A swarm does not have to learn everything itself. A model trained somewhere else - on one machine with `synczero train`, or earlier by this swarm itself and copied out with `pull` - can be **loaded into a running swarm** with `push`. The repository ships a small one to try it with,
 [`models/demo`](models/demo/README.md) (869,504 parameters, 3.5 MB, trained for four minutes on the text of this project). The steps:
 
     # 1. The swarm must have the model's shape. A model directory states it in cluster.txt:
     cat models/demo/cluster.txt             # config 256 128 4 4 128 512   = vocabulary, d, layers, heads, ctx, ff
-    ./build/swarmllm node --new --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1      # (--ff defaults to 4 x d = 512)
-    ./build/swarmllm node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2          # ... and the other nodes, as in the quick start
+    ./build/synczero node --new --d 128 --heads 4 --layers 4 --ctx 128 --replication 2 --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n1      # (--ff defaults to 4 x d = 512)
+    ./build/synczero node --disk 2G --ram 512M --threads 2 --dir /tmp/swarm/n2          # ... and the other nodes, as in the quick start
     # 2. Load it. Changing the model is the owner's: the key the first node wrote signs the push.
-    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
-    ./build/swarmllm push models/demo
+    export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/synczero push models/demo
     # 3. Use it (through the node on this machine: --dir says which)
-    ./build/swarmllm ask "#include <" --max-tokens 100 --temperature 0.7 --dir /tmp/swarm/n1
+    ./build/synczero ask "#include <" --max-tokens 100 --temperature 0.7 --dir /tmp/swarm/n1
 
 `push` writes the weights to every node that holds a copy of each piece, as a new version, while the swarm refuses requests for a moment (HTTP 503); it resumes when every piece is consistent again. It refuses a model whose shape is not the swarm's
-(`model config mismatch: cluster {...} vs local ...`) and a caller without the owner's key (HTTP 401, before anything is touched). Afterwards the swarm answers **exactly** like the model run on its own: `swarmllm sample models/demo --prompt "..." --temp 0` prints byte for byte
+(`model config mismatch: cluster {...} vs local ...`) and a caller without the owner's key (HTTP 401, before anything is touched). Afterwards the swarm answers **exactly** like the model run on its own: `synczero sample models/demo --prompt "..." --temp 0` prints byte for byte
 what `ask "..." --temperature 0` prints (`tests/demo_model_demo.sh` checks this, and that `pull` brings back the same fingerprint). The loaded model has no optimizer state, so `dtrain` can go on training it from there: its first steps start at the model's own loss,
-not at the 5.5 of random weights, with fresh Adam moments. To keep what a swarm has learned before you load something over it, `pull` it first. A model of another shape needs a swarm of that shape: `swarmllm node --new ...` with the numbers from its `cluster.txt`.
+not at the 5.5 of random weights, with fresh Adam moments. To keep what a swarm has learned before you load something over it, `pull` it first. A model of another shape needs a swarm of that shape: `synczero node --new ...` with the numbers from its `cluster.txt`.
 
 ## The corpus in the swarm
 `dtrain --data FILE` reads the training text on the trainer's machine. For a swarm that is meant to keep learning, and for text that is bigger than one machine, the text can live **in the swarm** instead: cut into chunks that are stored, replicated and repaired like the model's own pieces. The owner puts it in once; after that any machine can train on it, because the nodes fetch the text themselves.
 
-    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key            # putting text in is the owner's, like training
-    ./build/swarmllm data add models/demo/corpus.txt              # files or directories; cut into 4 MB chunks (--chunk 64K for small tests); the swarm keeps every chunk on 2 nodes
-    ./build/swarmllm data list                                    # size, chunks, copies (`ctl status` shows the same as its DATA line, the dashboard as a tile)
+    export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key            # putting text in is the owner's, like training
+    ./build/synczero data add models/demo/corpus.txt              # files or directories; cut into 4 MB chunks (--chunk 64K for small tests); the swarm keeps every chunk on 2 nodes
+    ./build/synczero data list                                    # size, chunks, copies (`ctl status` shows the same as its DATA line, the dashboard as a tile)
     # (nothing to do now: a swarm that has a corpus trains on it by itself - see the next chapter. A `dtrain` of your own needs `ctl train off` first.)
-    ./build/swarmllm ctl train off && ./build/swarmllm dtrain --steps 1500 --batch 8 --lr 3e-3      # a run of your own, with no --data: train on the swarm's corpus
-    ./build/swarmllm data cat > back.txt                          # read the corpus back out, every chunk checked against its hash
-    ./build/swarmllm data clear                                   # empty it (the nodes drop the chunks after ten minutes)
+    ./build/synczero ctl train off && ./build/synczero dtrain --steps 1500 --batch 8 --lr 3e-3      # a run of your own, with no --data: train on the swarm's corpus
+    ./build/synczero data cat > back.txt                          # read the corpus back out, every chunk checked against its hash
+    ./build/synczero data clear                                   # empty it (the nodes drop the chunks after ten minutes)
 
 The corpus is the added files one after the other with a newline between files, exactly what `train --data DIRECTORY` reads; adding more later appends (a standing run, `dtrain --steps 0`, notices at its next publish and draws later windows from all of it).
 A training step does not send the text down the pipeline: the trainer only *describes* the step's windows (which chunk, from where, how long, which nodes hold it) and the first node of the pipeline fetches the bytes itself, from its own disk or from a holder - so the trainer needs no corpus
@@ -449,27 +449,27 @@ The Hugging Face Hub hosts many training datasets. `scripts/hf_fetch.py` (on the
 
     scripts/hf_fetch.py roneneldan/TinyStories --list                                        # the license, the revision and the files (with sizes) - fetches nothing
     scripts/hf_fetch.py roneneldan/TinyStories --max-bytes 200M --out corpus/tinystories     # the first 200 MB of its training text; a story is never cut in half
-    ./build/swarmllm data add corpus/tinystories                                              # the owner's key: the text goes into the swarm, and so does where it came from
-    ./build/swarmllm data sources                                                             # dataset, revision, license, and which bytes of the corpus it is
+    ./build/synczero data add corpus/tinystories                                              # the owner's key: the text goes into the swarm, and so does where it came from
+    ./build/synczero data sources                                                             # dataset, revision, license, and which bytes of the corpus it is
 
 It prints the **license** and flags the ones to read before you train (a share-alike license may reach a model made from the text; the owner decides what to publish). A partial download is a Range request (a 2 GB file costs only the bytes you ask for), a broken connection is resumed, `.jsonl` / `.jsonl.gz` and `.parquet` files are converted to text (documents separated by a line `<|endoftext|>`), and the access token of a gated dataset goes to the Hub and not to its CDN. The directory gets a hidden `.source.json` (dataset, revision, license, url, the sha256 of every file written); `data add` reads it - it is never trained on - and keeps it in the swarm's state with the corpus bytes it became. Your own text gets the same: `data add notes/ --source-name "my notes" --source-license MIT`. The records are in `ctl status` (the `SOURCES` line), in backups, and gone with `data clear`. The plan for what to take from the Hub, and in which order, is in [docs/DESIGN.md](docs/DESIGN.md#where-the-training-text-comes-from-hugging-face-datasets-first-the-web-later).
 
 ### A tokenizer
-A byte-level model needs about four bytes of text for every token a BPE model needs one for, i.e. four times the compute for the same text. `swarmllm tokenizer` learns a **byte-pair-encoding tokenizer** from text, losslessly for any bytes:
+A byte-level model needs about four bytes of text for every token a BPE model needs one for, i.e. four times the compute for the same text. `synczero tokenizer` learns a **byte-pair-encoding tokenizer** from text, losslessly for any bytes:
 
-    ./build/swarmllm tokenizer train corpus/tinystories --vocab 4096 --out tinystories.bpe       # 4096 symbols from 6 MB in 0.2 s: 4.01 bytes per token (3.98 on text it never saw)
-    ./build/swarmllm tokenizer stats tinystories.bpe corpus/other                                  # bytes per token, which symbols occur, the most frequent
-    ./build/swarmllm tokenizer encode tinystories.bpe "Once upon a time"                           # the ids;  decode TOKENIZER ID...  gives the text back
+    ./build/synczero tokenizer train corpus/tinystories --vocab 4096 --out tinystories.bpe       # 4096 symbols from 6 MB in 0.2 s: 4.01 bytes per token (3.98 on text it never saw)
+    ./build/synczero tokenizer stats tinystories.bpe corpus/other                                  # bytes per token, which symbols occur, the most frequent
+    ./build/synczero tokenizer encode tinystories.bpe "Once upon a time"                           # the ids;  decode TOKENIZER ID...  gives the text back
 
 It is integers and strings only, so every machine makes the same tokens, and the training is deterministic: `tests/bpe_demo.sh` checks it against an independent Python implementation (the same file, byte for byte).
 
 **A model that reads tokens.** Give a model (or a new swarm) a tokenizer and its vocabulary is the tokenizer's symbols; the corpus stays *text*:
 
-    ./build/swarmllm init mymodel --d 384 --layers 8 --heads 6 --ff 1536 --ctx 256 --tokenizer tinystories.bpe     # one process: train, sample, serve, status read the tokenizer in the directory
-    ./build/swarmllm train mymodel --data corpus/tinystories --steps 2000 --batch 32 --lr 1e-3 --threads 24
-    ./build/swarmllm sample mymodel --prompt "Once upon a time" --n 80 --temp 0.7
-    ./build/swarmllm eval mymodel --data corpus/valid --windows 300       # bits per byte of text the model has not seen - comparable between any two models, bytes or tokens
-    ./build/swarmllm node --new --tokenizer tinystories.bpe --d 384 ...     # a swarm: every node gets the tokenizer from the leader, the first hop of the pipeline tokenizes the text windows it fetches,
+    ./build/synczero init mymodel --d 384 --layers 8 --heads 6 --ff 1536 --ctx 256 --tokenizer tinystories.bpe     # one process: train, sample, serve, status read the tokenizer in the directory
+    ./build/synczero train mymodel --data corpus/tinystories --steps 2000 --batch 32 --lr 1e-3 --threads 24
+    ./build/synczero sample mymodel --prompt "Once upon a time" --n 80 --temp 0.7
+    ./build/synczero eval mymodel --data corpus/valid --windows 300       # bits per byte of text the model has not seen - comparable between any two models, bytes or tokens
+    ./build/synczero node --new --tokenizer tinystories.bpe --d 384 ...     # a swarm: every node gets the tokenizer from the leader, the first hop of the pipeline tokenizes the text windows it fetches,
                                                                              # and the API takes and gives text (a story ends at the end-of-text token)
 
 A training window is T+1 consecutive tokens found from a byte offset of the corpus (`bpe::window_tokens`), so single-process and distributed training draw the same windows: **the weights are bit-identical** (`tests/token_demo.sh`: with the corpus in the swarm, chained and not, and with a file on the trainer's machine). A 3.4-million-parameter model trained for 109 seconds on one server (1.2 million tokens) already writes `Once upon a time, there was a little girl named Lily. She loved to play in her mom. One day, ...` and scores 1.30 bits per byte on TinyStories text it never saw. `push` refuses a model with another tokenizer than the swarm's, `pull` and `backup` carry the tokenizer, and `restore` refuses a swarm that reads other tokens.
@@ -477,24 +477,24 @@ A training window is T+1 consecutive tokens found from a byte offset of the corp
 ## The model that trains by itself, sleeps and wakes
 The model is **one organism**. The swarm improves it whenever it can, keeps it safe when everything is switched off, and goes on from exactly where it stopped when the first nodes come back - with nobody starting anything. Three rules:
 
-**1. A swarm that has a corpus and an owner node trains by itself.** There is no command for it: put text in (`swarmllm data add DIRECTORY`) and within seconds the node that holds the owner's key (`<dir>/owner.key`, the first node) starts a trainer - a standing run, `dtrain --steps 0`, as a child process of the node - and keeps it going for ever. `ctl status` says what is happening:
+**1. A swarm that has a corpus and an owner node trains by itself.** There is no command for it: put text in (`synczero data add DIRECTORY`) and within seconds the node that holds the owner's key (`<dir>/owner.key`, the first node) starts a trainer - a standing run, `dtrain --steps 0`, as a child process of the node - and keeps it going for ever. `ctl status` says what is happening:
 
     LIFE    awake | the swarm trains by itself: running at step 1188, loss 2.686
-    LIFE    awake | the swarm trains by itself: waiting - the swarm holds no corpus yet (swarmllm data add FILE): training starts by itself as soon as there is one
+    LIFE    awake | the swarm trains by itself: waiting - the swarm holds no corpus yet (synczero data add FILE): training starts by itself as soon as there is one
     LIFE    waking (the model is not complete yet) | the swarm trains by itself: waiting - the model is not complete yet: it waits for more nodes
 
-    ./build/swarmllm ctl train                      # the intent, the state and who trains
-    ./build/swarmllm ctl train off                  # the owner stops it (the trainer ends with a final snapshot); `ctl train on` starts it again
-    ./build/swarmllm ctl train on --batch 16 --lr 1e-3 --no-grow   # options of the standing run (batch, lr, seed, snapshot-every, microbatches, dp, no-grow ...); it is kept in the swarm's state
+    ./build/synczero ctl train                      # the intent, the state and who trains
+    ./build/synczero ctl train off                  # the owner stops it (the trainer ends with a final snapshot); `ctl train on` starts it again
+    ./build/synczero ctl train on --batch 16 --lr 1e-3 --no-grow   # options of the standing run (batch, lr, seed, snapshot-every, microbatches, dp, no-grow ...); it is kept in the swarm's state
 
-Only one trainer trains at a time (the leader hands the training mode to one run and refuses a second: a `dtrain` of your own gets `another trainer (auto-...) is running` until you say `ctl train off`). `ctl train off` is also what `data_demo` and friends do to run their own training. **The swarm grows by default**: when the disks have room *and* more training at the model's size no longer helps (the loss over the last 500 steps improved by less than 1% against the 500 before) the trainer adds a block - a layer that at first computes exactly what the model computed before - and goes on; `ctl train on --no-grow` keeps the model at the size it has (`--grow-every`, `--grow-gain`, `--grow-max-layers` tune it). **Training needs a node that may train**: one that holds the owner's key, or one the owner has allowed with `swarmllm ctl trainer allow NODE` (see [A node that may train](#a-node-that-may-train)): put that permission on a node that runs around the clock and the swarm keeps learning while your own machine is off.
+Only one trainer trains at a time (the leader hands the training mode to one run and refuses a second: a `dtrain` of your own gets `another trainer (auto-...) is running` until you say `ctl train off`). `ctl train off` is also what `data_demo` and friends do to run their own training. **The swarm grows by default**: when the disks have room *and* more training at the model's size no longer helps (the loss over the last 500 steps improved by less than 1% against the 500 before) the trainer adds a block - a layer that at first computes exactly what the model computed before - and goes on; `ctl train on --no-grow` keeps the model at the size it has (`--grow-every`, `--grow-gain`, `--grow-max-layers` tune it). **Training needs a node that may train**: one that holds the owner's key, or one the owner has allowed with `synczero ctl trainer allow NODE` (see [A node that may train](#a-node-that-may-train)): put that permission on a node that runs around the clock and the swarm keeps learning while your own machine is off.
 
 **2. Users first, training in the gaps.** The swarm's users are served first and training takes what they leave: while requests are running (or ended a moment ago) the trainer takes only the share of the time that the owner's policy reserves for training (`ctl budget train-reserve`, 25% by default) and when nobody asks it takes everything. On three nodes with the toy model, `tests/hibernation_demo.sh` measures 48 steps a second idle,
 8 while three clients ask all the time, 48 again afterwards. (It paces whole steps, so a model whose step takes minutes is slow to give way; `dtrain --no-yield` turns it off.)
 
 **3. Hibernation.** Stop the nodes (Ctrl-C or SIGTERM: a node that runs the trainer lets it finish with a final snapshot first, then exits) and nothing is left running - the model is *hibernating*, stationary on the nodes' disks: every shard, its Adam state, the swarm's own state (identity, owner key, shape, versions, options, budgets, the corpus list). On a machine with a node directory `ctl status` says so:
 
-    $ ./build/swarmllm ctl status --dir /tmp/swarm/n2
+    $ ./build/synczero ctl status --dir /tmp/swarm/n2
     HIBERNATING  no swarm is awake on this network. The model is stored in this machine's directory /tmp/swarm/n2 and ready: start a node and it wakes.
       swarm c5b284c5 | model d=64, 3 layers, 4 heads, context 32 (182720 parameters in 5 shards) at version 1100, optimizer step 1165 | replication 2
       this node keeps 3 of the 5 shards (360.4 KB: emb head l1) - the others are on other nodes; the swarm is awake once every shard has a node
@@ -507,7 +507,7 @@ Design, and what is not built (training needs the owner's node; no separate trai
 
 **4. A seed that holds the whole model.** A node started with `--always-on` says that it runs around the clock. The swarm keeps one copy of every shard on such a node - with one of them, **the whole model sits on it** (and every chunk of the corpus, so that it can go on training alone, not only answer), while the other nodes keep the rest of each shard's copies - and when the swarm sleeps and only the seed is started it is *awake* at once, with nothing to wait for (`ctl status`: `ALWAYS-ON 62912456 is up and holds 5 of 5 shards: the whole model - this node alone can wake the swarm`). When the model outgrows the seed, or a second always-on node comes, the rule stays the same - "every shard has a copy on some always-on node" - and no node need hold everything. The model only grows while the always-on nodes have room for the new block.
 
-    ./build/swarmllm node --new --d 128 --heads 4 --layers 4 --ctx 128 --disk 500G --ram 8G --threads 8 --always-on     # the seed: the swarm's first node, which also holds the owner key
+    ./build/synczero node --new --d 128 --heads 4 --layers 4 --ctx 128 --disk 500G --ram 8G --threads 8 --always-on     # the seed: the swarm's first node, which also holds the owner key
 
 A swarm that trains for ever would never copy a shard (a copy of a state that changes every step is no copy), so a standing run **opens a repair window** at a publish when the leader has something to copy or drop - a node joined, one died, the seed needs its copy: it lets go of the model for a moment, the leader repairs, and training takes the model back at the same step, bit-identical to a run that never paused (`--repair-every 300` seconds at most).
 `tests/seed_node_demo.sh` kills a node in the middle of training, starts a new one, stops everything and starts only the seed; the weights after all that are those of one uninterrupted run.
@@ -515,11 +515,11 @@ A swarm that trains for ever would never copy a shard (a copy of a state that ch
 ## Backups to drives you can unplug
 The living model cannot go into git: it changes every second and is spread over the nodes' disks. A **backup** copies the whole model through the swarm - every shard's weights *and* Adam state, so that training can go on exactly where it was, and with `--corpus` the training text - onto directories on drives you can take away. When the model has outgrown a drive the backup goes on on the next one; every volume describes itself and the last one lists the whole.
 
-    ./build/swarmllm backup /mnt/driveA /mnt/driveB --corpus       # DRIVE: a directory on the drive; the backup goes on on the next drive given when one is full
-    ./build/swarmllm backup /mnt/driveA --max-volume-bytes 2T      # limit a volume (otherwise the drive's free space is the limit); on a terminal it asks for the next drive when it runs out
-    ./build/swarmllm backup --verify /mnt/driveA /mnt/driveB       # read everything back against its hashes; names a damaged file or a missing volume
-    ./build/swarmllm backup --info   /mnt/driveA /mnt/driveB       # what it is: shape, version, optimizer step, size - and the `node --new ...` line for a swarm that can take it
-    ./build/swarmllm restore /mnt/driveA /mnt/driveB               # into a running swarm of the same shape (any swarm: new nodes, other initial weights; the owner's key)
+    ./build/synczero backup /mnt/driveA /mnt/driveB --corpus       # DRIVE: a directory on the drive; the backup goes on on the next drive given when one is full
+    ./build/synczero backup /mnt/driveA --max-volume-bytes 2T      # limit a volume (otherwise the drive's free space is the limit); on a terminal it asks for the next drive when it runs out
+    ./build/synczero backup --verify /mnt/driveA /mnt/driveB       # read everything back against its hashes; names a damaged file or a missing volume
+    ./build/synczero backup --info   /mnt/driveA /mnt/driveB       # what it is: shape, version, optimizer step, size - and the `node --new ...` line for a swarm that can take it
+    ./build/synczero restore /mnt/driveA /mnt/driveB               # into a running swarm of the same shape (any swarm: new nodes, other initial weights; the owner's key)
 
 A backup is a copy of one published version, so the swarm's own training is **paused** while the model is copied (the trainer ends with its final snapshot, the backup runs, training goes on by itself afterwards; `--no-pause` copies anyway and fails if the model changed). It needs the swarm to be awake. **Restore** writes the weights and the Adam state into every node that holds a copy (the corpus too, if the backup has one and the swarm has none) and the swarm goes on at the backup's step:
 `tests/backup_demo.sh` restores a backup into a different swarm and checks that the weights are identical to what was backed up, that the corpus reads back byte for byte, and that K more steps end with the weights of one uninterrupted run - which only holds if the Adam state came back too.
@@ -535,7 +535,7 @@ What a backup is not: it does not contain **the owner key** (back that file up s
 
     scripts/organism.sh setup      # TinyStories (1.9 GB of stories, CDLA-Sharing-1.0) from the Hub, and an 8192-symbol tokenizer learned from stories AND some web text (4.1 bytes of story per token, 3.8 of web text)
     scripts/organism.sh start      # the nodes: the first creates the swarm - the model (d=384, 8 layers, 20.5 M parameters, reads tokens) and its OWNER KEY in $ORG_DIR/n1/owner.key
-    scripts/organism.sh data       # the text goes into the swarm, with where it came from (`swarmllm data sources`)
+    scripts/organism.sh data       # the text goes into the swarm, with where it came from (`synczero data sources`)
     scripts/organism.sh train      # the swarm trains by itself (32 sequences per node and step, lr 1e-3, one group per node), publishes a snapshot every 50 steps, and grows when more training no longer helps
     scripts/organism.sh status     # step, loss, speed;   sample "Once upon a time"  = a story;   eval = held-out bits per byte;   monitor = a log of all that every ten minutes
     scripts/organism.sh backup     # the model (weights, Adam state, tokenizer) to a dated directory in the NFS home; backup-all adds the corpus and its sources: what to copy to another server
@@ -552,7 +552,7 @@ Everything lives under `$ORG_DIR` (default `/scratch/<server>/<you>/organism`: n
 | 16384 symbols, stories + web | 4.17 | 4.28 | 27 M |
 
 The 8192 one reads stories slightly better than the stories-only one (the words are frequent in both) and web text 36% better; per byte of story text it costs about 7% more compute (a bigger output layer). `ORG_TOK_WEB=` (empty) learns it from the stories alone (the 4096 one: `ORG_VOCAB=4096`), `ORG_VOCAB=16384` the largest.
-**Moving the organism to another server**: `scripts/organism.sh backup` writes it to a directory; copy that directory over, start a swarm there with the same model shape and the backup's tokenizer (`swarmllm node --new ... --tokenizer <backup>/meta/tokenizer.bpe`), and `swarmllm restore <directory>` - the weights, the Adam state (training goes on exactly where it was), the corpus and where it came from come back.
+**Moving the organism to another server**: `scripts/organism.sh backup` writes it to a directory; copy that directory over, start a swarm there with the same model shape and the backup's tokenizer (`synczero node --new ... --tokenizer <backup>/meta/tokenizer.bpe`), and `synczero restore <directory>` - the weights, the Adam state (training goes on exactly where it was), the corpus and where it came from come back.
 
 ## Using the API
 **Every node** serves an Anthropic-compatible and an OpenAI-compatible API on its API port (the `API gateway on http://...` line a node prints when it starts, remembered in `<dir>/api.port`; the leader's own port, 7080 by default, works too),
@@ -568,27 +568,27 @@ so use whichever node is closest. The model is a base model: messages are format
     # also: GET /v1/models, POST /v1/messages/count_tokens, GET /status, GET /health
 
 **The model is used by running a node, within a budget.** Every request is charged to a node, and every node has a token budget that follows what it contributes (see [Owner key and fair use](#owner-key-and-fair-use)). A request through your own node's
-API port is charged to your node and needs no credential; so is one that carries your node's **token** (`swarmllm token` prints it; send it as `Authorization: Bearer ...`, `x-api-key` or `ask --token`, to use your node's budget from another machine - it works only while that node is running); a request from a machine that
+API port is charged to your node and needs no credential; so is one that carries your node's **token** (`synczero token` prints it; send it as `Authorization: Bearer ...`, `x-api-key` or `ask --token`, to use your node's budget from another machine - it works only while that node is running); a request from a machine that
 runs no node, and has no token, is refused (`HTTP 403`: start a node). When a budget is used up *and the swarm is busy* the answer is `HTTP 429` with a `Retry-After` header - Claude Code and the SDKs wait and retry on exactly that - and the `x-ratelimit-*` headers say what a node's rate and remaining tokens are. When the
 swarm is not busy a budget is a guarantee, not a wall.
 
 **From the command line** (no server to start, no client to configure):
 
-    ./build/swarmllm ask "The history of the "          # streams the continuation, through the node that runs on this machine
-    ./build/swarmllm ask "Hello" --chat                 # the same text framed as a conversation turn ("User: ... Assistant:")
-    ./build/swarmllm chat                               # a conversation in the terminal: /quit  /reset  /temp 0.5  /max 300
-    ./build/swarmllm ask "..." --node 192.168.1.20:41233   # through a particular node (charged to the budget of the node whose address that is: from another machine that needs --token)
-    ./build/swarmllm ask "..." --token "$(./build/swarmllm token)"   # charged to this node's budget from wherever you are; the token is valid for 30 days (--days N)
+    ./build/synczero ask "The history of the "          # streams the continuation, through the node that runs on this machine
+    ./build/synczero ask "Hello" --chat                 # the same text framed as a conversation turn ("User: ... Assistant:")
+    ./build/synczero chat                               # a conversation in the terminal: /quit  /reset  /temp 0.5  /max 300
+    ./build/synczero ask "..." --node 192.168.1.20:41233   # through a particular node (charged to the budget of the node whose address that is: from another machine that needs --token)
+    ./build/synczero ask "..." --token "$(./build/synczero token)"   # charged to this node's budget from wherever you are; the token is valid for 30 days (--days N)
 
 The model is a **base model**: it continues text, it does not follow instructions, so `ask` with a text to continue is the natural way to use it (a model trained on
 Wikipedia, for instance, answers `"In 1905, Albert Einstein "` with fluent, confidently wrong Wikipedia-style text). A model you trained on one machine can be tried without a swarm:
-`swarmllm sample MODEL_DIR --prompt "..." --n 300 --temp 0.8`, or `swarmllm serve MODEL_DIR` (the same API on one process, so `ask --node` works against it).
+`synczero sample MODEL_DIR --prompt "..." --n 300 --temp 0.8`, or `synczero serve MODEL_DIR` (the same API on one process, so `ask --node` works against it).
 
 A non-streaming response from a swarm also carries `"swarm": {"version": N, "moved": M}`: the model version that computed the answer (the number of
 optimizer steps it has been trained for) and how often the request was moved to another version while it ran (normally 0).
 
-To point Claude Code at it: `ANTHROPIC_BASE_URL=http://127.0.0.1:7080 ANTHROPIC_AUTH_TOKEN=x ANTHROPIC_MODEL=swarmllm-0 claude`
-(any model name is accepted; the swarm calls itself `swarmllm-0`; a token that is not a swarmllm token, like the `x`, is ignored; use `ANTHROPIC_AUTH_TOKEN=$(swarmllm token)` to have the requests charged to your node's budget).
+To point Claude Code at it: `ANTHROPIC_BASE_URL=http://127.0.0.1:7080 ANTHROPIC_AUTH_TOKEN=x ANTHROPIC_MODEL=synczero-0 claude`
+(any model name is accepted; the swarm calls itself `synczero-0`; a token that is not a synczero token, like the `x`, is ignored; use `ANTHROPIC_AUTH_TOKEN=$(synczero token)` to have the requests charged to your node's budget).
 The interface works; the tiny model will not be a useful coding agent.
 
 ## Owner key and fair use
@@ -597,11 +597,11 @@ Two rules decide who may do what. Both are enforced by the swarm itself, not by 
 ### Only a node may use the model; only the owner may change it
 A swarm made with `node --new` (or `cluster-init`) gets an **owner key**, an Ed25519 key pair. Its public half becomes part of the swarm's replicated state; its private half is written to `<dir>/owner.key` (mode 600)
 on the machine that made the swarm and goes nowhere else. Everything that changes the model or the swarm needs it: `dtrain`, `push`, `ctl grow`, `ctl replication`, `ctl budget`, `ctl unbind`. The tools sign for you when they find the key, looking in this order at
-`--owner-key FILE`, `$SWARMLLM_OWNER_KEY`, `~/.swarmllm/owner.key`, `~/.swarmllm/worker/owner.key`:
+`--owner-key FILE`, `$SYNCZERO_OWNER_KEY`, `~/.synczero/owner.key`, `~/.synczero/worker/owner.key`:
 
-    ./build/swarmllm owner show                      # which key this machine would use, and its public key
-    export SWARMLLM_OWNER_KEY=/tmp/swarm/n1/owner.key
-    ./build/swarmllm dtrain ... / push ... / ctl grow ...
+    ./build/synczero owner show                      # which key this machine would use, and its public key
+    export SYNCZERO_OWNER_KEY=/tmp/swarm/n1/owner.key
+    ./build/synczero dtrain ... / push ... / ctl grow ...
 
 An HTTP admin request carries a signature over the request that expires within a minute (a recording of it cannot be replayed or reused for another request). The trainer's and `push`'s commands to the workers carry a **lease** the key signed
 (valid for ten minutes, renewed by the tool as it runs), which the workers check themselves: a stranger who can reach a worker's port still cannot overwrite its weights, and the key travels with the swarm's state, so it survives a change of leader.
@@ -609,14 +609,14 @@ Reading the swarm's state - `/status`, the dashboard, `ctl status`, `pull` - nee
 
 To train or administer from another machine, copy `owner.key` there over a channel you trust. **Back it up: a lost owner key cannot be replaced** (the swarm goes on serving, but can no longer be trained, pushed to or administered; there is no key rotation yet).
 `node --new --no-owner` / `cluster-init --no-owner` make an *open* swarm with no owner - anyone who can reach it may train, push to and administer it (`ctl status` says `OPEN`); only for experiments on a machine of your own.
-`--owner-key-out FILE` chooses where a new swarm's key is written; `swarmllm owner init --out FILE` makes a key pair of its own.
+`--owner-key-out FILE` chooses where a new swarm's key is written; `synczero owner init --out FILE` makes a key pair of its own.
 
 ### A node that may train
 The swarm trains by itself on a node that holds the owner's key - the owner's own machine, which is often off. Instead of copying the key to a machine that runs around the clock, the owner can **allow that node to train**:
 
-    ./build/swarmllm ctl trainer allow 6a628774      # a node, by the start of its ID as `ctl status` shows it
-    ./build/swarmllm ctl trainer                     # who may train besides the owner's key
-    ./build/swarmllm ctl trainer remove 6a628774     # take it back
+    ./build/synczero ctl trainer allow 6a628774      # a node, by the start of its ID as `ctl status` shows it
+    ./build/synczero ctl trainer                     # who may train besides the owner's key
+    ./build/synczero ctl trainer remove 6a628774     # take it back
 
 The node then runs the swarm's trainer with **its own key** (the one it already has, `<dir>/node.key`) - and that key is good for *training only*: the workers accept its leases for the commands of a training run but never for `push` or for the corpus, and the leader accepts its signature only for the calls of a run (`/admin/train`, `/admin/training`, `/admin/maintenance`, `/admin/grow`), not for the policy, the intent, the list of trainers or anything else the owner decides. Nothing is copied: no owner key leaves the owner's machine. `tests/trainer_key_demo.sh` stops the owner's node, allows node 2, watches it train the swarm from the stored step, tries everything a trainer must not do (all refused), takes the permission back (its lease is refused at once) and checks that a model trained by the owner's node, then by the allowed node, then by the owner's node again is bit-identical to one uninterrupted run.
 
@@ -634,14 +634,14 @@ given back for what was not used. The share is a *guarantee*, not a wall: while 
 with `Retry-After` and the `x-ratelimit-rate-tokens-per-second` / `x-ratelimit-remaining-tokens` headers. The answers of a node's own requests carry those headers too.
 
 **Who is charged** is decided by the leader from what it can verify: a request through a node's own API port is charged to that node (the node vouches for it with a short signature tied to the connection); a request with a **node token** is charged to that node
-from wherever it comes (`swarmllm token`, valid for 30 days; it is a bearer credential, so whoever holds it spends that node's budget); a request with the owner's lease is not limited; a request straight to the leader from its own machine is the operator's (charged to the node running the leader);
-anybody else - a machine that runs no node - gets `403`. A token only works while its node is running (`401` otherwise). A token that is not a swarmllm token (a dummy `ANTHROPIC_AUTH_TOKEN=x`) is ignored; a forged, expired or foreign-key token gets `401`. A node's identity is a key
+from wherever it comes (`synczero token`, valid for 30 days; it is a bearer credential, so whoever holds it spends that node's budget); a request with the owner's lease is not limited; a request straight to the leader from its own machine is the operator's (charged to the node running the leader);
+anybody else - a machine that runs no node - gets `403`. A token only works while its node is running (`401` otherwise). A token that is not a synczero token (a dummy `ANTHROPIC_AUTH_TOKEN=x`) is ignored; a forged, expired or foreign-key token gets `401`. A node's identity is a key
 of its own (`<dir>/node.key`, public half bound to the node's ID when it first reports in; `ctl unbind ID` releases an ID, owner only), which is what lets a request be charged to a node and to nobody else.
 
 `ctl status` (the BUDGET section), the dashboard ("Token budgets") and `/status` show every node's rate, bucket, spending and refusals. The capacity K is *estimated* (the larger of a guess from the nodes' threads and speeds and the best throughput the swarm has been seen to serve)
 until the owner sets it; the owner also sets the other knobs, which the swarm remembers:
 
-    ./build/swarmllm ctl HOST:7080 budget capacity 200 train-reserve 0.25 burst 120 ramp 3600 prompt-cost 0.25      # any of them; `capacity auto` goes back to the estimate
+    ./build/synczero ctl HOST:7080 budget capacity 200 train-reserve 0.25 burst 120 ramp 3600 prompt-cost 0.25      # any of them; `capacity auto` goes back to the estimate
 
 | setting | default | meaning |
 |---|---|---|
@@ -655,14 +655,14 @@ Besides budgets the API protects itself without needing to know who is asking: a
 `tests/fairuse_demo.sh` and `tests/privileges_demo.sh` check all of this against real swarms; the design, and what is not built yet (verifying that the work was done, audits, budgets for storage contributions, encryption, an authenticated control plane), are in [docs/DESIGN.md](docs/DESIGN.md#privileges-and-identities) and [its Fair use section](docs/DESIGN.md#fair-use).
 
 ## Monitoring
-- `swarmllm ctl HOST:7080 status` - one-shot text view; `... watch` refreshes every second. Shows the master (name, uptime, load), network
+- `synczero ctl HOST:7080 status` - one-shot text view; `... watch` refreshes every second. Shows the master (name, uptime, load), network
   totals (nodes, machines, threads, disk quota used/total, RAM quota, free space on the nodes' disks, how full the swarm is), every node
   (state, disk and RAM use against quota, RAM hit rate, sessions, CPU load, shards), the pipeline route, latency, running and recent
   requests, the owner key and the token budgets (the swarm's serving capacity, every node's rate, what it has used and been refused), and the health of every shard.
 - `http://HOST:7080/ui` - the same as a browser dashboard with a prompt box. **Every node serves it**: a node opens a gateway to the swarm's current leader (on a free port that
   it remembers; `--api-port P` to choose, `--no-api` to switch it off) and listens where the node itself listens - on this machine only when the swarm is local, on the network when the node
   is reachable there. Each node's row in the dashboard links to that node's own dashboard.
-- `GET http://HOST:7080/status` - everything as JSON; `swarmllm ctl HOST:7080 health` prints `green`, `yellow` or `red`.
+- `GET http://HOST:7080/status` - everything as JSON; `synczero ctl HOST:7080 health` prints `green`, `yellow` or `red`.
   Health: green = every shard has the configured number of fresh copies; yellow = readable but degraded; red = a shard has no live copy.
 
 ## Screenshots
@@ -672,7 +672,7 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 
 ![dashboard while serving](docs/screenshots/dashboard-serving.png)
 
-**Terminal view** (`swarmllm ctl HOST:7080 status`):
+**Terminal view** (`synczero ctl HOST:7080 status`):
 
 ![terminal status](docs/screenshots/terminal-status.png)
 
@@ -684,25 +684,25 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 </details>
 
 ## Command reference
-`swarmllm` takes a command first. Sizes accept `K M G T` (decimal: `1G` = 10^9 bytes).
+`synczero` takes a command first. Sizes accept `K M G T` (decimal: `1G` = 10^9 bytes).
 
 | command | purpose and options (defaults in brackets) |
 |---|---|
 | `cluster-init` | `--dir D` `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--no-owner` `--owner-key-out D/owner.key`. Writes the master's state and the swarm's owner key. The model dimensions are fixed here. `--heads` must divide `--d`. |
-| `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name swarmllm-0` (API model name) `--batch` (continuous batching, off) |
-| *(no arguments)* / `setup` | the node of this machine: asks what it may give (disk, memory, CPU threads, always on?, coordinator?), finds or creates the swarm, saves the answers in `~/.swarmllm/node.conf` and starts the node; later `swarmllm` alone starts it without asking, `swarmllm setup` asks again. With no saved settings and no terminal it says what to do and exits (code 2) |
-| `release push PACKAGE` | `--version V` `--platform P` `--numerics CLASS` `--master HOST:PORT` - the OWNER puts a release package (`swarmllm-VERSION-PLATFORM.tar.gz` from the Releases page) into the swarm; the nodes install it by themselves, one at a time ([Updates](#updates); `scripts/release-push.sh VERSION` downloads and pushes) |
+| `master` | `--dir D` `--host 127.0.0.1` `--port 7000` (workers) `--http 7080` (clients) `--name synczero-0` (API model name) `--batch` (continuous batching, off) |
+| *(no arguments)* / `setup` | the node of this machine: asks what it may give (disk, memory, CPU threads, always on?, coordinator?), finds or creates the swarm, saves the answers in `~/.synczero/node.conf` and starts the node; later `synczero` alone starts it without asking, `synczero setup` asks again. With no saved settings and no terminal it says what to do and exits (code 2) |
+| `release push PACKAGE` | `--version V` `--platform P` `--numerics CLASS` `--master HOST:PORT` - the OWNER puts a release package (`synczero-VERSION-PLATFORM.tar.gz` from the Releases page) into the swarm; the nodes install it by themselves, one at a time ([Updates](#updates); `scripts/release-push.sh VERSION` downloads and pushes) |
 | `version` | the version of this build, the version of the arithmetic it computes (`portable-1`; nodes of one swarm must match; `portable-1!...` = the build fails its self-test) and what the build is made of (compiler, instruction set) |
 | `leader` | print the swarm(s) announcing themselves on this network: name, term, API and control address |
-| `node` (alias `worker`) | `--new` (create THE swarm if none is found - an error where one exists; with `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--http-port 7080` `--no-owner` `--owner-key-out DIR/owner.key`) `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--always-on` (this node runs around the clock: the swarm keeps one copy of every shard - and of every chunk of the corpus - on such a node) `--location LAT,LON[,NAME]` (where this node is: shown in the status and dashboard, [Where the nodes are](#where-the-nodes-are)) `--no-autoupdate` (do not install the owner's newer releases by itself, [Updates](#updates)) `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.swarmllm/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--no-api` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
-| `ask "TEXT"` | continue TEXT with the swarm's model, streamed (`--chat` frames it as a conversation turn; `--max-tokens 200` `--temperature 0.8`; no TEXT: read stdin); `--node HOST:PORT` (default: the node on this machine - there is no other way in: you use the swarm by running a node); `--token T` (default `$SWARMLLM_TOKEN`: charge the request to a node's budget, from another machine) |
+| `node` (alias `worker`) | `--new` (create THE swarm if none is found - an error where one exists; with `--d 64` `--layers 4` `--heads 4` `--ctx 64` `--ff 4*d` `--replication 2` `--seed 1` `--http-port 7080` `--no-owner` `--owner-key-out DIR/owner.key`) `--master HOST[:7000]` (optional on a LAN) `--swarm NAME` `--no-master` `--always-on` (this node runs around the clock: the swarm keeps one copy of every shard - and of every chunk of the corpus - on such a node) `--location LAT,LON[,NAME]` (where this node is: shown in the status and dashboard, [Where the nodes are](#where-the-nodes-are)) `--no-autoupdate` (do not install the owner's newer releases by itself, [Updates](#updates)) `--disk 8G` (alias `--quota`) `--ram 1G` `--threads 2`; optional: `--dir ~/.synczero/worker` `--port` (0 = any free port) `--host` `--advertise` `--name LABEL` `--nice 10` `--write-budget auto` `--api-port P` `--api-host H` `--api-admin` `--no-api` `--ram-dir D` `--ram-idle 600` `--ram-policy scan\|lru` `--prefetch` `--kv-max 0.5` `--force-quota` |
+| `ask "TEXT"` | continue TEXT with the swarm's model, streamed (`--chat` frames it as a conversation turn; `--max-tokens 200` `--temperature 0.8`; no TEXT: read stdin); `--node HOST:PORT` (default: the node on this machine - there is no other way in: you use the swarm by running a node); `--token T` (default `$SYNCZERO_TOKEN`: charge the request to a node's budget, from another machine) |
 | `chat` | a conversation in the terminal (`/quit` `/reset` `/temp T` `/max N`); same options |
 | `ctl [HOST:HTTP]` | `status` `watch` `health` (open to everybody); the owner's (signed): `replication N`, `grow ...`, `budget [capacity N\|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]`, `unbind NODE_ID`, `train [on [OPTIONS] \| off]` (should the swarm train by itself - it does, and grows, unless told otherwise; options: `--batch --lr --seed --snapshot-every --microbatches --dp --no-grow --grow-every --grow-gain --grow-max-layers --repair-every --no-yield`; with no argument: say what it does), `trainer [allow NODE \| remove NODE]` (nodes that may train with their own key). Without an address the leader is found on the network; on a machine that keeps a node directory but with nothing awake, `status` says `HIBERNATING` (`--dir`) |
 | `owner` | `show` (the owner key this machine would use and its public key) or `init [--out FILE]` (make a key pair of its own) |
-| `token` | `--days 30` `--dir ~/.swarmllm/worker` - a bearer token for this node (made with its `node.key`): requests that carry it are charged to this node's budget |
+| `token` | `--days 30` `--dir ~/.synczero/worker` - a bearer token for this node (made with its `node.key`): requests that carry it are charged to this node's budget |
 | `push LOCAL_DIR` | `--master 127.0.0.1:7080` - deploy a locally trained model into the swarm (the owner's key) |
 | `pull LOCAL_DIR` | `--master 127.0.0.1:7080` - copy the swarm's current weights into a local model directory (created if missing) |
-| `backup DRIVE...` | `--corpus` `--weights-only` `--max-volume-bytes N` `--name swarmllm-backup` `--no-pause` `--master HOST:PORT`; `--verify DRIVE...` / `--info DRIVE...` - copy the whole model (weights and Adam state, the corpus) to drives you can unplug; goes on on the next drive when one is full (the swarm's own training is paused meanwhile) |
+| `backup DRIVE...` | `--corpus` `--weights-only` `--max-volume-bytes N` `--name synczero-backup` `--no-pause` `--master HOST:PORT`; `--verify DRIVE...` / `--info DRIVE...` - copy the whole model (weights and Adam state, the corpus) to drives you can unplug; goes on on the next drive when one is full (the swarm's own training is paused meanwhile) |
 | `restore DRIVE...` | `--no-corpus` `--weights-only` `--no-pause` `--master HOST:PORT` - put a backup into a running swarm of the same shape (the owner's key); training goes on at the backup's step |
 | `eval` | `MODEL_DIR --data FILE_OR_DIR [--windows 200] [--threads N]`: the model's bits per byte on text it has not seen (windows spread evenly over the data; a model with a tokenizer is scored over the bytes its tokens stand for) |
 | `data` | `add PATH... [--chunk 4M] [--source FILE | --source-name NAME --source-license LICENSE [--source-url URL]]` (the owner's: put files or directories into the swarm as replicated chunks, and record where they came from: a directory's `.source.json` is read automatically), `list`, `sources` (where the corpus came from: dataset, revision, license, which bytes), `cat [FILE]` (read the corpus back, checking every chunk), `clear` (the owner's); `--master HOST:PORT` as for `ctl` |
@@ -713,14 +713,14 @@ Taken from a real run (one master, five workers, small model); `scripts/make-scr
 | `grow SRC NEW` | `--add-layers N` `--at POS` `--ff NEW_FF` `--ckpt DIR` `--out-ckpt DIR` `--seed 1` - a bigger model that computes the same function (see Growing a model) |
 | `ctl ... grow` | `--add-layers N` `--ff NEW_FF` `--seed 1` - grow the running swarm (see Growing a model) |
 | `sample DIR` | `--prompt "The "` `--n 200` `--temp 0.8` |
-| `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name swarmllm-0` |
+| `serve DIR` | serve a local model with the same API: `--host 127.0.0.1` `--port 8080` `--name synczero-0` |
 | `status DIR` | show a local model directory |
 | `sum DIR` / `diff A B` | fingerprint of a model's weights / element-by-element comparison of two models |
 | `crypto ...` | developer tool: `pub`, `sign`, `verify`, `sha512` - exposes the built-in SHA-512 and Ed25519 so `tests/crypto_demo.sh` can check them against Python |
 
-Options every command accepts: `--owner-key FILE` (the owner's private key for commands that change the swarm: `dtrain`, `push`, `ctl replication|grow|budget|unbind`; default `$SWARMLLM_OWNER_KEY`, then `~/.swarmllm/owner.key`, then `~/.swarmllm/worker/owner.key`).
-Environment variables: `SWARMLLM_OWNER_KEY` (as above), `SWARMLLM_TOKEN` (a node token for `ask` / `chat`), `SWARMLLM_BEACON=off` (no LAN announcement), `SWARMLLM_BEACON_PORT=N` (another announcement port, so swarms do not mix),
-`SWARMLLM_BENCH_GFLOPS=N` (use this speed instead of the start-up benchmark - for simulations; it sets a node's share of the budget).
+Options every command accepts: `--owner-key FILE` (the owner's private key for commands that change the swarm: `dtrain`, `push`, `ctl replication|grow|budget|unbind`; default `$SYNCZERO_OWNER_KEY`, then `~/.synczero/owner.key`, then `~/.synczero/worker/owner.key`).
+Environment variables: `SYNCZERO_OWNER_KEY` (as above), `SYNCZERO_TOKEN` (a node token for `ask` / `chat`), `SYNCZERO_BEACON=off` (no LAN announcement), `SYNCZERO_BEACON_PORT=N` (another announcement port, so swarms do not mix),
+`SYNCZERO_BENCH_GFLOPS=N` (use this speed instead of the start-up benchmark - for simulations; it sets a node's share of the budget).
 
 ## Quotas
 Every worker has two budgets, plus a guard for its flash storage. The budgets are: **disk** (`--disk`, the shard files it stores) and **RAM** (`--ram`, resident weights plus KV caches;
@@ -752,26 +752,26 @@ A **release** is a version of the program that people can download. On GitHub it
 
     git tag v0.1.0 && git push origin v0.1.0
 
-GitHub then builds the program (in an old-glibc container, so that it runs on every Linux of 2018 and later), runs the unit tests, packs `swarmllm-v0.1.0-linux-x86_64.tar.gz` (the launcher `swarmllm`, the three builds in `libexec/`, `START-HERE.txt`, this README, the design, the demo model) with its SHA-256 and puts both on a **draft** release (Releases page, "Publish release"). "Actions" - "release" - "Run workflow" builds the packages without making a release. `scripts/package-release.sh VERSION PLATFORM` does the same on your own machine (a 7 MB package; it needs only glibc 2.25 or later) - and trains a small model with every build the machine can run, refusing to package if the weights differ. `swarmllm` in the package is a small launcher that starts the build that suits the CPU (`SWARMLLM_BUILD=avx512|avx2|baseline ./swarmllm ...` picks one by hand, to compare speeds; `./swarmllm version` says which one runs).
+GitHub then builds the program (in an old-glibc container, so that it runs on every Linux of 2018 and later), runs the unit tests, packs `synczero-v0.1.0-linux-x86_64.tar.gz` (the launcher `synczero`, the three builds in `libexec/`, `START-HERE.txt`, this README, the design, the demo model) with its SHA-256 and puts both on a **draft** release (Releases page, "Publish release"). "Actions" - "release" - "Run workflow" builds the packages without making a release. `scripts/package-release.sh VERSION PLATFORM` does the same on your own machine (a 7 MB package; it needs only glibc 2.25 or later) - and trains a small model with every build the machine can run, refusing to package if the weights differ. `synczero` in the package is a small launcher that starts the build that suits the CPU (`SYNCZERO_BUILD=avx512|avx2|baseline ./synczero ...` picks one by hand, to compare speeds; `./synczero version` says which one runs).
 **Who can download it**: the repository is public, so a *published* release is downloadable by everybody (a draft is visible to the maintainers only until "Publish release"). The workflow has not been run on GitHub yet: the first tag will show whether the old-glibc container builds as it does here.
 
 | platform | state |
 |---|---|
 | Linux x86-64, any CPU: AVX-512 (Intel 2017 / AMD 2022 and later), AVX2 + FMA (Intel 2013 / AMD 2015 and later) and any older one (slow), chosen by a launcher | **built** and tested locally, with clang 20 and with GCC 14; the workflow has not run on GitHub yet |
 | macOS (Apple silicon and Intel) | a port (smaller than Windows; list in [docs/DESIGN.md](docs/DESIGN.md#releases-and-portable-numerics)); the workflow has a manual job to try it |
-| Windows 10 and 11, x86-64 | **built and tested on GitHub's Windows runner** (clang, statically linked, no DLLs): `swarmllm.exe` is ONE file that holds the three builds and runs the one that suits the CPU; it trains exactly the weights Linux trains (checked on every push); one node and short runs work; **experimental** for several nodes (see [Windows](#windows)) |
+| Windows 10 and 11, x86-64 | **built and tested on GitHub's Windows runner** (clang, statically linked, no DLLs): `synczero.exe` is ONE file that holds the three builds and runs the one that suits the CPU; it trains exactly the weights Linux trains (checked on every push); one node and short runs work; **experimental** for several nodes (see [Windows](#windows)) |
 | Linux arm64 (Raspberry Pi, Graviton) | the same code, vectorized by the compiler for NEON; **never built or run** (there is no ARM machine here): the workflow has a manual job, and the startup self-test says whether it computes the reference arithmetic |
 
-What a download is not yet, for someone who is not technical: a double-click program (it is a command line with explicit quotas: a first-run page that asks "how much disk, memory and CPU do you give?" is on the roadmap), something that joins across the internet (no NAT traversal: a node behind a home router cannot take part), signed (macOS and Windows will warn), or auto-updating (a swarm is bound to one version of the arithmetic, `swarmllm version` says which, and the leader refuses a node of another).
+What a download is not yet, for someone who is not technical: a double-click program (it is a command line with explicit quotas: a first-run page that asks "how much disk, memory and CPU do you give?" is on the roadmap), something that joins across the internet (no NAT traversal: a node behind a home router cannot take part), signed (macOS and Windows will warn), or auto-updating (a swarm is bound to one version of the arithmetic, `synczero version` says which, and the leader refuses a node of another).
 
 ### Windows
-`swarmllm-VERSION-windows-x86_64.zip` holds **one executable**, `swarmllm.exe`, and the usual README, design and demo model. Unpack it anywhere, open a terminal (Windows Terminal, PowerShell or cmd) in that folder and run `.\swarmllm.exe` with no arguments: it asks what this computer may give, starts a node, and next time starts it again without asking. `.\swarmllm.exe ask "The swarm "`, `ctl status`, `data add`, `backup` and every other command are the same as on Linux.
-- **One file.** `swarmllm.exe` contains three builds of the program (AVX-512, AVX2 + FMA, any x86-64) and starts the one that suits the CPU: the first time it unpacks that one into `%LOCALAPPDATA%\swarmllm\bin` and runs it with your arguments, console and exit code (`SWARMLLM_BUILD=avx512|avx2|baseline` picks one by hand). The builds are static: nothing to install, no DLLs, no Visual C++ runtime.
-- **The same model as on Linux.** The arithmetic is defined bit for bit (src/fmath.hpp), so a Windows node and a Linux node compute the same weights and take part in one swarm as equals. The build of every release checks it: all three builds train the weights the Linux reference trains (`788b776f9048268f` for the check run), and `swarmllm version` says `arithmetic: portable-1` like on Linux.
-- **What is different.** The RAM-resident training state (the write-endurance mode of [the organism](#the-model-that-trains-by-itself-sleeps-and-wakes)) needs a RAM disk on Windows: without `--ram-dir` the working state of training stays in ordinary files. Automatic [updates](#updates) work as on Linux: the node renames its running `swarmllm.exe` to `swarmllm.exe.old` (Windows allows that), puts the new one in place and starts again with the same arguments (the release is a zip; `tar.exe` of Windows 10 and later unpacks it). The package is unsigned, so SmartScreen may warn about an unknown publisher; the first time a node listens on the network the firewall may ask (a node listens on this computer only unless you say `--host 0.0.0.0`). Load average, which disk is an SSD, and `/proc` information are not available and are shown as unknown.
-- **What was wrong, and is fixed.** The first Windows runs with two nodes stalled, and the cause was one line: the socket timeout was given to Windows in the form Linux wants (seconds and microseconds) and Windows reads the same bytes as milliseconds, so every timeout was a thousandth of what was meant (10 s became 10 ms) and every request that took longer than that failed and was retried. That is fixed (`tests/test_httpwait.cpp` is the test: a server that answers after two seconds). Two more differences are handled: Windows cannot replace or remove a file that is open or mapped (a retrying rename, and the shard cache lets go of its mappings first), and a flush can be slow on some disks (`SWARMLLM_LAZY_FLUSH=1` flushes in the background instead of before the file is put in place; the default is the same as on Linux).
+`synczero-VERSION-windows-x86_64.zip` holds **one executable**, `synczero.exe`, and the usual README, design and demo model. Unpack it anywhere, open a terminal (Windows Terminal, PowerShell or cmd) in that folder and run `.\synczero.exe` with no arguments: it asks what this computer may give, starts a node, and next time starts it again without asking. `.\synczero.exe ask "The swarm "`, `ctl status`, `data add`, `backup` and every other command are the same as on Linux.
+- **One file.** `synczero.exe` contains three builds of the program (AVX-512, AVX2 + FMA, any x86-64) and starts the one that suits the CPU: the first time it unpacks that one into `%LOCALAPPDATA%\synczero\bin` and runs it with your arguments, console and exit code (`SYNCZERO_BUILD=avx512|avx2|baseline` picks one by hand). The builds are static: nothing to install, no DLLs, no Visual C++ runtime.
+- **The same model as on Linux.** The arithmetic is defined bit for bit (src/fmath.hpp), so a Windows node and a Linux node compute the same weights and take part in one swarm as equals. The build of every release checks it: all three builds train the weights the Linux reference trains (`788b776f9048268f` for the check run), and `synczero version` says `arithmetic: portable-1` like on Linux.
+- **What is different.** The RAM-resident training state (the write-endurance mode of [the organism](#the-model-that-trains-by-itself-sleeps-and-wakes)) needs a RAM disk on Windows: without `--ram-dir` the working state of training stays in ordinary files. Automatic [updates](#updates) work as on Linux: the node renames its running `synczero.exe` to `synczero.exe.old` (Windows allows that), puts the new one in place and starts again with the same arguments (the release is a zip; `tar.exe` of Windows 10 and later unpacks it). The package is unsigned, so SmartScreen may warn about an unknown publisher; the first time a node listens on the network the firewall may ask (a node listens on this computer only unless you say `--host 0.0.0.0`). Load average, which disk is an SSD, and `/proc` information are not available and are shown as unknown.
+- **What was wrong, and is fixed.** The first Windows runs with two nodes stalled, and the cause was one line: the socket timeout was given to Windows in the form Linux wants (seconds and microseconds) and Windows reads the same bytes as milliseconds, so every timeout was a thousandth of what was meant (10 s became 10 ms) and every request that took longer than that failed and was retried. That is fixed (`tests/test_httpwait.cpp` is the test: a server that answers after two seconds). Two more differences are handled: Windows cannot replace or remove a file that is open or mapped (a retrying rename, and the shard cache lets go of its mappings first), and a flush can be slow on some disks (`SYNCZERO_LAZY_FLUSH=1` flushes in the background instead of before the file is put in place; the default is the same as on Linux).
 - **Still different from Linux.** The RAM-resident training state needs a RAM disk on Windows (`--ram-dir`), a new connection costs more time on Windows loopback than on Linux (about 5 ms). It is still the newest port: use Linux for a long run until it has had more hours.
-- **How it is tested.** `.github/workflows/windows.yml` builds with clang in MSYS2 on a Windows runner at every push: 12 unit-test programs (arithmetic, kernels, model, growth, crypto, the secure channel with its 258 checks, backup, data, budget, tokenizer, network security), then `swarmllm.exe` itself - a training run whose weights must equal Linux's, a node that reaches green health, `ctl status`, `ask` - and the packaging. What has not been tried: two Windows computers in one swarm, long runs, and the demo scripts of `tests/` (they are bash scripts for Linux).
+- **How it is tested.** `.github/workflows/windows.yml` builds with clang in MSYS2 on a Windows runner at every push: 12 unit-test programs (arithmetic, kernels, model, growth, crypto, the secure channel with its 258 checks, backup, data, budget, tokenizer, network security), then `synczero.exe` itself - a training run whose weights must equal Linux's, a node that reaches green health, `ctl status`, `ask` - and the packaging. What has not been tried: two Windows computers in one swarm, long runs, and the demo scripts of `tests/` (they are bash scripts for Linux).
 
 ### Portable numerics
 **Any Linux machine can be a node, and machines of different kinds can be nodes of the same swarm.** For that every machine has to compute the same bits - otherwise the replicas of a shard drift apart and a model trained on two machines differs from the one trained on one. That is not what a compiler gives by itself: measured on the same source and the same 60 training steps, an AVX-512 build, an AVX2 build, an SSE build, the same build with its vector kernels off and a GCC build ended in five different models. So the arithmetic is *defined*, in `src/fmath.hpp`: a result may depend on IEEE-754 `+ - * / sqrt` and the fused multiply-add (each correctly rounded) and on nothing else - no libm (`exp`, `log`, `tanh`, `cos` are written out), no `-ffast-math`, no `std::normal_distribution` or `std::hash`, and every sum has one written order (16 lanes added by a fixed tree). A machine without an FMA instruction computes it in software: slower, the same bits. The vector kernels (AVX-512) are the same computation in registers, and the tests prove it:
@@ -781,41 +781,47 @@ What a download is not yet, for someone who is not technical: a double-click pro
 | `build/test_fmath` | the functions against libm in double; the software fma against the hardware one (21 million cases); **the AVX-512 kernels against the scalar definitions, bit for bit, over 8 million inputs each**; a fingerprint of a sweep through every function |
 | `tests/portable_demo.sh` | **seven builds of the whole program - AVX-512, vector kernels off, AVX2 + FMA, SSE4.2 without FMA, plain x86-64, and GCC 14 twice - train the same model on the same text and end in IDENTICAL weights, and sample identical text** (three model shapes) |
 
-At start every node runs a 20 ms self-test (function values, two small models trained and sampled) and compares its hash with the reference's: `swarmllm version` prints `arithmetic: portable-1` for a build that passes and `portable-1!<hash>` for one that does not (made with `-ffp-contract=fast`, say), and such a build refuses to start a node. Speed differs, bits do not: on the same Xeon, training d = 256 / 4 layers: AVX-512 8,900 tokens/s, AVX2 + FMA 6,400, a CPU without FMA 120. Details, and what is not covered (big-endian, musl, 32-bit, and arm64 which has never been run): [docs/DESIGN.md](docs/DESIGN.md#releases-and-portable-numerics).
+At start every node runs a 20 ms self-test (function values, two small models trained and sampled) and compares its hash with the reference's: `synczero version` prints `arithmetic: portable-1` for a build that passes and `portable-1!<hash>` for one that does not (made with `-ffp-contract=fast`, say), and such a build refuses to start a node. Speed differs, bits do not: on the same Xeon, training d = 256 / 4 layers: AVX-512 8,900 tokens/s, AVX2 + FMA 6,400, a CPU without FMA 120. Details, and what is not covered (big-endian, musl, 32-bit, and arm64 which has never been run): [docs/DESIGN.md](docs/DESIGN.md#releases-and-portable-numerics).
 
 ## Updates
 Nodes run the release **the owner has put into the swarm**, and install a newer one by themselves. Nothing is fetched from GitHub by a node (it has no TLS, and a hijacked account must not be able to run code on every volunteer's computer): the owner takes a release from the Releases page and puts it into the swarm with the owner key, and the nodes check *that* signature.
 
-    scripts/release-push.sh v0.1.1               # downloads swarmllm-v0.1.1-linux-x86_64.tar.gz from GitHub, checks its SHA-256, and runs:
-    swarmllm release push swarmllm-v0.1.1-linux-x86_64.tar.gz      # (the same with a package you have: signs it with your owner key, puts it into the swarm)
-    swarmllm ctl status                          #   UPDATE  release v0.1.1 (linux-x86_64, arithmetic portable-1) is in the swarm: 3 of 4 nodes run it | still on an older one: 1f3a9c02
+    scripts/release-push.sh v0.1.1               # downloads synczero-v0.1.1-linux-x86_64.tar.gz from GitHub, checks its SHA-256, and runs:
+    synczero release push synczero-v0.1.1-linux-x86_64.tar.gz      # (the same with a package you have: signs it with your owner key, puts it into the swarm)
+    synczero ctl status                          #   UPDATE  release v0.1.1 (linux-x86_64, arithmetic portable-1) is in the swarm: 3 of 4 nodes run it | still on an older one: 1f3a9c02
 
 What happens: the leader keeps the signed manifest (version, platform, arithmetic class, size, SHA-512 of the package) in the replicated state and the package in its state directory; every node learns of it with its next heartbeat, fetches the package from the leader over the secure channel, and checks the signature against the owner key it **pinned** the first time it saw one (`<dir>/owner.pin`: a node that wins an election cannot present another owner and push code) and the hash. Then, **one node at a time, and the node that hosts the leader last**, a node unpacks the package next to its installed folder, checks that the new program starts and computes the same arithmetic, swaps the folders (the old one stays as `<folder>.old`), stops what it runs - the trainer ends with its final snapshot - and starts itself again from the new program. The swarm is yellow for a moment, trains on by itself afterwards, and elects a new leader if the old one's node restarted.
-- Only a **release install** updates itself (a folder with `swarmllm`, `libexec/` and `START-HERE.txt`, as in the release package); a build in a source tree never does. `--no-autoupdate` (or `SWARMLLM_AUTOUPDATE=off`) opts a node out; it is not waited for.
+- Only a **release install** updates itself (a folder with `synczero`, `libexec/` and `START-HERE.txt`, as in the release package); a build in a source tree never does. `--no-autoupdate` (or `SYNCZERO_AUTOUPDATE=off`) opts a node out; it is not waited for.
 - A release that **changes the arithmetic class** (`portable-1` to `portable-2`) is put into the swarm but **not** installed by itself: a swarm computes with one class (the leader refuses nodes of another), so that is the owner's decision. `ctl status` says so.
 - Versions are compared by their numbers (`v0.1.10` is newer than `v0.1.9`); a node never goes back. Packages are for one platform; a node of another platform ignores them.
 - `tests/update_demo.sh` (three nodes in three release folders: one at a time, the leader's node last, the opted-out node untouched, a release signed by another key refused, another arithmetic class held back) and `build/test_update` (versions, the signed manifest, tampering, install and swap).
 
+## Running as a service
+`synczero service install` makes the node of this machine (the one `synczero` set up) start by itself and come back after a crash: on Linux a systemd *user* unit (`~/.config/systemd/user/synczero.service`; add `sudo loginctl enable-linger $USER` to start at boot without logging in), on Windows a scheduled task that runs at logon. `synczero service status` and `synczero service uninstall` do what they say; `synczero service run` is the supervisor itself (it starts the node, passes a stop signal on, and starts it again 10 s after a crash, doubling up to 5 minutes; log in `~/.synczero/service.log`) for a terminal or cron. The service runs the installed program, so an [update](#updates) replaces what it runs.
+
 ## Where the nodes are
-A node can say where it is: `swarmllm node --location Berlin` (one of about 90 large cities, from a table in the program: nothing is looked up or sent anywhere) or `--location 52.5,13.4,Berlin` (degrees and an optional name); `swarmllm` with no arguments asks for it ("Place", empty = say nothing). The coordinates are rounded to 0.1 degree, about 11 km, so nobody gives away more than a city. Nothing is looked up from the address and nothing is required. `ctl status` shows `PLACES  2 of 3 nodes say where they are: Berlin, Oslo`, the dashboard has a *where* column (and a *release* column), `/status` has `place`, `lat`, `lon` for each node. A declared place can be wrong or missing, so routing does not rely on it: **the nodes measure how far apart they are.** Every node asks one peer `PING` each second (round robin) and reports how long a request took, smoothed, with its heartbeat; `ctl status` shows `LATENCY round trip between nodes, 6 pairs measured: median 0.32 ms, slowest 40.48 ms (a -> b)`, `/status` has `rtt_ms` for each node, and **the route is the cheapest there is**: the shards are cut into runs and each run is given to a node that holds it so that the sum of the round trips - from the leader's node through the chosen nodes and back - plus a small price for each hop and for the nodes' load is the smallest (`src/route.hpp`, exact, by dynamic programming: 3,000 nodes and 60 shards take about 170 ms; a pair of nodes nobody has measured counts as the largest round trip known, so an unmeasured detour never beats a measured path; with nothing measured, fewer hops win, as before). The dashboard has a **map**: the nodes on a world outline (Natural Earth, public domain) at the places they declared, a line between nodes that measured each other (green under 20 ms, amber under 100 ms, red above), and the route of a request dashed; nodes that did not say where they are are listed under the map. `tests/latency_demo.sh` (a test switch makes one node answer 40 ms late: the leader shows it, the pipeline avoids it).
+A node can say where it is: `synczero node --location Berlin` (one of about 90 large cities, from a table in the program: nothing is looked up or sent anywhere) or `--location 52.5,13.4,Berlin` (degrees and an optional name); `synczero` with no arguments asks for it ("Place", empty = say nothing). The coordinates are rounded to 0.1 degree, about 11 km, so nobody gives away more than a city. Nothing is looked up from the address and nothing is required. `ctl status` shows `PLACES  2 of 3 nodes say where they are: Berlin, Oslo`, the dashboard has a *where* column (and a *release* column), `/status` has `place`, `lat`, `lon` for each node. A declared place can be wrong or missing, so routing does not rely on it: **the nodes measure how far apart they are.** Every node asks one peer `PING` each second (round robin) and reports how long a request took, smoothed, with its heartbeat; `ctl status` shows `LATENCY round trip between nodes, 6 pairs measured: median 0.32 ms, slowest 40.48 ms (a -> b)`, `/status` has `rtt_ms` for each node, and **the route is the cheapest there is**: the shards are cut into runs and each run is given to a node that holds it so that the sum of the round trips - from the leader's node through the chosen nodes and back - plus a small price for each hop and for the nodes' load is the smallest (`src/route.hpp`, exact, by dynamic programming: 3,000 nodes and 60 shards take about 170 ms; a pair of nodes nobody has measured counts as the largest round trip known, so an unmeasured detour never beats a measured path; with nothing measured, fewer hops win, as before). The dashboard has a **map**: the nodes on a world outline (Natural Earth, public domain) at the places they declared, a line between nodes that measured each other (green under 20 ms, amber under 100 ms, red above), and the route of a request dashed; nodes that did not say where they are are listed under the map. `tests/latency_demo.sh` (a test switch makes one node answer 40 ms late: the leader shows it, the pipeline avoids it).
 
 ## Tests
 `build/test_basic`, `build/test_model`, `build/test_kernels`, `build/test_growth`, `build/test_crypto`, `build/test_budget`, `build/test_data` and `build/test_backup` are unit tests (and `build/test_secure`, `build/test_netsec` for the secure channel, below) (GEMM, GELU, attention backward, gradients, KV cache, batching,
 UTF-8; the kernel tests also check that results do not depend on the number of threads; SHA-512 and Ed25519 against the FIPS / RFC 8032 vectors; the fair-use arithmetic: budgets follow contribution and add up to less than the serving capacity,
 buckets guarantee a share, borrow while idle and refund; a window cut out of a corpus held in chunks of any size is exactly the corpus' bytes, also across chunk boundaries; a backup cut into volumes: rollover, hashes, a damaged file, a missing volume, another backup's volume, a drive that is already used; the options a standing run may be given). `tests/determinism_demo.sh`, `tests/resume_demo.sh` and `tests/crypto_demo.sh` need no ports. The other
 scripts in `tests/` start real clusters on localhost (they use ports 7000, 7080, 7101-7110 and 18081, the ones that start `node`s also free ports and a private announcement port; all write under `/tmp` and need `python3` and `curl`; **run one at a time**,
-and not next to a real swarm on the same ports; the ones that start `node`s use a private announcement port, so they never meet a real swarm). The scripts that start a swarm with `cluster-init` export its owner key (`SWARMLLM_OWNER_KEY`) the way you would:
+and not next to a real swarm on the same ports; the ones that start `node`s use a private announcement port, so they never meet a real swarm). The scripts that start a swarm with `cluster-init` export its owner key (`SYNCZERO_OWNER_KEY`) the way you would:
 
 | script | what it checks |
 |---|---|
 | `tests/memory_demo.sh` | what a node keeps: with a 10.9M-parameter model and the working state in RAM, a node's process never holds more than 8x its weights while training, goes back to its pre-run size ten seconds after the run, and what is left on disk is exactly the weights and the two moments (3x) with nothing in `/dev/shm` |
 | `tests/hibernation_demo.sh` | the model as one organism: a swarm with a corpus trains by itself (no command) while it keeps answering and takes only its reserved share while it is asked; a manual `dtrain` is refused; the owner's node ends its trainer with a final snapshot when stopped; the whole swarm is stopped (`ctl status`: HIBERNATING), one node that does not hold the owner's key wakes it (waking: incomplete), the owner's node completes it, training goes on at the stored step, and the weights after stop - sleep - wake - go on are identical to one uninterrupted single-process run |
 | `tests/backup_demo.sh` | a backup of a swarm that trains by itself (paused and resumed) on several small volumes; `--verify` finds a damaged file and a missing volume; restore into a different swarm: identical weights and corpus, and K more steps end identical to one uninterrupted run (the Adam state came back) |
-| `tests/setup_demo.sh` | `swarmllm` with no arguments: bad answers are asked again, the node starts with exactly what was said (disk, memory, threads, always-on) and the swarm has the shape that was typed; a second computer finds the swarm and joins (it is never offered a second swarm); after a stop `swarmllm` alone starts the first node again without a question; with nothing saved and no terminal it does not hang |
+| `tests/setup_demo.sh` | `synczero` with no arguments: bad answers are asked again, the node starts with exactly what was said (disk, memory, threads, always-on) and the swarm has the shape that was typed; a second computer finds the swarm and joins (it is never offered a second swarm); after a stop `synczero` alone starts the first node again without a question; with nothing saved and no terminal it does not hang |
 | `tests/trainer_key_demo.sh` | a node the owner allowed to train trains the swarm with its own key while the owner's node is off (from the stored step); what a trainer's key cannot do is refused (policy, intent, trainers, corpus over HTTP: 401; push and chunks at the workers: forbidden); a node that was not allowed cannot train; taking the permission back refuses its lease; the weights after owner's node - allowed node - owner's node are identical to one uninterrupted run |
 | `tests/seed_node_demo.sh` | `--always-on`: the seed holds all 5 shards at replication 2 over three nodes; a node killed during training and a new one: a repair window heals the swarm while it trains, the seed's copies are kept; everything stopped and only the seed started: awake at once and training from the stored step; weights identical to an uninterrupted run |
 | `tests/latency_demo.sh` | the nodes measure the round trip to each other (a test switch makes node 2 answer PING 40 ms late): every node has measured both peers within seconds, the leader reports 40.5 ms and 0.26 ms, `ctl status` has the LATENCY line, and the pipeline goes through a near node, not the far one |
 | `tests/update_demo.sh` | software updates: three nodes in three release folders; the owner puts release 0.9.9 into the swarm; the nodes install it one at a time with the leader's node last, the opted-out node stays, a release signed by another key is refused, another arithmetic class is held back; the places the nodes declared are in the status (`build/test_update`: versions, the signed manifest, tampering, install and swap) |
+| `tests/update_rollback_demo.sh` | a release that does not work: the node puts the previous program back after its probation, remembers the release as bad, the leader pauses the rollout (UPDATE line: PAUSED), a good release afterwards is installed and kept |
+| `tests/service_demo.sh` | `synczero service run`: the supervisor starts the node, starts it again after a hard kill (same node), and a stop signal ends node and supervisor with code 0 |
+| `build/test_erasure`, `build/test_avail`, `build/test_gpu_kernels` | Reed-Solomon over GF(256): any K of K + M blocks give the data back (every loss pattern of up to M blocks); how many copies the nodes' availability asks for; the GPU matrix-multiply kernel run as C++ against the CPU's bits |
 | `tests/growth_default_demo.sh` | the swarm grows by itself (3 -> 4 -> 5 layers) when more training no longer helps and the disks have room, up to the limit it was given, keeps training and answering; `--no-grow` stops it |
 | `tests/portable_demo.sh` | **every build computes the same bits**: seven builds (AVX-512, vector kernels off, AVX2 + FMA, SSE4.2 without FMA, plain x86-64, GCC 14 twice) train identical weights and sample identical text, for three model shapes; the thread count does not matter either |
 | `build/test_fmath` | the deterministic math: accuracy, the software fma against the hardware one, the AVX-512 kernels against the scalar definitions bit for bit, a fingerprint of a sweep that is the same in every build |
@@ -867,17 +873,17 @@ and not next to a real swarm on the same ports; the ones that start `node`s use 
 - **`cannot start: shards are at different optimizer steps`** - a previous run was killed in the very middle of its commit and the staged
   update is gone. Restore a saved model with `push` (see `pull`) and train again.
 - **`HTTP 401 ... this needs the owner's credential`**, **`dtrain: this swarm has an owner ... and training needs the owner's key`** - the swarm has an owner and this machine has no key (or not the right one: `the owner key ... is not this swarm's`).
-  `export SWARMLLM_OWNER_KEY=/path/to/owner.key` - the file the first node wrote - or pass `--owner-key FILE`; `swarmllm owner show` says which key this machine would use. The request is signed for a minute: a clock that is off by more than that gives `expired`.
+  `export SYNCZERO_OWNER_KEY=/path/to/owner.key` - the file the first node wrote - or pass `--owner-key FILE`; `synczero owner show` says which key this machine would use. The request is signed for a minute: a clock that is off by more than that gives `expired`.
 - **`HTTP 429 ... token budget is used up and the swarm is busy`** - the node has spent its share while others are using the swarm. Wait `Retry-After` seconds; the owner can change the policy (`ctl budget`).
-- **`HTTP 403 ... the swarm is used by running a node of it`** - the request came from a machine that runs no node of this swarm. Start one (`swarmllm node ...`) and use its API port, or send your node's token (`swarmllm token`) from this machine.
-- **`HTTP 401 ... node token`** - the token is forged, expired (make a new one: `swarmllm token`), made for a node this swarm does not know, or signed with another key than the one the node is bound to.
-- **`master refused: ERR identity: node '...' is bound to another key`** - a node ID belongs to the key it first came with. Normally a directory was copied or its `node.key` replaced; give the node a fresh `--dir`, or have the owner release the ID: `swarmllm ctl HOST:7080 unbind ID`.
-- **`another trainer (auto-...) is running: only one run may train the model at a time`** - the swarm trains by itself and a `dtrain` of your own wants the model too: `swarmllm ctl train off` first (and `ctl train on` afterwards).
+- **`HTTP 403 ... the swarm is used by running a node of it`** - the request came from a machine that runs no node of this swarm. Start one (`synczero node ...`) and use its API port, or send your node's token (`synczero token`) from this machine.
+- **`HTTP 401 ... node token`** - the token is forged, expired (make a new one: `synczero token`), made for a node this swarm does not know, or signed with another key than the one the node is bound to.
+- **`master refused: ERR identity: node '...' is bound to another key`** - a node ID belongs to the key it first came with. Normally a directory was copied or its `node.key` replaced; give the node a fresh `--dir`, or have the owner release the ID: `synczero ctl HOST:7080 unbind ID`.
+- **`another trainer (auto-...) is running: only one run may train the model at a time`** - the swarm trains by itself and a `dtrain` of your own wants the model too: `synczero ctl train off` first (and `ctl train on` afterwards).
 - **`LIFE ... waiting - ...`** - the swarm should train by itself but cannot yet: the note says why (no corpus: `data add`; the model is not complete: start the missing nodes; no running node holds the owner's key: start the owner's node; no owner key at all: the swarm was made with `--no-owner`).
 - **`backup: ... the model changed while it was copied`** - something trained while the backup ran (a `dtrain` started by hand, or the swarm's own with `--no-pause`): `ctl train off`, then back up again. **`backup --verify` says a volume is missing** - give every drive of the backup; the last volume's `volume.txt` lists them all.
-- **`no corpus to train on: the swarm holds no data`** - `dtrain` without `--data` trains on the corpus that lives in the swarm, and there is none: `swarmllm data add FILE` (the owner's key), or give `--data FILE`.
-- **`data shard dNNNNNN from HOST:PORT: ...` / `has no holder`** - a step needed a chunk of the swarm's corpus and no live node has it (all its holders are down). `swarmllm data list` shows chunks `lost`; they come back when a node that holds them returns.
-- **`there is already a swarm on this network ... There is only ONE swarm`** - `--new` creates the swarm, and one exists: start the node without `--new` and it joins it. (For a try-out next to a real swarm give the try-out its own announcement port, `SWARMLLM_BEACON_PORT`.)
+- **`no corpus to train on: the swarm holds no data`** - `dtrain` without `--data` trains on the corpus that lives in the swarm, and there is none: `synczero data add FILE` (the owner's key), or give `--data FILE`.
+- **`data shard dNNNNNN from HOST:PORT: ...` / `has no holder`** - a step needed a chunk of the swarm's corpus and no live node has it (all its holders are down). `synczero data list` shows chunks `lost`; they come back when a node that holds them returns.
+- **`there is already a swarm on this network ... There is only ONE swarm`** - `--new` creates the swarm, and one exists: start the node without `--new` and it joins it. (For a try-out next to a real swarm give the try-out its own announcement port, `SYNCZERO_BEACON_PORT`.)
 - **`more than one swarm announces itself on this network`** - there must be only one: stop the extra one (a forgotten test swarm?), or tell this node which leader to use with `--master HOST:PORT`.
 - **`the leader at ... leads a different swarm than the one this node belongs to`** - a node's directory belongs to the swarm it first joined; it refuses another one rather than let a foreign leader overwrite its shards. Give the node a new `--dir`, or point it at its own swarm.
 - **`quota exceeded`** - raise `--disk` (add `--force-quota` above 8G) or add workers; the model needs `size x replication` in total.
@@ -890,12 +896,12 @@ What is protected:
   Someone who reaches a worker's port cannot overwrite the model or delete snapshots. A swarm created with `--no-owner` is open and has none of this.
 - **Only nodes use the model**, within the fair-use budgets: a node's own API port is charged to the node, a node token to its node (while it runs), everybody else is refused (`403`); requests, connections and bodies are limited ([details](#owner-key-and-fair-use)).
 - **Node identities are keys**: a node ID is bound to one key; tokens and assertions are checked with it. Private keys never leave their machine: what travels are signatures (and the two bearer credentials, leases and tokens, see below).
-- **Between machines, the nodes talk over an encrypted, mutually authenticated channel.** Every connection between nodes that does not stay on one machine starts with a handshake (Noise XX: X25519, ChaCha20-Poly1305, SHA-512 - written here, checked against the RFC test vectors and an independent Python implementation, see [Tests](#tests)); both ends learn which node key is at the other end, nobody on the path can read anything or change a bit (it ends the connection), and the session keys are fresh each time. A node accepts a plain-text connection only from its own machine (loopback). `SWARMLLM_SECURE=always` makes loopback encrypted too, `never` switches it off (nobody should). A new connection costs about half a millisecond more than a plain one; bulk data moves at about 240 MB/s per connection and core.
+- **Between machines, the nodes talk over an encrypted, mutually authenticated channel.** Every connection between nodes that does not stay on one machine starts with a handshake (Noise XX: X25519, ChaCha20-Poly1305, SHA-512 - written here, checked against the RFC test vectors and an independent Python implementation, see [Tests](#tests)); both ends learn which node key is at the other end, nobody on the path can read anything or change a bit (it ends the connection), and the session keys are fresh each time. A node accepts a plain-text connection only from its own machine (loopback). `SYNCZERO_SECURE=always` makes loopback encrypted too, `never` switches it off (nobody should). A new connection costs about half a millisecond more than a plain one; bulk data moves at about 240 MB/s per connection and core.
 
 What is **not** protected yet - read this before putting a swarm on a network you do not control:
 - **The HTTP ports are plain text.** The API of a node (`serve`, the API port) and the master's HTTP port (admin requests, status, the tokenizer) speak HTTP: whoever can watch the network between a client and them can read prompts and answers, and can replay a node token (30 days) to spend that node's budget. (The admin requests are signed and expire within a minute; what the nodes send each other - leases included - travels in the encrypted channel.)
   Reach those ports over a trusted private network, a VPN or an SSH tunnel, or put a TLS proxy in front, and firewall them. TLS in the program itself is on the roadmap.
-- **An authenticated node is not yet a member.** The channel proves which key is at the other end; it does not decide who may join. Any process that can reach the leader's control port and holds a key can join as a node (the LAN announcement makes that automatic; `SWARMLLM_BEACON=off` where that is not what you want) and is trusted to store and compute what it is given:
+- **An authenticated node is not yet a member.** The channel proves which key is at the other end; it does not decide who may join. Any process that can reach the leader's control port and holds a key can join as a node (the LAN announcement makes that automatic; `SYNCZERO_BEACON=off` where that is not what you want) and is trusted to store and compute what it is given:
   nothing yet checks that a volunteer computes honestly (no signed model versions, no audits of results), and a node that wins an election is believed about who the owner is (leader certificates are on the roadmap). The heartbeat that carries a node's report is not signed (it is protected by the channel on the wire, but a member can still lie in it).
 - **A backup does not contain the owner key** and is not encrypted: keep `<dir>/owner.key` safe on its own, and treat the drives with a backup as you would the model.
 - **A lost owner key cannot be replaced**, and there is no way yet to hand a swarm to another owner.
@@ -916,7 +922,7 @@ on a node that listens on the network, a machine that runs no node of the swarm 
       intent.hpp      the options a standing run may be given        backup.hpp      backups to drives: volumes, hashes, checks
       signals.hpp     stop signals taken by one thread             numerics.hpp    the version of the arithmetic + the startup self-test
       bpe.hpp         the byte-pair-encoding tokenizer
-    tools/main.cpp  the `swarmllm` command-line program        tools/launcher.c   (releases) picks the build that suits the CPU
+    tools/main.cpp  the `synczero` command-line program        tools/launcher.c   (releases) picks the build that suits the CPU
     models/demo/    a small pre-trained model (3.5 MB) and the text it was trained on: for trying `push`, `ask` and `chat` without training anything
     tests/          unit tests, cluster scenario scripts, and ed25519_ref.py (an independent Ed25519 for cross-checking)
     scripts/        hf_fetch.py (text from a Hugging Face dataset, with its license and revision), local-cluster.sh (a swarm on one machine), make-screenshots.sh, quantize_probe.py (what rounding a model to fewer bits costs), package-release.sh (a release package)

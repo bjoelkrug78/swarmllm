@@ -1,4 +1,4 @@
-// Using the model from the command line: `swarmllm ask` and `swarmllm chat` talk to any node's API (every node serves it: a gateway that follows the swarm's leader).
+// Using the model from the command line: `synczero ask` and `synczero chat` talk to any node's API (every node serves it: a gateway that follows the swarm's leader).
 #pragma once
 #include <functional>
 #include <string>

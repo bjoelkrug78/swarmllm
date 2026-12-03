@@ -11,11 +11,11 @@
 #
 # Settings (environment variables):
 #   WORK=swarm-local       where master state, worker "disks", logs and pids live
-#   SWARM=build/swarmllm   the binary
+#   SWARM=build/synczero   the binary
 #   MODEL="--d 128 --heads 4 --layers 4 --ctx 128"   model dimensions (only used when the cluster is first created; these are the shape of the pre-trained models/demo)
 #   REPLICATION=2  QUOTA=2G  RAM=512M  THREADS=2  MASTER_PORT=7000  HTTP_PORT=7080  BASE_PORT=7100
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${WORK:-$HERE/swarm-local}; SWARM=${SWARM:-$HERE/build/swarmllm}
+WORK=${WORK:-$HERE/swarm-local}; SWARM=${SWARM:-$HERE/build/synczero}
 MODEL=${MODEL:-"--d 128 --heads 4 --layers 4 --ctx 128"}
 REPLICATION=${REPLICATION:-2}; QUOTA=${QUOTA:-2G}; RAM=${RAM:-512M}; THREADS=${THREADS:-2}
 MASTER_PORT=${MASTER_PORT:-7000}; HTTP_PORT=${HTTP_PORT:-7080}; BASE_PORT=${BASE_PORT:-7100}
@@ -39,7 +39,7 @@ case "$1" in
     fi
     for i in $(seq 1 "$N"); do start_worker "$(printf w%02d "$i")"; done
     echo "dashboard: http://127.0.0.1:$HTTP_PORT/ui    live view: $0 watch"
-    [ -f "$WORK/master/owner.key" ] && echo "owner key: $WORK/master/owner.key - training, push and ctl grow need it:  export SWARMLLM_OWNER_KEY=$WORK/master/owner.key" ;;
+    [ -f "$WORK/master/owner.key" ] && echo "owner key: $WORK/master/owner.key - training, push and ctl grow need it:  export SYNCZERO_OWNER_KEY=$WORK/master/owner.key" ;;
   add)
     name=$1; shift; name=${1:-}
     if [ -z "$name" ]; then n=1; while [ -d "$WORK/$(printf w%02d $n)" ]; do n=$((n+1)); done; name=$(printf w%02d $n); fi

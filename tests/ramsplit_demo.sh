@@ -4,24 +4,24 @@
 # again when sessions end. Checks: (1) weights + KV never exceed the quota, (2) the weight capacity tracks
 # quota - reserve - KV, (3) answers stay identical to a single-process reference even when KV pressure
 # forces evictions (24 concurrent sessions).
-export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_ramsplit}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_ramsplit}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 512 --heads 8 --layers 12 --ctx 128"
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; trap 'kill $PIDS $(jobs -p) 2>/dev/null' EXIT
 ask() { curl -s -m 600 localhost:$1/v1/messages -d "{\"max_tokens\":$3,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"$2\"}]}" |
         python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["content"][0]["text"] if "content" in d else "ERROR: "+str(d))'; }
 wait_ready() { for i in $(seq 1 ${1:-120}); do s=$(curl -s -m 2 $M/status 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["health"], d["nodes_alive"], d["pipeline"]["available"])' 2>/dev/null); [ "$s" = "green 4 True" ] && return 0; sleep 1; done; echo "NOT READY ($s)"; return 1; }
 $T init $D/local --nodes 1 $DIMS --seed 1 > /dev/null; $T serve $D/local --port 18081 --threads 8 > $D/local.log 2>&1 & PIDS="$PIDS $!"
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-$T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.5
-for i in 1 2 3 4; do $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --quota 800M --ram 100M --threads 2 > $D/w0$i.log 2>&1 & PIDS="$PIDS $!"; done
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T master --dir $D/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.5
+for i in 1 2 3 4; do $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --quota 800M --ram 100M --threads 2 > $D/w0$i.log 2>&1 & PIDS="$PIDS $!"; done
 wait_ready 120 || exit 1; sleep 2
 cat > $D/poll.py <<'PY'
 import json,sys,time,urllib.request
 out=open(sys.argv[1],"w")
 while True:
     try:
-        s=json.load(urllib.request.urlopen("http://127.0.0.1:7080/status",timeout=2))
+        s=json.load(urllib.request.urlopen("http://127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}/status",timeout=2))
         out.write(json.dumps({"t":time.time(),"rec":s["perf"]["recoveries"],"nodes":[{"n":n["name"],"cap":n["ram_weight_capacity_bytes"],"kv":n["ram_kv_bytes"],"w":n["ram_weights_bytes"],"q":n["ram_quota_bytes"]} for n in s["nodes"]]})+"\n"); out.flush()
     except Exception: pass
     time.sleep(0.2)
@@ -30,7 +30,7 @@ python3 $D/poll.py $D/poll.jsonl & PP=$!; PIDS="$PIDS $PP"
 sleep 3; echo "marker idle-before $(date +%s.%N)" >> $D/marks.txt
 run_clients() {  # nclients tokens label
   local n=$1 tok=$2 pids=""
-  for i in $(seq 1 $n); do ( ask 7080 "Client $i says hello" $tok > $D/c$i.out ) & pids="$pids $!"; done
+  for i in $(seq 1 $n); do ( ask ${SYNCZERO_HTTP_PORT:-7080} "Client $i says hello" $tok > $D/c$i.out ) & pids="$pids $!"; done
   wait $pids
   local ok=0; for i in $(seq 1 $n); do r=$(ask 18081 "Client $i says hello" $tok); [ "$r" = "$(cat $D/c$i.out)" ] && [ -n "$r" ] && ok=$((ok+1)); done
   echo "  $3: $ok/$n answers identical to the single-process reference"

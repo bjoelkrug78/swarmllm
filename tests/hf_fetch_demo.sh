@@ -1,5 +1,5 @@
 #!/bin/bash
-# scripts/hf_fetch.py against a FAKE Hugging Face hub (a small local HTTP server): the owner-side helper that brings a dataset's text to `swarmllm data add`. No network, no swarm.
+# scripts/hf_fetch.py against a FAKE Hugging Face hub (a small local HTTP server): the owner-side helper that brings a dataset's text to `synczero data add`. No network, no swarm.
 # Checked: the license and files are listed; a whole file arrives byte for byte, behind a redirect to a "CDN" (as the real Hub does it); --max-bytes takes the first part and cuts after a
 # complete document (a Range request); a connection that breaks half way is resumed; .jsonl.gz is converted to text; the access token goes to the Hub but is NOT sent to the CDN host;
 # a gated dataset and an unknown one are explained; and the provenance file (.source.json) says dataset, revision, license and the sha256 of what was written.

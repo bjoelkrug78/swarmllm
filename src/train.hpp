@@ -1,4 +1,4 @@
-// Pieces shared by single-process training (`swarmllm train`) and the distributed trainer (`swarmllm dtrain`), so both
+// Pieces shared by single-process training (`synczero train`) and the distributed trainer (`synczero dtrain`), so both
 // walk the same data in the same order with the same learning-rate schedule.
 #pragma once
 #include <algorithm>

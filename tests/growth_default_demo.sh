@@ -6,12 +6,12 @@
 #   1) the swarm grows from 3 layers by itself, twice, up to the limit it was given; the model answers and keeps training at its new size; the weights are in step with the new shape
 #   2) `ctl train on --no-grow` stops it: no more growth although every other condition holds
 # (With the default policy - 1% over 500 steps - a model that is still learning fast does not grow: tests/hibernation_demo.sh trains ~1,200 steps and compares with a model of one size.)
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47325}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_growthdefault}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47325}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_growthdefault}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/corpus" "$D/nohome"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]warmllm (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]ynczero (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 node() { $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
 port() { for i in $(seq 1 100); do [ -s $D/n$1/api.port ] && { cat $D/n$1/api.port; return; }; sleep 0.1; done; }
@@ -28,7 +28,7 @@ node 1 --new $DIMS --replication 2; node 2; node 3
 for i in 1 2 3; do port $i > /dev/null; done
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$(port 1) health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$(port 1) health)" = green ] && ok "green with 3 nodes, a model of $(layers 1) layers" || { bad "not green"; exit 1; }
-export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
+export SYNCZERO_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
 $T ctl $API1 train on --grow-every 40 --grow-gain 1000 --grow-max-layers 5 --snapshot-every 20 > /dev/null 2>&1 && ok "the options of the standing run (small windows, a flat loss, at most 5 layers): the only thing said about growth" || bad "ctl train on"
 $T data add $D/corpus --chunk 16K > /dev/null 2>&1 || bad "data add"
 wait_for 240 ge 5 layers 1 && ok "it grew by itself: $(layers 1) layers" || bad "no growth: $(layers 1) layers; $(grep -h 'growing\|not growing' $D/n1/trainer.log | tail -2 | tr '\n' ' ')"

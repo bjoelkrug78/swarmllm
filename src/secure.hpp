@@ -189,7 +189,7 @@ struct StaticIdentity {
   uint8_t xs[32], xpub[32], seed[32], pk[32], cert[64];
   StaticIdentity() { memset(xs, 0, 32); memset(xpub, 0, 32); memset(seed, 0, 32); memset(pk, 0, 32); memset(cert, 0, 64); }
   StaticIdentity(const uint8_t xs_[32], const uint8_t seed_[32], const uint8_t pk_[32]) { memcpy(xs, xs_, 32); memcpy(seed, seed_, 32); memcpy(pk, pk_, 32); x25519_base(xpub, xs); const std::string m = cert_message(xpub); crypto::ed25519_sign(seed, pk, (const uint8_t*)m.data(), m.size(), cert); }
-  static std::string cert_message(const uint8_t xpub[32]) { return std::string("swarmllm-id-v2") + std::string((const char*)xpub, 32); }
+  static std::string cert_message(const uint8_t xpub[32]) { return std::string("synczero-id-v2") + std::string((const char*)xpub, 32); }
 };
 inline bool cert_ok(const uint8_t pk[32], const uint8_t xpub[32], const uint8_t cert[64]) {
   static std::mutex mu; static std::unordered_set<std::string> verified;

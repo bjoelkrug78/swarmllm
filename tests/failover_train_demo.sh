@@ -3,10 +3,10 @@
 # swarm's new leader (it asks the workers who leads), finds where training stands in the shards' own state - exactly what running the same command again does - and
 # goes on, without being restarted. The master (a dedicated process here) is killed with kill -9 in the middle of the run; a worker is elected; the run ends with
 # weights bit-identical to single-process training, and the swarm answers like the trained single-process model.
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_failover_train}; M=127.0.0.1:7080
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47313}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_failover_train}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47313}   # a private beacon port: never mix with a real swarm on this network
 PIDS=""; fail=0; STEPS=${STEPS:-300}; BATCH=4; DIMS="--d 64 --heads 4 --layers 3 --ctx 32"
-cleanup() { kill $PIDS 2>/dev/null; pkill -f "[s]warmllm.*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill $PIDS 2>/dev/null; pkill -f "[s]ynczero.*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 rm -rf "$D"; mkdir -p "$D"; trap cleanup EXIT
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 fp() { $T sum "$1" | cut -d' ' -f1; }
@@ -22,8 +22,8 @@ $T init $D/ref --nodes 1 $DIMS --seed 1 > /dev/null; $T train $D/ref --data $D/c
 $T serve $D/ref --port 18081 > $D/ref.serve.log 2>&1 & PIDS="$PIDS $!"
 
 echo "== a dedicated master and 4 workers that find it on the network"
-$T cluster-init --dir "$D/master" $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-$T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
+$T cluster-init --dir "$D/master" $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T master --dir "$D/master" --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
 for i in 1 2 3 4; do $T worker --dir "$D/w$i" --disk 1G --ram 256M --threads 2 > "$D/w$i.log" 2>&1 & PIDS="$PIDS $!"; done
 wait_green $M 60 && ok "green, leader at term $(term)" || { bad "cluster not green"; exit 1; }
 T1=$(term)

@@ -2,13 +2,13 @@
 # How far apart are the nodes? (docs/DESIGN.md, "Over the internet": latency-aware planning; README, "Where the nodes are"). Every node asks one peer PING per second and tells the leader how long it took;
 # the leader shows it (/status nodes[].rtt_ms, ctl status LATENCY) and a route prefers the NEARER of two nodes that could take the same shards. Three nodes keep a copy of everything (replication 3);
 # node 2 answers PING after a delay of 40 ms (a test switch that makes it look far away). Checked: the delay is measured, the others are near, and the pipeline does not go through node 2.
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47570}
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_latency}; DIMS="--d 64 --heads 4 --layers 3 --ctx 32 --ff 256"; fail=0; NP=()
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47570}
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_latency}; DIMS="--d 64 --heads 4 --layers 3 --ctx 32 --ff 256"; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]warmllm.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]ynczero.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
-node() { env ${DELAY:+SWARMLLM_TEST_PING_DELAY_MS=$DELAY} $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
+node() { env ${DELAY:+SYNCZERO_TEST_PING_DELAY_MS=$DELAY} $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
 port() { for i in $(seq 1 100); do [ -s $D/n$1/api.port ] && { cat $D/n$1/api.port; return; }; sleep 0.1; done; }
 jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 status() { curl -s -m 5 http://127.0.0.1:$(cat $D/n$1/api.port)/status; }

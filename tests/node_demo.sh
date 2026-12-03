@@ -8,12 +8,12 @@
 #   4) the whole swarm is stopped and ONE node (not the creator) is started: it resumes the swarm by itself from the state it holds; the others rejoin; same answers
 #   5) there is only ONE swarm: --new next to a running swarm is refused; when two swarms announce themselves nodes and clients refuse to choose; a node whose directory belongs
 #      to the swarm will not join another one (its shards would be overwritten)
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47314}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_nodes}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47314}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_nodes}
 fail=0; NP=(); PIDS=""; OP=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
-cleanup() { kill ${NP[@]} $OP 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]warmllm master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} $OP 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 node() {  # node N [flags]: start node N (its data directory is $D/nN); only its quotas, and for the first one the model to create
   $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!
@@ -24,8 +24,8 @@ green_at() { for i in $(seq 1 ${2:-90}); do [ "$($T ctl 127.0.0.1:$1 health 2>/d
 nodes_alive() { curl -s -m 5 http://127.0.0.1:$1/status | python3 -I -c 'import sys,json; d=json.load(sys.stdin); print(d["nodes_alive"])' 2>/dev/null; }
 swarm_id() { curl -s -m 5 http://127.0.0.1:$1/status | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["master"]["swarm_id"])' 2>/dev/null; }
 say() { curl -s -m 60 "http://127.0.0.1:$1/v1/messages" -d '{"max_tokens":30,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}' | python3 -I -c 'import sys,json; sys.stdout.write(json.load(sys.stdin)["content"][0]["text"])' 2>/dev/null; }
-masters() { pgrep -f "[s]warmllm master .*--child" | wc -l; }
-dash() { code=$(curl -s -m 10 -o $D/dash.html -w '%{http_code}' http://127.0.0.1:$1/ui); [ "$code" = 200 ] && grep -q "swarmllm" $D/dash.html; }   # the dashboard page
+masters() { pgrep -f "[s]ynczero master .*--child" | wc -l; }
+dash() { code=$(curl -s -m 10 -o $D/dash.html -w '%{http_code}' http://127.0.0.1:$1/ui); [ "$code" = 200 ] && grep -q "synczero" $D/dash.html; }   # the dashboard page
 
 echo "== 1) four nodes, started with one command each"
 create; P1=$(port 1)
@@ -41,9 +41,9 @@ for i in 1 2 3 4; do p=$(port $i)
 done
 ok "all four nodes show the same swarm ($(echo $SID | cut -c1-8)) and give the same answer through their own API"
 X=$($T ask "Hello" --node 127.0.0.1:$(port 2) --max-tokens 40 --temperature 0 | head -c 300); Y=$($T ask "Hello" --node 127.0.0.1:$(port 4) --max-tokens 40 --temperature 0 | head -c 300)
-[ -n "$X" ] && [ "$X" = "$Y" ] && ok "command line: swarmllm ask through node 2 and through node 4 gives the same text: '$(echo "$X" | tr '\n' ' ' | cut -c1-50)'" || bad "ask differs or is empty ('$X' vs '$Y')"
-C1=$($T ask "hello swarm" --chat --node 127.0.0.1:$(port 3) --max-tokens 30 --temperature 0); [ "$C1" = "$A" ] && ok "swarmllm ask --chat gives exactly the API's answer" || bad "ask --chat '$C1' differs from the API's '$A'"
-CH=$(printf 'hello swarm\n/quit\n' | $T chat --node 127.0.0.1:$(port 1) --max-tokens 30 --temperature 0 | tr -d '\n'); [ -n "$CH" ] && ok "swarmllm chat works (piped): '$(echo "$CH" | cut -c1-40)'" || bad "chat printed nothing"
+[ -n "$X" ] && [ "$X" = "$Y" ] && ok "command line: synczero ask through node 2 and through node 4 gives the same text: '$(echo "$X" | tr '\n' ' ' | cut -c1-50)'" || bad "ask differs or is empty ('$X' vs '$Y')"
+C1=$($T ask "hello swarm" --chat --node 127.0.0.1:$(port 3) --max-tokens 30 --temperature 0); [ "$C1" = "$A" ] && ok "synczero ask --chat gives exactly the API's answer" || bad "ask --chat '$C1' differs from the API's '$A'"
+CH=$(printf 'hello swarm\n/quit\n' | $T chat --node 127.0.0.1:$(port 1) --max-tokens 30 --temperature 0 | tr -d '\n'); [ -n "$CH" ] && ok "synczero chat works (piped): '$(echo "$CH" | cut -c1-40)'" || bad "chat printed nothing"
 mkdir -p $D/nohome; OUT=$(HOME=$D/nohome $T ask "hello" 2>&1); RC=$?
 [ $RC != 0 ] && echo "$OUT" | grep -q "no node of the swarm is running on this machine" && ok "on a machine that runs no node there is nothing to ask: '$(echo "$OUT" | head -1 | cut -c1-90)...' (the swarm is used by running a node of it)" || bad "ask without a node on this machine: rc $RC '$OUT'"
 
@@ -61,7 +61,7 @@ grep -q "found the swarm" $D/n1.log && ! grep -q "creating" $D/n1.log && ok "it 
 P1=$(port 1); green_at $P1 90 && [ "$(nodes_alive $P1)" = 4 ] && [ "$(swarm_id $P1)" = "$SID" ] && ok "four nodes again, one swarm ($(echo $SID | cut -c1-8))" || bad "after the restart: $(nodes_alive $P1) nodes, swarm $(swarm_id $P1)"
 
 echo; echo "== 4) every node is stopped; then ONE of them (node 3, not the creator) is started again"
-for i in 1 2 3 4; do kill -9 ${NP[$i]} 2>/dev/null; done; sleep 1; for p in $(pgrep -f "[s]warmllm master .*--child"); do kill -9 $p 2>/dev/null; done; sleep 1
+for i in 1 2 3 4; do kill -9 ${NP[$i]} 2>/dev/null; done; sleep 1; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; sleep 1
 node 3
 for i in $(seq 1 120); do grep -q "ELECTED master" $D/n3.log && break; sleep 1; done
 grep -q "no swarm announces itself, but this node holds the state" $D/n3.log && grep -q "ELECTED master" $D/n3.log && ok "node 3 found nobody leading, took the swarm's state it holds and led it again" || bad "node 3 did not resume the swarm: $(tail -3 $D/n3.log | tr '\n' ' ' | cut -c1-200)"
@@ -79,7 +79,7 @@ $T cluster-init --dir $D/other --d 64 --heads 4 --layers 3 --ctx 32 --no-owner >
 $T master --dir $D/other --port 7010 --http 7090 > $D/other.log 2>&1 & OP=$!; sleep 4
 OUT=$(timeout 60 $T node --dir $D/n6 --disk 1G --ram 256M --threads 2 2>&1); RC=$?
 [ $RC = 2 ] && echo "$OUT" | grep -q "more than one swarm" && ok "with two swarms announcing, a new node refuses to choose: '$(echo "$OUT" | grep -m1 'more than one' | cut -c1-110)...'" || bad "a node chose between two swarms: rc $RC '$(echo "$OUT" | tail -1 | cut -c1-150)'"
-$T leader 2>&1 | grep -q "more than one swarm" && ok "swarmllm leader warns that there must be only one" || bad "leader did not warn"
+$T leader 2>&1 | grep -q "more than one swarm" && ok "synczero leader warns that there must be only one" || bad "leader did not warn"
 # a node of the first swarm pointed at the other swarm's leader must not become part of it
 kill -9 ${NP[4]} 2>/dev/null; sleep 1; BEFORE=$(ls $D/n4/shards | md5sum)
 OUT=$(timeout 60 $T node --dir $D/n4 --disk 1G --ram 256M --threads 2 --master 127.0.0.1:7010 2>&1); RC=$?

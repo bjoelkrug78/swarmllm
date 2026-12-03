@@ -70,7 +70,7 @@ class Server {
     if (a.sin_port == 0 ? bind(s, (sockaddr*)&a, sizeof a) < 0 : false) { perror("bind"); exit(1); }
     if (listen(s, 16) < 0) { perror("listen"); exit(1); }
     { socklen_t l = sizeof a; getsockname(s, (sockaddr*)&a, &l); port = ntohs(a.sin_port); port_ = port; }
-    printf("swarmllm API on http://%s:%d  model '%s'  %s\n", host.c_str(), port, name_.c_str(), be_.describe().c_str());
+    printf("synczero API on http://%s:%d  model '%s'  %s\n", host.c_str(), port, name_.c_str(), be_.describe().c_str());
     fflush(stdout);
     for (;;) {
       sockaddr_in pa{}; socklen_t pl = sizeof pa; int c = accept(s, (sockaddr*)&pa, &pl); if (c < 0) continue; net::nodelay(c);

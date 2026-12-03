@@ -2,19 +2,19 @@
 # The write budget: every worker counts the bytes it writes to disk (kept across restarts) and refuses DEFERRABLE writes - the periodic snapshots - when its
 # last 24 hours reached the budget; the trainer then snapshots less often. The final snapshot is essential and always happens. A deferred snapshot changes
 # nothing in the result: the weights stay bit-identical to single-process training. The budget here is tiny (3 MB per worker) to force the situation.
-export SWARMLLM_BEACON=off
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_budget}; M=127.0.0.1:7080
+export SYNCZERO_BEACON=off
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_budget}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; STEPS=80; BATCH=4; BUDGET=3000000; fail=0; PIDS=""; WP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
-wipe_ram() { for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $PIDS ${WP[@]} 2>/dev/null; wipe_ram' EXIT
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"; fp() { $T sum "$1" | cut -d' ' -f1; }
-worker() { $T worker --name w0$1 --dir $D/w0$1 --port $((7100+$1)) --master 127.0.0.1:7000 --threads 2 --write-budget $BUDGET > $D/w0$1.log 2>&1 & WP[$1]=$!; }
+worker() { $T worker --name w0$1 --dir $D/w0$1 --port $((7100+$1)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 --write-budget $BUDGET > $D/w0$1.log 2>&1 & WP[$1]=$!; }
 stat_json() { curl -s http://$M/status; }
 
 $T init $D/ref --nodes 1 $DIMS --seed 1 > /dev/null; $T train $D/ref --data $D/corpus.txt --steps $STEPS --batch $BATCH --lr 3e-3 --log-every 100 > /dev/null 2>&1; REF=$(fp $D/ref)
-$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-$T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
+$T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T master --dir $D/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/master.log 2>&1 & PIDS="$PIDS $!"; sleep 0.4
 for i in 1 2 3 4; do worker $i; done
 for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && break; sleep 1; done
 grep -h "write budget" $D/w01.log | head -1 | sed 's/^\[worker [0-9a-z]*\] /  banner: /'

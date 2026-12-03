@@ -1,7 +1,7 @@
 #!/bin/bash
 # A training run that is interrupted (a crash) and resumed from its checkpoint must end with EXACTLY the weights of an uninterrupted run, and a
 # damaged or mismatching checkpoint must be refused instead of silently starting over.
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_resume}
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_resume}
 DIMS="--d 64 --heads 4 --layers 2 --ctx 64"; STEPS=12; COMMON="--steps $STEPS --batch 4 --lr 3e-3 --seed 9 --log-every 1"
 rm -rf "$D"; mkdir -p "$D"; fail=0
 awk 'BEGIN { srand(3); for (i = 0; i < 3000; i++) { printf "%d ", i; for (j = 0; j < 8; j++) printf "%c", 97 + int(rand() * 26); print "" } }' > "$D/data.txt"

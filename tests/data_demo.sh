@@ -1,5 +1,5 @@
 #!/bin/bash
-# The corpus lives in the swarm. `swarmllm data add` cuts text into chunks (data shards) that the swarm stores, replicates and repairs like the model's own shards, and `dtrain`
+# The corpus lives in the swarm. `synczero data add` cuts text into chunks (data shards) that the swarm stores, replicates and repairs like the model's own shards, and `dtrain`
 # without --data trains on them: the trainer only DESCRIBES the windows of a step and the first hop of the pipeline fetches the bytes from the nodes that hold the chunks, so the
 # trainer never holds the text. Four nodes, replication 2. Checked:
 #   1) only the owner can put a corpus in; every chunk gets its second copy; `data cat` reads back exactly the files' bytes (a newline between files, like a directory corpus)
@@ -8,13 +8,13 @@
 #   3) a node that holds chunks is killed while a run goes on: the first hop falls back to the other copy, the weights stay identical, and the swarm makes the lost copies again
 #   4) a file is added to the corpus (read back byte for byte) and training goes on on the grown corpus
 #   5) a chunk needs the owner's lease and its hash; a chunk nobody listed (an add that never finished) is dropped after a grace period; `data clear` empties the corpus
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47319}   # a private beacon port: never mix with a real swarm on this network
-export SWARMLLM_DATA_ORPHAN_S=12                              # unlisted chunks are dropped after 12 s here (ten minutes by default)
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_data}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47319}   # a private beacon port: never mix with a real swarm on this network
+export SYNCZERO_DATA_ORPHAN_S=12                              # unlisted chunks are dropped after 12 s here (ten minutes by default)
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_data}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; BATCH=4; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/corpus" "$D/nohome"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]warmllm master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 fp() { $T sum "$1" | cut -d' ' -f1; }
 node() { $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
@@ -38,7 +38,7 @@ host, port, name, hashv, pf, use = sys.argv[1], int(sys.argv[2]), sys.argv[3], s
 payload = open(pf, "rb").read(); line = "TDPUT %s %s" % (name, hashv)
 if use == "lease":
     seed = bytes.fromhex(open("$D/n1/owner.key").read().split()[0]); exp = int(time.time()) + 300
-    line = "~L1.%d.%s %s" % (exp, e.sign(seed, ("swarmllm-lease-v1\n%d" % exp).encode()).hex(), line)
+    line = "~L1.%d.%s %s" % (exp, e.sign(seed, ("synczero-lease-v1\n%d" % exp).encode()).hex(), line)
 s = socket.create_connection((host, port), timeout=10); s.sendall((line + " #%d\n" % len(payload)).encode() + payload)
 buf = b""
 while not buf.endswith(b"\n"):
@@ -59,9 +59,9 @@ echo "== 1) four nodes; the owner puts a corpus of three files into the swarm"
 node 1 --new $DIMS --replication 2; node 2; node 3; node 4
 for i in $(seq 1 90); do [ "$($T ctl health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl health)" = green ] && ok "green with 4 nodes" || { bad "not green"; exit 1; }
-export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API=$(LEADER)
+export SYNCZERO_OWNER_KEY=$D/n1/owner.key; API=$(LEADER)
 $T ctl train off > /dev/null 2>&1   # (a swarm with a corpus trains by itself: this test runs its own training, so the swarm's is switched off)
-OUT=$(env -u SWARMLLM_OWNER_KEY HOME=$D/nohome $T data add $D/corpus --chunk 2K 2>&1); RC=$?
+OUT=$(env -u SYNCZERO_OWNER_KEY HOME=$D/nohome $T data add $D/corpus --chunk 2K 2>&1); RC=$?
 [ $RC != 0 ] && echo "$OUT" | grep -q "HTTP 401" && ok "without the owner's key: refused ($(echo "$OUT" | grep -m1 'HTTP 401' | cut -c1-90))" || bad "data add without a key: rc $RC '$OUT'"
 OUT=$($T data list); echo "$OUT" | grep -q "no corpus" && ok "and nothing was stored: $OUT" || bad "data list after the refused add: $OUT"
 OUT=$($T data add $D/corpus --chunk 2K 2>&1); RC=$?; [ $RC = 0 ] && ok "$(echo "$OUT" | tail -1 | cut -c1-200)" || bad "data add: rc $RC $OUT"

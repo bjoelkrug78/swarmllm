@@ -2,7 +2,7 @@
 # The crypto that the swarm's privileges rest on (src/crypto.hpp: SHA-512, Ed25519), checked against references: the unit test (FIPS / RFC 8032 vectors), then, bit for
 # bit, against Python's hashlib (SHA-512, at every padding boundary) and a pure-Python RFC 8032 implementation (tests/ed25519_ref.py) on random keys and messages:
 # the same public keys, the same signatures, each side accepts what the other signed and rejects every tampered message, signature or key.
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_crypto}; REF="python3 -I $HERE/tests/ed25519_ref.py"
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_crypto}; REF="python3 -I $HERE/tests/ed25519_ref.py"
 fail=0; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
 "$HERE/build/test_crypto" | tail -2 | sed 's/^/  /'; [ ${PIPESTATUS[0]} = 0 ] && ok "unit test (FIPS 180-4 / RFC 8032 vectors, tampering, key mix-ups)" || bad "unit test"

@@ -5,12 +5,12 @@
 #   1) a directory with a .source.json: recorded, with the corpus bytes it became (offset and length); the corpus is exactly the files' text, without the provenance file
 #   2) text with --source-name / --source-license; text without any source says so; a .source.json that is not JSON does not stop the add
 #   3) the records survive a restart of the swarm, and a backup (with the corpus) brings them back on restore; `data clear` removes them with the corpus
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47331}   # a private beacon port: never mix with a real swarm on this network
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_sources}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47331}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_sources}
 DIMS="--d 64 --heads 4 --layers 2 --ctx 32"; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/c1" "$D/c2" "$D/c3" "$D/c4" "$D/driveA"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]warmllm (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/swarmllm-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; pkill -9 -f "[s]ynczero (node|master|dtrain) .*$D" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 node() { $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!; }
 port() { for i in $(seq 1 100); do [ -s $D/n$1/api.port ] && { cat $D/n$1/api.port; return; }; sleep 0.1; done; }
@@ -18,21 +18,21 @@ jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/d
 status() { curl -s -m 5 http://127.0.0.1:$(cat $D/n$1/api.port)/status; }
 wait_for() { local n=$1; shift; for i in $(seq 1 $n); do "$@" 2>/dev/null && return 0; sleep 1; done; return 1; }
 replicated() { for i in $(seq 1 90); do r=$(status $1 | jget "'%d %d' % (d['data']['copies_min'], d['data']['under_replicated'])"); [ "$r" = "2 0" ] && return 0; sleep 1; done; return 1; }
-stop_all() { kill ${NP[@]} 2>/dev/null; for i in $(seq 1 120); do pgrep -f "[s]warmllm (node|master|dtrain) .*$D" > /dev/null || return 0; sleep 0.5; done; return 1; }
+stop_all() { kill ${NP[@]} 2>/dev/null; for i in $(seq 1 120); do pgrep -f "[s]ynczero (node|master|dtrain) .*$D" > /dev/null || return 0; sleep 0.5; done; return 1; }
 
 cat "$HERE"/src/*.hpp > "$D/all.txt"; head -c 30000 "$D/all.txt" > "$D/c1/a.txt"; tail -c +30001 "$D/all.txt" | head -c 20000 > "$D/c1/b.txt"
 cat > "$D/c1/.source.json" <<JSON
 {"kind": "huggingface", "dataset": "example/Tiny", "revision": "abc123def4567890abc123def4567890abc123de", "license": "cc-by-4.0", "url": "https://huggingface.co/datasets/example/Tiny",
  "files": [{"name": "a.txt", "text_bytes": 30000, "sha256": "00"}, {"name": "b.txt", "text_bytes": 20000, "sha256": "11"}], "text_bytes": 50000, "documents": 12, "partial": true, "fetched": "2026-12-02T23:00:00Z", "tool": "test"}
 JSON
-tail -c +60001 "$D/all.txt" | head -c 7000 > "$D/c2/notes.txt"; tail -c +70001 "$D/all.txt" | head -c 5000 > "$D/c3/more.txt"; tail -c +80001 "$D/all.txt" | head -c 3000 > "$D/c4/x.txt"; echo "this is not json" > "$D/c4/.source.json"
+tail -c +60001 "$D/all.txt" | head -c ${SYNCZERO_CTL_PORT:-7000} > "$D/c2/notes.txt"; tail -c +70001 "$D/all.txt" | head -c 5000 > "$D/c3/more.txt"; tail -c +80001 "$D/all.txt" | head -c 3000 > "$D/c4/x.txt"; echo "this is not json" > "$D/c4/.source.json"
 A=$(stat -c %s $D/c1/a.txt); B=$(stat -c %s $D/c1/b.txt); N=$(stat -c %s $D/c2/notes.txt)
 
 echo "== 1) a directory with a .source.json"
 node 1 --new $DIMS --replication 2; node 2; port 1 > /dev/null; port 2 > /dev/null
 for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$(port 1) health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl 127.0.0.1:$(port 1) health)" = green ] && ok "green with 2 nodes" || { bad "not green"; exit 1; }
-export SWARMLLM_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
+export SYNCZERO_OWNER_KEY=$D/n1/owner.key; API1=127.0.0.1:$(port 1)
 $T ctl $API1 train off > /dev/null 2>&1
 OUT=$($T data sources 2>&1); echo "$OUT" | grep -q "no source is recorded" && ok "before anything is added: '$(echo "$OUT" | cut -c1-70)...'" || bad "empty sources: $OUT"
 OUT=$($T data add $D/c1 --chunk 8K 2>&1); echo "$OUT" | grep -q "recorded 1 source(s)" && ok "data add: $(echo "$OUT" | grep recorded)" || bad "data add: $OUT"
@@ -58,7 +58,7 @@ for i in $(seq 1 90); do [ "$($T ctl 127.0.0.1:$(port 1) health 2>/dev/null)" = 
 one_master() { [ "$(status 1 | jget "d['master']['address']")" = "$(status 2 | jget "d['master']['address']")" ]; }
 wait_for 60 one_master && ok "after the restart of both nodes at once ONE master leads: both nodes name $(status 1 | jget "d['master']['address']") (term $(status 1 | jget "d['master']['term']"))" || bad "two masters after a simultaneous restart: node 1 sees $(status 1 | jget "d['master']['address']"), node 2 sees $(status 2 | jget "d['master']['address']")"
 OUT=$($T backup $D/driveA --corpus 2>&1); RC=$?; [ $RC = 0 ] && ok "backup with the corpus: $(echo "$OUT" | grep '^backup .* done' | cut -c1-110)" || bad "backup: rc $RC $(echo "$OUT" | tail -3 | tr '\n' ' ')"
-ls $D/driveA/swarmllm-backup/meta/sources.json > /dev/null 2>&1 && ok "the provenance records are in the backup (meta/sources.json: $(stat -c %s $D/driveA/swarmllm-backup/meta/sources.json) bytes)" || bad "no meta/sources.json in the backup"
+ls $D/driveA/synczero-backup/meta/sources.json > /dev/null 2>&1 && ok "the provenance records are in the backup (meta/sources.json: $(stat -c %s $D/driveA/synczero-backup/meta/sources.json) bytes)" || bad "no meta/sources.json in the backup"
 OUT=$($T backup --verify $D/driveA 2>&1); echo "$OUT" | grep -q "COMPLETE" && ok "the backup verifies, with the records in it" || bad "verify: $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 peek() { for n in 1 2; do echo "    node $n sees: master $(status $n | jget "d['master']['address'] + ' term ' + str(d['master']['term'])") | corpus $(status $n | jget "d['data']['bytes']") bytes, $(status $n | jget "len(d['data'].get('sources', []))") sources"; done; }
 echo "    (before clear:)"; peek

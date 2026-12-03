@@ -1,7 +1,7 @@
 #!/bin/bash
 # The BPE tokenizer (src/bpe.hpp) against an independent naive implementation in Python (tests/bpe_ref.py): trained on the same text with the same vocabulary size, the two make the SAME
 # tokenizer file, byte for byte, and encode other text to the same ids. Then the command line: train, stats, encode, decode, and a restart-free round trip of every byte value. No swarm.
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_bpe}; PY=${PY:-python3}; fail=0
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_bpe}; PY=${PY:-python3}; fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/train" "$D/test"; cd "$D"
 cat "$HERE"/src/*.hpp "$HERE"/README.md | head -c 150000 > train/a.txt

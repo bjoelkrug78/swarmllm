@@ -22,7 +22,7 @@
 #endif
 
 #ifdef __FAST_MATH__
-#error "swarmllm must not be built with -ffast-math: its arithmetic is defined bit for bit, the same on every machine (docs/DESIGN.md, Releases and portable numerics)"
+#error "synczero must not be built with -ffast-math: its arithmetic is defined bit for bit, the same on every machine (docs/DESIGN.md, Releases and portable numerics)"
 #endif
 
 // does this build have a fused multiply-add instruction for float? (if not, fma() below does it in software - same bits, slower)

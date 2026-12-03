@@ -3,23 +3,23 @@
 # leader dies, freezes or is replaced, an eligible worker is elected and starts the master role. Checks: failover (answers identical), a restarted
 # master does not depose the elected leader, a frozen leader steps down when it wakes up, exactly one leader at a time, and outdated shards are
 # repaired automatically (training through the new leader while a worker is away).
-HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/swarmllm}; D=${D:-/tmp/swarm_election}; M=127.0.0.1:7080
-export SWARMLLM_BEACON_PORT=${SWARMLLM_BEACON_PORT:-47312}   # a private beacon port: never mix with a real swarm on this network
+HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_election}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47312}   # a private beacon port: never mix with a real swarm on this network
 PIDS=""; fail=0
-cleanup() { kill $PIDS 2>/dev/null; pkill -f "[s]warmllm.*$D" 2>/dev/null; }
+cleanup() { kill $PIDS 2>/dev/null; pkill -f "[s]ynczero.*$D" 2>/dev/null; }
 rm -rf "$D"; mkdir -p "$D"; trap cleanup EXIT
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 term() { $T leader 2>/dev/null | sed -n '1s/.* term \([0-9]*\).*/\1/p'; }
 api() { $T leader 2>/dev/null | sed -n '1s/.*API http:\/\/\([^ ]*\).*/\1/p'; }
-masters() { pgrep -f "[s]warmllm master .*--child" | wc -l; }
+masters() { pgrep -f "[s]ynczero master .*--child" | wc -l; }
 wait_green() { for i in $(seq 1 ${1:-60}); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1; }
 wait_term_above() { for i in $(seq 1 ${2:-60}); do t=$(term); [ -n "$t" ] && [ "$t" -gt "$1" ] && return 0; sleep 1; done; return 1; }
 ask_at() { curl -s -m 60 "http://$1/v1/messages" -d '{"max_tokens":24,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}' | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["content"][0]["text"])' 2>/dev/null; }
 ask() { ask_at "$(api)"; }
 worker() { local x=""; [ "$1" = 1 ] && x="--api-port 0"; $T worker --dir "$D/w$1" --disk 1G --ram 256M --threads 2 $x > "$D/w$1.log" 2>&1 & echo $!; }   # no --master: found on the network
 
-$T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 > /dev/null   ; export SWARMLLM_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-$T master --dir "$D/master" --port 7000 --http 7080 > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
+$T cluster-init --dir "$D/master" --d 64 --heads 4 --layers 3 --ctx 32 --replication 2 --seed 1 > /dev/null   ; export SYNCZERO_OWNER_KEY="$D/master"/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T master --dir "$D/master" --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > "$D/master.log" 2>&1 & MP=$!; PIDS="$PIDS $MP"; sleep 3
 for i in 1 2 3 4; do eval "WP$i=$(worker $i)"; eval "PIDS=\"\$PIDS \$WP$i\""; done
 wait_green 60 && ok "4 workers started with no --master found the swarm on the network: green" || { bad "cluster not green"; tail -3 "$D/w1.log"; }
 T1=$(term); [ "$T1" = 1 ] && ok "the dedicated master leads at term 1" || bad "unexpected term '$T1'"
@@ -40,11 +40,11 @@ exec 3<>/dev/tcp/${WADDR%:*}/${WADDR#*:}; printf '@1 TZERO\n' >&3; IFS= read -r 
 echo "$REPLY" | grep -q "stale-term" && ok "a worker refuses a trainer command of term 1 now that term $(term) leads: '$REPLY'" || bad "a command of a stale term was accepted: '$REPLY'"
 
 echo "== 2) the old master is started again"
-timeout 30 $T master --dir "$D/master" --port 7000 --http 7080 > "$D/master2.log" 2>&1; rc=$?
+timeout 30 $T master --dir "$D/master" --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > "$D/master2.log" 2>&1; rc=$?
 [ $rc = 2 ] && grep -q "already running" "$D/master2.log" && ok "it does not depose the elected leader: $(grep -m1 'already running' "$D/master2.log" | cut -c1-80)..." || bad "restarted master: exit code $rc, $(tail -1 "$D/master2.log")"
 
 echo "== 3) the leader is frozen (SIGSTOP), then wakes up"
-LP=$(pgrep -f "[s]warmllm master .*--child" | head -1); T2=$(term); kill -STOP $LP
+LP=$(pgrep -f "[s]ynczero master .*--child" | head -1); T2=$(term); kill -STOP $LP
 if wait_term_above $T2 90; then ok "the others elected a new leader: term $(term)"; else bad "no election while the leader was frozen"; fi
 kill -CONT $LP; sleep 4
 if kill -0 $LP 2>/dev/null; then bad "the old leader is still alive after waking up"; else ok "the old leader stepped down when it woke up (it saw the newer term)"; fi
@@ -52,7 +52,7 @@ if kill -0 $LP 2>/dev/null; then bad "the old leader is still alive after waking
 wait_green 60 && ok "green" || bad "not green"
 
 echo "== 4) a worker is away while the swarm trains; it comes back with outdated shards"
-LPP=$(ps -o ppid= -p $(pgrep -f "[s]warmllm master .*--child" | head -1) | tr -d ' ')
+LPP=$(ps -o ppid= -p $(pgrep -f "[s]ynczero master .*--child" | head -1) | tr -d ' ')
 for i in 1 2 3 4; do eval "p=\$WP$i"; [ "$p" != "$LPP" ] && { AWAY=$i; break; }; done
 eval "kill -9 \$WP$AWAY"; sleep 6
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"

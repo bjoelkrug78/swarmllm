@@ -108,7 +108,7 @@ int main() {
     puts("sanitize_utf8: strict (20000 fuzz cases valid)"); }
 
   // cluster: create 3 nodes, check every tensor is placed exactly once, reopen, status
-  std::string root = "/tmp/swarmllm_cluster_test"; std::filesystem::remove_all(root);
+  std::string root = "/tmp/synczero_cluster_test"; std::filesystem::remove_all(root);
   swarm::Cluster::create(root, c, 3);
   { swarm::Cluster cl; cl.open(root);   // (a scope: the files are mapped, and on Windows a directory with a mapped file cannot be removed)
   size_t sum = 0; for (auto& n : cl.nodes) sum += n->params;

@@ -2,21 +2,21 @@
 # RAM tier vs disk tier. 16-layer d=768 model (~450 MB) on 4 workers (R=2 => ~230 MB of shards per
 # worker). Each worker has a 1280 MB disk quota; RAM quota is varied (disk:RAM = 8:1 in the
 # constrained runs). Same cluster, same prompt, only the worker RAM settings change.
-export SWARMLLM_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
-T=${T:-$(dirname "$0")/../build/swarmllm}; D=${D:-/tmp/swarm_tier}; M=127.0.0.1:7080; N=${N:-40}
+export SYNCZERO_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
+T=${T:-$(dirname "$0")/../build/synczero}; D=${D:-/tmp/swarm_tier}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}; N=${N:-40}
 rm -rf "$D"; mkdir -p "$D"; PIDS=""; trap 'kill $PIDS $(jobs -p) 2>/dev/null' EXIT
-ask() { curl -s -m 600 localhost:7080/v1/messages -d "{\"max_tokens\":$1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Tier test\"}]}" |
+ask() { curl -s -m 600 localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d "{\"max_tokens\":$1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Tier test\"}]}" |
         python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d["content"][0]["text"]) if "content" in d else "ERROR "+str(d))'; }
 start_workers() {  # ram policy extra-flags
   kill -9 $PIDS 2>/dev/null; PIDS=""; sleep 0.3
   for i in 1 2 3 4; do
-    $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:7000 --quota 1280M --ram $1 --ram-policy $2 $3 --threads 4 >> $D/w0$i.log 2>&1 &
+    $T worker --name w0$i --dir $D/w0$i --port $((7100+i)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --quota 1280M --ram $1 --ram-policy $2 $3 --threads 4 >> $D/w0$i.log 2>&1 &
     PIDS="$PIDS $!"
   done
 }
 wait_ready() { for i in $(seq 1 ${1:-180}); do s=$(curl -s $M/status 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["health"], d["nodes_alive"], d["pipeline"]["available"])' 2>/dev/null); [ "$s" = "green 4 True" ] && return 0; sleep 1; done; echo "NOT READY: $s"; return 1; }
-$T cluster-init --dir $D/master --d 768 --heads 12 --layers 16 --ctx 128 --replication 2 --seed 1   ; export SWARMLLM_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
-$T master --dir $D/master --port 7000 --http 7080 > $D/master.log 2>&1 &
+$T cluster-init --dir $D/master --d 768 --heads 12 --layers 16 --ctx 128 --replication 2 --seed 1   ; export SYNCZERO_OWNER_KEY=$D/master/owner.key   # the swarm has an owner: dtrain, push, ctl grow ... sign with this key
+$T master --dir $D/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/master.log 2>&1 &
 sleep 0.5
 start_workers 1G scan ""
 echo "building the cluster (init + replicate ~450 MB x2)..."; SECONDS=0; wait_ready 240 || exit 1; echo "ready after ${SECONDS}s"
@@ -26,7 +26,7 @@ import json,os,sys,time,urllib.request
 mx=0.0; rss=0; end=time.time()+float(sys.argv[1])
 while time.time()<end:
     try:
-        s=json.load(urllib.request.urlopen("http://127.0.0.1:7080/status",timeout=2))
+        s=json.load(urllib.request.urlopen("http://127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}/status",timeout=2))
         for n in s["nodes"]:
             if n["ram_quota_bytes"]: mx=max(mx,(n["ram_weights_bytes"]+n["ram_kv_bytes"])/n["ram_quota_bytes"]); rss=max(rss,n["rss_bytes"])
     except Exception: pass

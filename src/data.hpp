@@ -1,4 +1,4 @@
-// The corpus in the swarm (docs/DESIGN.md, "The corpus lives in the swarm"): what `swarmllm data add` stores, the leader lists and the workers serve.
+// The corpus in the swarm (docs/DESIGN.md, "The corpus lives in the swarm"): what `synczero data add` stores, the leader lists and the workers serve.
 //
 // The corpus is a sequence of bytes cut into DATA SHARDS: immutable chunks named d000000, d000001 ... The leader's manifest fixes their order, sizes and content hashes; the
 // corpus is their concatenation. A training window is a range of that sequence: it lies in one shard or crosses a boundary. A trainer with no corpus of its own describes the

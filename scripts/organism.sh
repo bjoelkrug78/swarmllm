@@ -10,7 +10,7 @@
 #   scripts/organism.sh sample [TEXT]  ask the model for a story
 #   scripts/organism.sh eval           bits per byte of the model on text it never saw (the TinyStories validation file)
 #   scripts/organism.sh monitor [S]    every S seconds (default 600) append step, loss, a story and now and then the held-out score to progress.log   (run it with nohup ... &)
-#   scripts/organism.sh backup [DIR]   a backup of the model (weights, Adam state, tokenizer: ~0.25 GB) into a new dated directory under $ORG_BACKUP;  backup-all [DIR]: with the corpus (~2 GB) - what you copy to another server and `swarmllm restore`
+#   scripts/organism.sh backup [DIR]   a backup of the model (weights, Adam state, tokenizer: ~0.25 GB) into a new dated directory under $ORG_BACKUP;  backup-all [DIR]: with the corpus (~2 GB) - what you copy to another server and `synczero restore`
 #   scripts/organism.sh restore DIR    on ANOTHER computer: a new swarm of the shape the backup in DIR holds (it may have grown), the backup put into it, training on from the stored step
 #   scripts/organism.sh install        keep a copy of the current program in $ORG_DIR/bin: the organism runs THAT, so that rebuilding the project does not touch it (run it again to upgrade, then stop and start)
 #   scripts/organism.sh stop           stop the nodes cleanly, the trainer with a final snapshot (the model sleeps on the disks; `start` wakes it, and it goes on training by itself, where it stopped)
@@ -29,11 +29,11 @@ ORG_DIR=${ORG_DIR:-/scratch/sjo-sv-cad17/$(id -un)/organism}; ORG_NODES=${ORG_NO
 ORG_BEACON=${ORG_BEACON:-47100}; ORG_DATASET=${ORG_DATASET:-roneneldan/TinyStories}; ORG_TEXT_MB=${ORG_TEXT_MB:-0}; ORG_VOCAB=${ORG_VOCAB:-8192}
 ORG_TOK_WEB=${ORG_TOK_WEB-HuggingFaceFW/fineweb-edu}; ORG_TOK_WEB_FILE=${ORG_TOK_WEB_FILE:-sample/10BT/000_00000.parquet}; ORG_TOK_WEB_MB=${ORG_TOK_WEB_MB:-64}; ORG_TOK_STORY_MB=${ORG_TOK_STORY_MB:-150}
 ORG_SHAPE=${ORG_SHAPE:---d 384 --layers 8 --heads 6 --ff 1536 --ctx 256}; ORG_BACKUP=${ORG_BACKUP:-/fpga_linux_home/$(id -un)/organism-backup}
-export SWARMLLM_BEACON_PORT=$ORG_BEACON
+export SYNCZERO_BEACON_PORT=$ORG_BEACON
 # the program the organism runs: its own copy (scripts/organism.sh install), else the project's build
-if [ -z "${T:-}" ]; then if [ -x "$ORG_DIR/bin/swarmllm" ]; then T=$ORG_DIR/bin/swarmllm; else T=$HERE/build/swarmllm; fi; fi
-[ -x "$T" ] || { echo "no swarmllm program at $T (build it: cmake -S . -B build && cmake --build build)"; exit 1; }
-mkdir -p "$ORG_DIR/logs"; [ -f "$ORG_DIR/n1/owner.key" ] && export SWARMLLM_OWNER_KEY=$ORG_DIR/n1/owner.key
+if [ -z "${T:-}" ]; then if [ -x "$ORG_DIR/bin/synczero" ]; then T=$ORG_DIR/bin/synczero; else T=$HERE/build/synczero; fi; fi
+[ -x "$T" ] || { echo "no synczero program at $T (build it: cmake -S . -B build && cmake --build build)"; exit 1; }
+mkdir -p "$ORG_DIR/logs"; [ -f "$ORG_DIR/n1/owner.key" ] && export SYNCZERO_OWNER_KEY=$ORG_DIR/n1/owner.key
 say() { echo "[organism] $*"; }
 alive_pids() { for i in $(seq 1 "$ORG_NODES"); do p=$(cat "$ORG_DIR/n$i.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && echo "$p"; done; }
 health() { $T ctl health 2>/dev/null; }
@@ -44,8 +44,8 @@ trainline() { $T ctl status 2>/dev/null | grep -E '^TRAINING' | head -1; }
 cmd=${1:-help}; shift || true
 case "$cmd" in
 install)
-  mkdir -p "$ORG_DIR/bin"; src=$HERE/build/swarmllm; [ -x "$src" ] || { say "build first: $src is missing"; exit 1; }
-  cp "$src" "$ORG_DIR/bin/swarmllm.new" && mv "$ORG_DIR/bin/swarmllm.new" "$ORG_DIR/bin/swarmllm"; say "installed: $("$ORG_DIR/bin/swarmllm" version | tr '\n' ' ')"; say "(a running organism keeps its old program until it is stopped and started)";;
+  mkdir -p "$ORG_DIR/bin"; src=$HERE/build/synczero; [ -x "$src" ] || { say "build first: $src is missing"; exit 1; }
+  cp "$src" "$ORG_DIR/bin/synczero.new" && mv "$ORG_DIR/bin/synczero.new" "$ORG_DIR/bin/synczero"; say "installed: $("$ORG_DIR/bin/synczero" version | tr '\n' ' ')"; say "(a running organism keeps its old program until it is stopped and started)";;
 setup)
   mkdir -p "$ORG_DIR/text"
   if [ -f "$ORG_DIR/text/train/.source.json" ]; then say "the text is already in $ORG_DIR/text/train ($(du -sh "$ORG_DIR/text/train" | cut -f1))"; else
@@ -77,7 +77,7 @@ start)
     echo $! > "$ORG_DIR/n$i.pid"; say "node $i started (pid $!)"
     if [ "$i" = 1 ]; then for k in $(seq 1 60); do [ -s "$ORG_DIR/n1/api.port" ] && break; sleep 1; done; sleep 8; fi
   done
-  [ -f "$ORG_DIR/n1/owner.key" ] && export SWARMLLM_OWNER_KEY=$ORG_DIR/n1/owner.key
+  [ -f "$ORG_DIR/n1/owner.key" ] && export SYNCZERO_OWNER_KEY=$ORG_DIR/n1/owner.key
   say "waiting until the swarm is whole ..."; for k in $(seq 1 180); do [ "$(health)" = green ] && break; sleep 2; done
   say "health: $(health)  (the owner key is $ORG_DIR/n1/owner.key: keep a copy somewhere safe)";;
 data)
@@ -107,15 +107,15 @@ backup|backup-all)
   d=${1:-$ORG_BACKUP/$(date +%F-%H%M)}; mkdir -p "$d"; extra=""; [ "$cmd" = backup-all ] && extra="--corpus"
   say "backing up to $d (the swarm's training pauses while the model is copied) ..."; $T backup "$d" $extra 2>&1 | tail -3; du -sh "$d" | cut -f1;;
 restore)
-  src=${1:-}; [ -n "$src" ] || { say "usage: scripts/organism.sh restore BACKUP_DIR   (the directory that backup / backup-all made, copied to this computer: it holds swarmllm-backup/)"; exit 1; }
-  vol="$src/swarmllm-backup"; [ -f "$vol/volume.txt" ] || { say "$src holds no backup (no swarmllm-backup/volume.txt)"; exit 1; }
+  src=${1:-}; [ -n "$src" ] || { say "usage: scripts/organism.sh restore BACKUP_DIR   (the directory that backup / backup-all made, copied to this computer: it holds synczero-backup/)"; exit 1; }
+  vol="$src/synczero-backup"; [ -f "$vol/volume.txt" ] || { say "$src holds no backup (no synczero-backup/volume.txt)"; exit 1; }
   [ -f "$ORG_DIR/n1/master-state/master.txt" ] && { say "$ORG_DIR already holds an organism: restore into a new directory (ORG_DIR=...)"; exit 1; }
   read -r _ V D L H C F <<< "$(grep -m1 '^config ' "$vol/volume.txt")"; st=$(grep -m1 '^step ' "$vol/volume.txt" | cut -d' ' -f2); tk="$vol/meta/tokenizer.bpe"
   [ -f "$tk" ] || { say "the backup has no tokenizer: it is not a backup of a model that reads tokens"; exit 1; }
   mkdir -p "$ORG_DIR"; cp "$tk" "$ORG_DIR/tokenizer.bpe"
   say "the backup holds a model of $L layers (d=$D, $H heads, ff=$F, context $C, $V symbols) at optimizer step $st: starting a swarm of that shape ..."
   ORG_SHAPE="--d $D --layers $L --heads $H --ff $F --ctx $C" "$0" start || exit 1
-  export SWARMLLM_OWNER_KEY=$ORG_DIR/n1/owner.key
+  export SYNCZERO_OWNER_KEY=$ORG_DIR/n1/owner.key
   say "restoring (weights, Adam state, and the corpus if the backup has it) ..."; $T restore "$src" 2>&1 | grep -v "^  \(l[0-9]\|emb\|head\)" | tail -8
   if $T data list 2>/dev/null | grep -q "^corpus in the swarm"; then say "the corpus came with the backup; switching training on, from step $st"; "$0" train
   else say "the backup has no text: scripts/organism.sh setup && scripts/organism.sh data, then scripts/organism.sh train (it goes on from step $st)"; fi;;

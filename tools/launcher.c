@@ -1,6 +1,6 @@
-/* swarmllm: the file you run. It looks at this machine's CPU and starts the build of the program that suits it best - AVX-512, AVX2 + FMA, or any x86-64 - which sits next to it in
+/* synczero: the file you run. It looks at this machine's CPU and starts the build of the program that suits it best - AVX-512, AVX2 + FMA, or any x86-64 - which sits next to it in
  * libexec/. Every one of those builds computes exactly the same bits (src/fmath.hpp, tests/portable_demo.sh), so the choice is about speed only: machines with different CPUs take
- * part in one swarm as equals. SWARMLLM_BUILD=avx512|avx2|baseline picks a build by hand (to try or to compare). Plain C, no libraries but libc: it runs on any Linux. */
+ * part in one swarm as equals. SYNCZERO_BUILD=avx512|avx2|baseline picks a build by hand (to try or to compare). Plain C, no libraries but libc: it runs on any Linux. */
 #if defined(__x86_64__)
 #include <cpuid.h>
 #endif
@@ -36,9 +36,9 @@ static int cpu_level(void) {
 int main(int argc, char** argv) {
   (void)argc;
   char self[PATH_MAX]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-  if (n <= 0) { fprintf(stderr, "swarmllm: cannot find where it is installed (/proc/self/exe)\n"); return 127; }
+  if (n <= 0) { fprintf(stderr, "synczero: cannot find where it is installed (/proc/self/exe)\n"); return 127; }
   self[n] = 0; char* slash = strrchr(self, '/'); if (slash) *slash = 0; else strcpy(self, ".");
-  const char* want = getenv("SWARMLLM_BUILD");
+  const char* want = getenv("SYNCZERO_BUILD");
   const char* order[3]; int k = 0;
 #if defined(__x86_64__)
   int level = cpu_level();
@@ -50,10 +50,10 @@ int main(int argc, char** argv) {
   (void)want; order[k++] = "baseline";
 #endif
   for (int i = 0; i < k; i++) {
-    char path[PATH_MAX + 64]; snprintf(path, sizeof path, "%s/libexec/swarmllm-%s", self, order[i]);
+    char path[PATH_MAX + 64]; snprintf(path, sizeof path, "%s/libexec/synczero-%s", self, order[i]);
     if (access(path, X_OK) != 0) continue;
     execv(path, argv);                                  /* (only returns if this build cannot be run: the next one down is tried) */
   }
-  fprintf(stderr, "swarmllm: no build of the program found next to %s/swarmllm (expected libexec/swarmllm-baseline). Is the folder complete?\n", self);
+  fprintf(stderr, "synczero: no build of the program found next to %s/synczero (expected libexec/synczero-baseline). Is the folder complete?\n", self);
   return 127;
 }
