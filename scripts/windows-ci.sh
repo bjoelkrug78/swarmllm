@@ -33,6 +33,28 @@ echo ">> node log:"; tail -14 out/n1.log | cut -c1-170 | sed 's/^/>>   /'
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1
 fi
 
+echo "=== two nodes: data, training, kill, wake"
+EXE=./out/swarmllm.exe; export SWARMLLM_BEACON_PORT=47778; rm -rf out/t1 out/t2
+node() { $EXE node --dir out/t$1 --disk 1G --ram 256M --threads 2 "${@:2}" > out/t$1.log 2>&1 & }
+node 1 --new --d 64 --heads 4 --layers 3 --ctx 32 --ff 256 --replication 2; sleep 6; node 2
+for i in $(seq 1 45); do sleep 2; [ -s out/t1/api.port ] && [ -s out/t2/api.port ] && break; done
+API=127.0.0.1:$(cat out/t1/api.port); export SWARMLLM_OWNER_KEY=out/t1/owner.key
+for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
+echo ">> two nodes: health $($EXE ctl $API health 2>&1 | head -1) after about $((i*2)) s"
+mkdir -p out/corpus; head -c 150000 README.md > out/corpus/a.txt; head -c 80000 docs/DESIGN.md > out/corpus/b.txt
+$EXE data add out/corpus --chunk 8K > out/dataadd.log 2>&1; echo ">> data add rc=$? $(tail -1 out/dataadd.log | cut -c1-110)"
+$EXE ctl $API train on --batch 8 --lr 3e-3 --snapshot-every 20 > out/trainon.log 2>&1; echo ">> train on rc=$?"
+n=0; for i in $(seq 1 40); do sleep 2; st=$($EXE ctl $API status 2>/dev/null | grep '^TRAINING'); case "$st" in *"running: step"*) n=$(echo "$st" | sed 's/.*step \([0-9]*\).*/\1/'); [ "$n" -ge 60 ] && break;; esac; done
+echo ">> training: $st"; S1=$n
+taskkill //F //IM swarmllm.exe > /dev/null 2>&1; sleep 4
+node 1; sleep 6; node 2
+for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
+st=""; for i in $(seq 1 30); do sleep 2; st=$($EXE ctl $API status 2>/dev/null | grep '^TRAINING'); case "$st" in *"running: step"*) break;; esac; done
+echo ">> after a kill and a restart: health $($EXE ctl $API health 2>&1 | head -1); $st (before the kill: step $S1)"
+echo ">> messages with error/cannot/failed in the logs: $(cat out/t1.log out/t2.log | grep -ciE 'error|cannot|failed|exception')"
+cat out/t1.log out/t2.log | grep -iE "error|cannot|failed|exception" | head -5 | cut -c1-170 | sed 's/^/>>   /'
+taskkill //F //IM swarmllm.exe > /dev/null 2>&1
+
 echo "=== the package: scripts/package-windows.sh"
 bash scripts/package-windows.sh v0.0.0-ci > out/package.log 2>&1; echo ">> package rc=$?"
 tail -9 out/package.log | cut -c1-175 | sed 's/^/>> /'
