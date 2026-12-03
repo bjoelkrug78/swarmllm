@@ -159,7 +159,7 @@ inline Reply rpc(const std::string& host, int port, const std::string& line, con
   if (want_secure(host)) { if (!secure_connect(c)) return {false, "secure handshake failed", ""}; } else plain_conns++;
   if (!send_msg(c, line, payload ? *payload : std::string())) return {false, "send failed", ""};
   rpc_tx += line.size() + (payload ? payload->size() : 0);
-  Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed"; return r; }
+  Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed (error " + std::to_string(sock::last_error()) + ")"; return r; }
   rpc_rx += r.line.size() + r.payload.size();
   r.ok = r.line.rfind("OK", 0) == 0; return r;
 }
