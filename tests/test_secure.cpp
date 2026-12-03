@@ -1,5 +1,6 @@
 // The secure channel (src/secure.hpp): the primitives against the published test vectors (RFC 7748, RFC 8439) and, with --check FILE, against an independent implementation in Python
 // (tests/secure_ref.py gen N > FILE); the Noise XX handshake between two endpoints in memory - who they are, what a tampered or replayed message does - and the encrypted records.
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <random>
@@ -48,7 +49,7 @@ int main(int argc, char** argv) {
       else if (kind == "hkdf") { auto ck = unhexv(a[0]), ikm = unhexv(a[1]); uint8_t o1[64], o2[64]; secure::hkdf2(ck.data(), ikm.data(), ikm.size(), o1, o2); CHECK(hexs(o1, 64) == a[2] && hexs(o2, 64) == a[3]); }
       else if (kind == "noise") {   // both ends with the fixed keys: the three messages, the handshake hash and the transport keys must be those of the independent implementation
         auto is = unhexv(a[0]), ie = unhexv(a[1]), iseed = unhexv(a[2]), rs = unhexv(a[3]), re = unhexv(a[4]), rseed = unhexv(a[5]); uint8_t ipk[32], rpk[32]; crypto::ed25519_pubkey(iseed.data(), ipk); crypto::ed25519_pubkey(rseed.data(), rpk);
-        secure::Handshake I(true, is.data(), iseed.data(), ipk, ie.data()), R(false, rs.data(), rseed.data(), rpk, re.data());
+        secure::StaticIdentity IA(is.data(), iseed.data(), ipk), RA(rs.data(), rseed.data(), rpk); secure::Handshake I(true, IA, ie.data()), R(false, RA, re.data());
         const std::string m1 = I.write1(); CHECK(hexs((const uint8_t*)m1.data(), m1.size()) == a[6]); CHECK(R.read1(m1));
         const std::string m2 = R.write2(); CHECK(hexs((const uint8_t*)m2.data(), m2.size()) == a[7]); CHECK(I.read2(m2));
         const std::string m3 = I.write3(); CHECK(hexs((const uint8_t*)m3.data(), m3.size()) == a[8]); CHECK(R.read3(m3));
@@ -61,10 +62,10 @@ int main(int argc, char** argv) {
   }
   // ---- a handshake between two nodes, in memory
   std::mt19937_64 g(5); auto rb = [&](uint8_t* p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = (uint8_t)g(); };
-  struct Node { uint8_t s[32], seed[32], pk[32]; Node(std::mt19937_64& g) { for (int i = 0; i < 32; i++) { s[i] = (uint8_t)g(); seed[i] = (uint8_t)g(); } crypto::ed25519_pubkey(seed, pk); } };
+  struct Node { uint8_t s[32], seed[32], pk[32]; secure::StaticIdentity id; Node(std::mt19937_64& g) { for (int i = 0; i < 32; i++) { s[i] = (uint8_t)g(); seed[i] = (uint8_t)g(); } crypto::ed25519_pubkey(seed, pk); id = secure::StaticIdentity(s, seed, pk); } };
   Node A(g), B(g), C(g);
   auto run = [&](Node& init, Node& resp, secure::Transport& ti, secure::Transport& tr, int tamper = 0, bool* ok = nullptr) {   // tamper: flip a bit in message 1, 2 or 3
-    secure::Handshake I(true, init.s, init.seed, init.pk), R(false, resp.s, resp.seed, resp.pk); bool good = true;
+    secure::Handshake I(true, init.id), R(false, resp.id); bool good = true;
     std::string m1 = I.write1(); if (tamper == 1) m1[5] ^= 1; good = good && R.read1(m1);
     std::string m2 = R.write2(); if (tamper == 2) m2[100] ^= 1; good = good && I.read2(m2);
     std::string m3 = good ? I.write3() : std::string(); if (tamper == 3 && !m3.empty()) m3[60] ^= 1; good = good && R.read3(m3);
@@ -88,10 +89,35 @@ int main(int argc, char** argv) {
     CHECK(tr.open((const uint8_t*)r2.data(), (const uint8_t*)r2.data() + 2, r2.size() - 2, out) && out == "two");
     std::string r3 = ti.seal((const uint8_t*)"three", 5); r3[4] ^= 1; CHECK(!tr.open((const uint8_t*)r3.data(), (const uint8_t*)r3.data() + 2, r3.size() - 2, out));   // a flipped bit
     std::string r4 = ti.seal((const uint8_t*)"four", 4); r4[1] ^= 1; CHECK(!tr.open((const uint8_t*)r4.data(), (const uint8_t*)r4.data() + 2, r4.size() - 2, out)); }   // a changed length
-  // who is who: a node cannot take another's identity. C answers as B would (its own static key, B's public identity key): the signature is not B's
-  { secure::Handshake I(true, A.s, A.seed, A.pk), R(false, C.s, C.seed, B.pk); std::string m1 = I.write1(); CHECK(R.read1(m1)); std::string m2 = R.write2(); CHECK(!I.read2(m2)); }
-  { secure::Handshake I(true, A.s, A.seed, A.pk), R(false, B.s, B.seed, B.pk); std::string m1 = I.write1(); R.read1(m1); std::string m2 = R.write2(); CHECK(I.read2(m2));   // and a message 3 from the wrong identity
-    secure::Handshake I2(true, A.s, C.seed, A.pk); (void)I2; std::string m3 = I.write3(); CHECK(R.read3(m3)); }
+  // who is who: a node cannot take another's identity. Three attempts to be B (the responder) towards A:
+  //  - C answers with its own static key and certificate but B's public identity key: the certificate is not B's
+  { secure::StaticIdentity fake(C.s, C.seed, B.pk); secure::Handshake I(true, A.id), R(false, fake); std::string m1 = I.write1(); CHECK(R.read1(m1)); std::string m2 = R.write2(); CHECK(!I.read2(m2)); }
+  //  - C replays B's whole public identity (B's static public key, B's identity key, B's certificate) but does not hold B's static PRIVATE key: the certificate verifies, the Diffie-Hellman cannot match
+  { secure::StaticIdentity stolen = B.id; memcpy(stolen.xs, C.s, 32); secure::Handshake I(true, A.id), R(false, stolen); std::string m1 = I.write1(); CHECK(R.read1(m1)); std::string m2 = R.write2(); CHECK(!I.read2(m2)); }
+  //  - C uses B's identity key and certificate with a static key of its own: the certificate is for another key
+  { secure::StaticIdentity mixed = secure::StaticIdentity(C.s, C.seed, C.pk); memcpy(mixed.pk, B.pk, 32); memcpy(mixed.cert, B.id.cert, 64); secure::Handshake I(true, A.id), R(false, mixed); std::string m1 = I.write1(); CHECK(R.read1(m1)); std::string m2 = R.write2(); CHECK(!I.read2(m2)); }
+  // and towards B as the initiator, the same two ways
+  { secure::StaticIdentity stolen = A.id; memcpy(stolen.xs, C.s, 32); secure::Handshake I(true, stolen), R(false, B.id); std::string m1 = I.write1(); R.read1(m1); std::string m2 = R.write2(); CHECK(I.read2(m2)); std::string m3 = I.write3(); CHECK(!R.read3(m3)); }
+  { secure::StaticIdentity fake(C.s, C.seed, A.pk); secure::Handshake I(true, fake), R(false, B.id); std::string m1 = I.write1(); R.read1(m1); std::string m2 = R.write2(); CHECK(I.read2(m2)); std::string m3 = I.write3(); CHECK(!R.read3(m3)); }
+  // a certificate verified once is remembered (the same bytes again need no signature check), and a forged one never becomes valid
+  { secure::StaticIdentity fake(C.s, C.seed, B.pk); CHECK(!secure::cert_ok(fake.pk, fake.xpub, fake.cert)); CHECK(!secure::cert_ok(fake.pk, fake.xpub, fake.cert)); CHECK(secure::cert_ok(B.id.pk, B.id.xpub, B.id.cert)); CHECK(secure::cert_ok(B.id.pk, B.id.xpub, B.id.cert)); }
+  // ---- the fast X25519 is the same function as the compact one: random inputs, and the edges (zero, one, near p, the top bit, points of small order, scalars of ones and zeros)
+  { std::mt19937_64 gg(99); auto r32 = [&](uint8_t* p) { for (int i = 0; i < 32; i++) p[i] = (uint8_t)gg(); };
+    int bad = 0, tested = 0; uint8_t k[32], u[32], o1[32], o2[32];
+    for (int i = 0; i < 1500; i++) { r32(k); r32(u); secure::x25519(o1, k, u); secure::x25519_ref(o2, k, u); tested++; if (memcmp(o1, o2, 32) != 0) bad++; }
+    std::vector<std::string> edge = {"0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000", "0900000000000000000000000000000000000000000000000000000000000000",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "0900000000000000000000000000000000000000000000000000000000000080", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"};
+    std::vector<std::string> sc = {std::string(64, '0'), std::string(64, 'f'), "01" + std::string(62, '0'), std::string(62, '0') + "80", std::string(62, '0') + "40"};
+    for (auto& e : edge) for (int j = 0; j < 8; j++) { auto uu = unhexv(e); if (j < (int)sc.size()) { auto kk = unhexv(sc[j]); secure::x25519(o1, kk.data(), uu.data()); secure::x25519_ref(o2, kk.data(), uu.data()); } else { r32(k); secure::x25519(o1, k, uu.data()); secure::x25519_ref(o2, k, uu.data()); } tested++; if (memcmp(o1, o2, 32) != 0) bad++; }
+    for (auto& e : sc) for (int j = 0; j < 4; j++) { auto kk = unhexv(e); r32(u); secure::x25519(o1, kk.data(), u); secure::x25519_ref(o2, kk.data(), u); tested++; if (memcmp(o1, o2, 32) != 0) bad++; }
+    CHECK(bad == 0); printf("fast X25519 against the compact one: %d inputs, %d differ\n", tested, bad); }
+  // ---- what a handshake costs now (both ends, in this process, a new connection's worth)
+  { const int N = 200; auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < N; i++) { secure::Transport a, b; run(A, B, a, b); }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / N; printf("handshake (both ends): %.3f ms; one X25519: ", ms);
+    uint8_t k[32], u[32] = {9}, o[32]; for (int i = 0; i < 32; i++) k[i] = (uint8_t)(i * 7 + 1); t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 200; i++) { secure::x25519(o, k, u); memcpy(u, o, 32); }
+    printf("%.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 200); }
   (void)rb;
   if (fails) { printf("%d of %d secure-channel checks FAILED\n", fails, checks); return 1; }
   printf("secure channel: %d checks passed (RFC 7748 and 8439 vectors, handshake, tampering, replay, impersonation)\n", checks); puts("all secure tests passed"); return 0;

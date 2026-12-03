@@ -88,6 +88,9 @@ class Sym:
         self.mix_hash(ct); return ct
 
 
+def cert(seed, xpub): return ed.sign(seed, b"swarmllm-id-v2" + xpub)   # the identity vouches for the X25519 static key (once per process, not per handshake)
+
+
 def noise_xx_full(i_s, i_e, i_seed, r_s, r_e, r_seed):
     name = b"Noise_XX_25519_ChaChaPoly_SHA512"; base = (9).to_bytes(32, "little"); pub = lambda k: x25519(k, base)
     S = Sym(name)   # one symmetric state is enough: after every message both sides hold the same h, ck and key, so the transcript can be computed once
@@ -95,9 +98,9 @@ def noise_xx_full(i_s, i_e, i_seed, r_s, r_e, r_seed):
     S.mix_hash(ie); m1 = ie + S.enc(b"")                                                    # -> e
     S.mix_hash(re_); S.mix_key(x25519(r_e, ie))                                             # <- e, ee
     cs = S.enc(rs); S.mix_key(x25519(r_s, ie))                                              # s, es
-    m2 = re_ + cs + S.enc(r_pk + ed.sign(r_seed, b"swarmllm-id-v1R" + S.h))                 # the identity signs h as it is BEFORE the payload is mixed in
+    m2 = re_ + cs + S.enc(r_pk + cert(r_seed, rs))                                          # the payload: the identity key and its certificate of the static key
     ci = S.enc(is_); S.mix_key(x25519(i_s, re_))                                            # -> s, se
-    m3 = ci + S.enc(i_pk + ed.sign(i_seed, b"swarmllm-id-v1I" + S.h))
+    m3 = ci + S.enc(i_pk + cert(i_seed, is_))
     k1, k2 = hkdf2(S.ck, b"")
     return m1, m2, m3, S.h, k1[:32], k2[:32]
 
@@ -108,6 +111,14 @@ def hx(b): return b.hex()
 def gen(seed):
     rnd = random.Random(seed); rb = lambda n: bytes(rnd.getrandbits(8) for _ in range(n)); out = []
     for _ in range(6): k, u = rb(32), rb(32); out.append("x25519 %s %s %s" % (hx(k), hx(u), hx(x25519(k, u))))
+    # the edges of the function: u that are zero, one, near p (not reduced), with the top bit set (ignored), of small order; scalars that are all zero / all one / with the bits the clamping sets or clears
+    special = [0, 1, 2, 9, P - 1, P, P + 1, P + 9, (1 << 255) - 1, (1 << 255) + 9, (1 << 256) - 1]
+    us = [v.to_bytes(32, "little") for v in special] + [bytes.fromhex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"), bytes.fromhex("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")]
+    scalars = [bytes(32), b"\xff" * 32, b"\x01" + bytes(31), bytes(31) + b"\x80", bytes(31) + b"\x40"]
+    for u in us:
+        for k in scalars[:2] + [rb(32)]: out.append("x25519 %s %s %s" % (hx(k), hx(u), hx(x25519(k, u))))
+    for k in scalars[2:]:
+        for u in [bytes([9]) + bytes(31), rb(32)]: out.append("x25519 %s %s %s" % (hx(k), hx(u), hx(x25519(k, u))))
     for _ in range(4): k, n, c = rb(32), rb(12), rnd.randrange(0, 1 << 20); out.append("chacha %s %d %s %s" % (hx(k), c, hx(n), hx(chacha_block(k, c, n))))
     for ln in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 1000]:
         k, m = rb(32), rb(ln); out.append("poly %s %s %s" % (hx(k), hx(m) or "-", hx(poly1305(k, m))))

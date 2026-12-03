@@ -277,6 +277,7 @@ class Worker {
   void node_identity() {   // a key pair of its own, made once and kept next to the ID
     const std::string p = o_.dir + "/node.key";
     if (!auth::load_key(p, node_key_)) { node_key_ = crypto::KeyPair::generate(); auth::save_key(p, node_key_); }
+    net::set_identity(node_key_);   // this node's connections to other machines are made with its own key: whoever is at the other end knows WHICH node this is
     if (const char* e = getenv("SWARMLLM_BENCH_GFLOPS")) bench_ = std::max(0.01, atof(e));   // (a test or an operator can fix it)
   }
   // How fast is one thread of this machine? Measured in the background once the node is up and listening (a node must not make the swarm wait for it: a node that has just
@@ -1203,7 +1204,7 @@ class Worker {
   }
 
   void handle(int fd) {
-    net::Conn c(fd); net::set_timeout(fd, 30000);
+    net::Conn c(fd); net::set_timeout(fd, 30000); if (!net::accept_secure(c)) return;   // (a caller from another machine must come through the secure channel)
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
     unsigned long req_term = 0; std::string req_lease;   // the leader term and the owner's lease the command carried (a chained training step passes both on to the next worker)
     if (!line.empty() && line[0] == '@') {   // a command from a master: "@<term> <command ...>". A deposed leader's commands are refused.

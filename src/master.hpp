@@ -190,7 +190,7 @@ class Master {
   }
 
   void handle_ctl(int fd) {
-    net::Conn c(fd); net::set_timeout(fd, 3000);
+    net::Conn c(fd); net::set_timeout(fd, 3000); if (!net::accept_secure(c)) return;   // (a node from another machine must come through the secure channel)
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
     std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk, numc; long bench10 = 10; int trn = 0, ao = 0;
     is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn >> ao >> numc;
@@ -204,6 +204,7 @@ class Master {
       net::send_msg(c, "ERR stale-leader " + std::to_string(wterm)); fflush(stdout); _exit(3);
     }
     { std::lock_guard<std::mutex> lk(mu_);
+      if (!c.peer.empty() && !pk.empty() && c.peer != pk) { net::send_msg(c, "ERR identity: the key this node reports (" + pk.substr(0, 16) + "...) is not the key of the secure channel it speaks through (" + c.peer.substr(0, 16) + "...)"); return; }   // (a HELLO over the secure channel can only come from the node that owns the key)
       auto ex = nodes.find(name);   // a name is an identity: refuse a second live node claiming it from a different address
       if (ex != nodes.end() && alive(ex->second) && (ex->second.host != host || ex->second.port != port)) {
         std::string who = ex->second.host + ":" + std::to_string(ex->second.port);

@@ -9,7 +9,9 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include "crypto.hpp"
 
@@ -23,7 +25,7 @@ inline void store32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t
 inline void store64(uint8_t* p, uint64_t v) { store32(p, (uint32_t)v); store32(p + 4, (uint32_t)(v >> 32)); }
 
 // ---- X25519 (RFC 7748, the Montgomery ladder on the field arithmetic of crypto.hpp) ----
-inline void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+inline void x25519_ref(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {   // the compact one (16 limbs of 16 bits, from crypto.hpp's field): slow, kept to check the fast one against
   using namespace crypto::detail;
   uint8_t z[32]; memcpy(z, scalar, 32); z[31] = (uint8_t)((z[31] & 127) | 64); z[0] &= 248;   // clamp
   static const gf k121665 = {0xDB41, 1};
@@ -40,6 +42,62 @@ inline void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t poin
     M(d, b, x); S(b, e); sel25519(a, b, r); sel25519(c, d, r);
   }
   gf zi; inv25519(zi, c); M(a, a, zi); pack25519(out, a);
+}
+// The fast one: field elements of 5 limbs of 51 bits, products in 128 bits (the layout of curve25519-donna-c64): about 20 times faster, the same function (tests/test_secure.cpp compares them on random and special inputs).
+namespace fe51 {
+typedef unsigned __int128 u128;
+struct fe { uint64_t v[5]; };
+constexpr uint64_t M51 = (1ULL << 51) - 1;
+inline void from_bytes(fe& h, const uint8_t s[32]) {   // 255 bits (the top bit of the 256 is ignored, RFC 7748)
+  h.v[0] = load64(s) & M51; h.v[1] = (load64(s + 6) >> 3) & M51; h.v[2] = (load64(s + 12) >> 6) & M51; h.v[3] = (load64(s + 19) >> 1) & M51; h.v[4] = (load64(s + 24) >> 12) & M51;
+}
+inline void carry(fe& h) { uint64_t c; c = h.v[0] >> 51; h.v[0] &= M51; h.v[1] += c; c = h.v[1] >> 51; h.v[1] &= M51; h.v[2] += c; c = h.v[2] >> 51; h.v[2] &= M51; h.v[3] += c; c = h.v[3] >> 51; h.v[3] &= M51; h.v[4] += c; c = h.v[4] >> 51; h.v[4] &= M51; h.v[0] += c * 19; }
+inline void to_bytes(uint8_t s[32], fe h) {   // the canonical value, in [0, p)
+  carry(h); carry(h);
+  uint64_t q = (h.v[0] + 19) >> 51; q = (h.v[1] + q) >> 51; q = (h.v[2] + q) >> 51; q = (h.v[3] + q) >> 51; q = (h.v[4] + q) >> 51;   // q = 1 if h >= p
+  h.v[0] += 19 * q; uint64_t c = h.v[0] >> 51; h.v[0] &= M51; h.v[1] += c; c = h.v[1] >> 51; h.v[1] &= M51; h.v[2] += c; c = h.v[2] >> 51; h.v[2] &= M51; h.v[3] += c; c = h.v[3] >> 51; h.v[3] &= M51; h.v[4] += c; h.v[4] &= M51;
+  store64(s, h.v[0] | (h.v[1] << 51)); store64(s + 8, (h.v[1] >> 13) | (h.v[2] << 38)); store64(s + 16, (h.v[2] >> 26) | (h.v[3] << 25)); store64(s + 24, (h.v[3] >> 39) | (h.v[4] << 12));
+}
+inline void add(fe& r, const fe& a, const fe& b) { for (int i = 0; i < 5; i++) r.v[i] = a.v[i] + b.v[i]; }
+inline void sub(fe& r, const fe& a, const fe& b) { r.v[0] = a.v[0] + 0x1FFFFFFFFFFFB4ULL - b.v[0]; for (int i = 1; i < 5; i++) r.v[i] = a.v[i] + 0x1FFFFFFFFFFFFCULL - b.v[i]; }   // + 4p: no limb goes negative
+inline void mul(fe& r, const fe& a, const fe& b) {
+  const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3], a4 = a.v[4], b0 = b.v[0], b1 = b.v[1], b2 = b.v[2], b3 = b.v[3], b4 = b.v[4], b1_19 = 19 * b1, b2_19 = 19 * b2, b3_19 = 19 * b3, b4_19 = 19 * b4;
+  u128 t0 = (u128)a0 * b0 + (u128)a1 * b4_19 + (u128)a2 * b3_19 + (u128)a3 * b2_19 + (u128)a4 * b1_19;
+  u128 t1 = (u128)a0 * b1 + (u128)a1 * b0 + (u128)a2 * b4_19 + (u128)a3 * b3_19 + (u128)a4 * b2_19;
+  u128 t2 = (u128)a0 * b2 + (u128)a1 * b1 + (u128)a2 * b0 + (u128)a3 * b4_19 + (u128)a4 * b3_19;
+  u128 t3 = (u128)a0 * b3 + (u128)a1 * b2 + (u128)a2 * b1 + (u128)a3 * b0 + (u128)a4 * b4_19;
+  u128 t4 = (u128)a0 * b4 + (u128)a1 * b3 + (u128)a2 * b2 + (u128)a3 * b1 + (u128)a4 * b0;
+  uint64_t c = (uint64_t)(t0 >> 51); uint64_t r0 = (uint64_t)t0 & M51; t1 += c; c = (uint64_t)(t1 >> 51); const uint64_t r1 = (uint64_t)t1 & M51; t2 += c; c = (uint64_t)(t2 >> 51); const uint64_t r2 = (uint64_t)t2 & M51;
+  t3 += c; c = (uint64_t)(t3 >> 51); const uint64_t r3 = (uint64_t)t3 & M51; t4 += c; c = (uint64_t)(t4 >> 51); const uint64_t r4 = (uint64_t)t4 & M51;
+  r0 += c * 19; c = r0 >> 51; r0 &= M51; r.v[0] = r0; r.v[1] = r1 + c; r.v[2] = r2; r.v[3] = r3; r.v[4] = r4;
+}
+inline void sq(fe& r, const fe& a) { mul(r, a, a); }
+inline void mul_small(fe& r, const fe& a, uint64_t k) { uint64_t c = 0; for (int i = 0; i < 5; i++) { const u128 t = (u128)a.v[i] * k + c; r.v[i] = (uint64_t)t & M51; c = (uint64_t)(t >> 51); } r.v[0] += c * 19; c = r.v[0] >> 51; r.v[0] &= M51; r.v[1] += c; }
+inline void cswap(uint64_t swap, fe& a, fe& b) { const uint64_t m = 0 - swap; for (int i = 0; i < 5; i++) { const uint64_t t = m & (a.v[i] ^ b.v[i]); a.v[i] ^= t; b.v[i] ^= t; } }
+inline void invert(fe& out, const fe& z) {   // z^(p-2), the addition chain of ref10
+  fe t0, t1, t2, t3; sq(t0, z); sq(t1, t0); sq(t1, t1); mul(t1, z, t1); mul(t0, t0, t1); sq(t2, t0); mul(t1, t1, t2);
+  sq(t2, t1); for (int i = 1; i < 5; i++) sq(t2, t2); mul(t1, t2, t1);
+  sq(t2, t1); for (int i = 1; i < 10; i++) sq(t2, t2); mul(t2, t2, t1);
+  sq(t3, t2); for (int i = 1; i < 20; i++) sq(t3, t3); mul(t2, t3, t2);
+  sq(t2, t2); for (int i = 1; i < 10; i++) sq(t2, t2); mul(t1, t2, t1);
+  sq(t2, t1); for (int i = 1; i < 50; i++) sq(t2, t2); mul(t2, t2, t1);
+  sq(t3, t2); for (int i = 1; i < 100; i++) sq(t3, t3); mul(t2, t3, t2);
+  sq(t2, t2); for (int i = 1; i < 50; i++) sq(t2, t2); mul(t1, t2, t1);
+  sq(t1, t1); for (int i = 1; i < 5; i++) sq(t1, t1); mul(out, t1, t0);
+}
+}  // namespace fe51
+inline void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {   // RFC 7748, section 5
+  using namespace fe51;
+  uint8_t k[32]; memcpy(k, scalar, 32); k[0] &= 248; k[31] &= 127; k[31] |= 64;
+  fe x1, x2 = {{1, 0, 0, 0, 0}}, z2 = {{0, 0, 0, 0, 0}}, x3, z3 = {{1, 0, 0, 0, 0}}, A, AA, B, BB, E, C, D, DA, CB, t; from_bytes(x1, point); x3 = x1; uint64_t swap = 0;
+  for (int i = 254; i >= 0; i--) {
+    const uint64_t kt = (k[i >> 3] >> (i & 7)) & 1; swap ^= kt; cswap(swap, x2, x3); cswap(swap, z2, z3); swap = kt;
+    add(A, x2, z2); sq(AA, A); sub(B, x2, z2); sq(BB, B); sub(E, AA, BB);
+    add(C, x3, z3); sub(D, x3, z3); mul(DA, D, A); mul(CB, C, B);
+    add(t, DA, CB); sq(x3, t); sub(t, DA, CB); sq(t, t); mul(z3, x1, t);
+    mul(x2, AA, BB); mul_small(t, E, 121665); add(t, AA, t); mul(z2, E, t);
+  }
+  cswap(swap, x2, x3); cswap(swap, z2, z3); invert(t, z2); mul(x2, x2, t); to_bytes(out, x2);
 }
 inline void x25519_base(uint8_t out[32], const uint8_t scalar[32]) { uint8_t nine[32] = {9}; x25519(out, scalar, nine); }
 
@@ -124,6 +182,23 @@ inline void hkdf2(const uint8_t ck[64], const uint8_t* ikm, size_t n, uint8_t o1
 //   -> s, se          + a payload that proves the initiator's identity
 // `s` is a node's X25519 static key; the payloads carry the node's Ed25519 identity (its public key and a signature over the handshake hash h): the identity vouches for the static key, and the
 // signature covers both ephemeral keys, so it cannot be replayed in another handshake. After the handshake the two sides hold two keys, one for each direction.
+// What a node proves about itself: its X25519 static key (xs, xpub) is vouched for by its Ed25519 identity (seed, pk) with a CERTIFICATE - a signature over the static public key, made ONCE when the identity is
+// made. Whoever holds the static private key can do the Diffie-Hellman of the handshake, so the handshake proves that the other end is the owner of the certified static key; a peer's certificate is verified
+// once and remembered, so the signatures (a millisecond or two each) are off the path of a new connection.
+struct StaticIdentity {
+  uint8_t xs[32], xpub[32], seed[32], pk[32], cert[64];
+  StaticIdentity() { memset(xs, 0, 32); memset(xpub, 0, 32); memset(seed, 0, 32); memset(pk, 0, 32); memset(cert, 0, 64); }
+  StaticIdentity(const uint8_t xs_[32], const uint8_t seed_[32], const uint8_t pk_[32]) { memcpy(xs, xs_, 32); memcpy(seed, seed_, 32); memcpy(pk, pk_, 32); x25519_base(xpub, xs); const std::string m = cert_message(xpub); crypto::ed25519_sign(seed, pk, (const uint8_t*)m.data(), m.size(), cert); }
+  static std::string cert_message(const uint8_t xpub[32]) { return std::string("swarmllm-id-v2") + std::string((const char*)xpub, 32); }
+};
+inline bool cert_ok(const uint8_t pk[32], const uint8_t xpub[32], const uint8_t cert[64]) {
+  static std::mutex mu; static std::unordered_set<std::string> verified;
+  std::string key((const char*)pk, 32); key.append((const char*)xpub, 32); key.append((const char*)cert, 64);
+  { std::lock_guard<std::mutex> lk(mu); if (verified.count(key)) return true; }
+  const std::string m = StaticIdentity::cert_message(xpub); if (!crypto::ed25519_verify(pk, (const uint8_t*)m.data(), m.size(), cert)) return false;
+  std::lock_guard<std::mutex> lk(mu); if (verified.size() > 4096) verified.clear(); verified.insert(key); return true;
+}
+
 struct Symmetric {
   uint8_t ck[64], h[64], k[32]; bool has_k = false; uint64_t n = 0;
   void init(const std::string& name) {
@@ -161,9 +236,8 @@ struct Transport {
 
 class Handshake {
  public:
-  // s_priv: this node's X25519 static key. id_seed / id_pk: its Ed25519 identity. fixed_e: a fixed ephemeral key (tests only).
-  Handshake(bool initiator, const uint8_t s_priv[32], const uint8_t id_seed[32], const uint8_t id_pk[32], const uint8_t* fixed_e = nullptr) : init_(initiator) {
-    memcpy(s_, s_priv, 32); x25519_base(spub_, s_); memcpy(seed_, id_seed, 32); memcpy(idpk_, id_pk, 32);
+  // me: this node's static identity. fixed_e: a fixed ephemeral key (tests only).
+  Handshake(bool initiator, const StaticIdentity& me, const uint8_t* fixed_e = nullptr) : init_(initiator), me_(me) {
     if (fixed_e) memcpy(e_, fixed_e, 32); else crypto::random_bytes(e_, 32);
     x25519_base(epub_, e_); sym_.init("Noise_XX_25519_ChaChaPoly_SHA512");
   }
@@ -175,9 +249,9 @@ class Handshake {
   std::string write2() {
     sym_.mix_hash(epub_, 32); std::string m((const char*)epub_, 32);
     dh_mix(e_, re_);                                                                  // ee
-    auto cs = sym_.encrypt_and_hash(spub_, 32); m.append((const char*)cs.data(), cs.size());
-    dh_mix(s_, re_);                                                                  // es
-    const std::string pl = identity_payload('R'); auto cp = sym_.encrypt_and_hash((const uint8_t*)pl.data(), pl.size()); m.append((const char*)cp.data(), cp.size()); return m;
+    auto cs = sym_.encrypt_and_hash(me_.xpub, 32); m.append((const char*)cs.data(), cs.size());
+    dh_mix(me_.xs, re_);                                                              // es
+    const std::string pl = identity_payload(); auto cp = sym_.encrypt_and_hash((const uint8_t*)pl.data(), pl.size()); m.append((const char*)cp.data(), cp.size()); return m;
   }
   // initiator: reads <- e, ee, s, es + identity (the responder's identity is then in peer_pk())
   bool read2(const std::string& m) {
@@ -185,20 +259,20 @@ class Handshake {
     dh_mix(e_, re_);                                                                  // ee
     std::vector<uint8_t> rs; if (!sym_.decrypt_and_hash((const uint8_t*)m.data() + 32, 48, rs)) return false; memcpy(rs_, rs.data(), 32);
     dh_mix(e_, rs_);                                                                  // es (the initiator's ephemeral with the responder's static)
-    return read_identity((const uint8_t*)m.data() + 80, 112, 'R');
+    return read_identity((const uint8_t*)m.data() + 80, 112);
   }
   // initiator: -> s, se + identity
   std::string write3() {
-    std::string m; auto cs = sym_.encrypt_and_hash(spub_, 32); m.append((const char*)cs.data(), cs.size());
-    dh_mix(s_, re_);                                                                  // se
-    const std::string pl = identity_payload('I'); auto cp = sym_.encrypt_and_hash((const uint8_t*)pl.data(), pl.size()); m.append((const char*)cp.data(), cp.size()); return m;
+    std::string m; auto cs = sym_.encrypt_and_hash(me_.xpub, 32); m.append((const char*)cs.data(), cs.size());
+    dh_mix(me_.xs, re_);                                                              // se
+    const std::string pl = identity_payload(); auto cp = sym_.encrypt_and_hash((const uint8_t*)pl.data(), pl.size()); m.append((const char*)cp.data(), cp.size()); return m;
   }
   // responder: reads -> s, se + identity
   bool read3(const std::string& m) {
     if (m.size() != 48 + 96 + 16) return false;
     std::vector<uint8_t> rs; if (!sym_.decrypt_and_hash((const uint8_t*)m.data(), 48, rs)) return false; memcpy(rs_, rs.data(), 32);
     dh_mix(e_, rs_);                                                                  // se (the responder's ephemeral with the initiator's static)
-    return read_identity((const uint8_t*)m.data() + 48, 112, 'I');
+    return read_identity((const uint8_t*)m.data() + 48, 112);
   }
   const uint8_t* peer_pk() const { return peer_pk_; }          // the peer's Ed25519 identity, once the read that carries it succeeded
   Transport finish() {
@@ -206,17 +280,12 @@ class Handshake {
     memcpy(init_ ? t.send_key : t.recv_key, k1, 32); memcpy(init_ ? t.recv_key : t.send_key, k2, 32); return t;
   }
  private:
-  bool init_; uint8_t s_[32], spub_[32], e_[32], epub_[32], re_[32], rs_[32], seed_[32], idpk_[32], peer_pk_[32]; Symmetric sym_;
+  bool init_; const StaticIdentity& me_; uint8_t e_[32], epub_[32], re_[32], rs_[32], peer_pk_[32]; Symmetric sym_;
   void dh_mix(const uint8_t priv[32], const uint8_t pub[32]) { uint8_t o[32]; x25519(o, priv, pub); sym_.mix_key(o, 32); }
-  // the identity: Ed25519 public key + signature over  "swarmllm-id-v1" + role + h  (h: the handshake so far, which includes both ephemeral keys and, through them, this very session)
-  std::string identity_payload(char role) {
-    std::string msg = std::string("swarmllm-id-v1") + role; msg.append((const char*)sym_.h, 64); uint8_t sig[64]; crypto::ed25519_sign(seed_, idpk_, (const uint8_t*)msg.data(), msg.size(), sig);
-    std::string pl((const char*)idpk_, 32); pl.append((const char*)sig, 64); return pl;
-  }
-  bool read_identity(const uint8_t* ct, size_t len, char role) {   // ct: the payload as it came (96 bytes + 16 of tag); h is as it was when the sender signed it
-    std::string msg = std::string("swarmllm-id-v1") + role; msg.append((const char*)sym_.h, 64);
+  std::string identity_payload() const { std::string pl((const char*)me_.pk, 32); pl.append((const char*)me_.cert, 64); return pl; }   // the identity key and the certificate of the static key
+  bool read_identity(const uint8_t* ct, size_t len) {   // the payload as it came (96 bytes + 16 of tag): the peer's identity and its certificate for the static key it has just used
     std::vector<uint8_t> pl; if (!sym_.decrypt_and_hash(ct, len, pl) || pl.size() != 96) return false;
-    if (!crypto::ed25519_verify(pl.data(), (const uint8_t*)msg.data(), msg.size(), pl.data() + 32)) return false;
+    if (!cert_ok(pl.data(), rs_, pl.data() + 32)) return false;
     memcpy(peer_pk_, pl.data(), 32); return true;
   }
 };

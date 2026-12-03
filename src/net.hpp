@@ -18,7 +18,11 @@
 #include <random>
 #include <stdexcept>
 #include <atomic>
+#include <cstring>
+#include <memory>
 #include <string>
+#include "secure.hpp"
+
 
 namespace swarm::net {
 
@@ -73,12 +77,37 @@ inline std::string local_address_towards(const std::string& host, int port) {
 inline bool is_node_id(const std::string& id) { return id.size() == 32 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isxdigit(c); }); }
 inline std::string disp(const std::string& id) { return is_node_id(id) ? id.substr(0, 8) : id; }
 
+// ---- the secure channel on a connection (src/secure.hpp, docs/DESIGN.md "Over the internet") --------------------------------------------------------------------------------------------
+// A connection that has run the Noise XX handshake carries ENCRYPTED, authenticated records and knows who is at the other end (Conn::peer: the peer's Ed25519 identity key, hex). Everything above - recv_msg,
+// send_msg, rpc, every handler - is unchanged: Conn::fill and Conn::write do the records. Policy: a connection to or from a loopback address stays plain text (the same machine: nothing to protect on the
+// wire, and encryption would cost CPU for nothing); every other connection between nodes is secure, and a node refuses a plain-text caller that does not come from loopback.
+// SWARMLLM_SECURE=always makes loopback secure too (the tests do that); =never switches it off (nobody should).
+inline bool recv_fd(int fd, void* p, size_t n) { char* c = (char*)p; while (n) { ssize_t r = recv(fd, c, n, 0); if (r <= 0) return false; c += r; n -= (size_t)r; } return true; }
+inline bool send_fd(int fd, const char* p, size_t n) { while (n) { ssize_t r = send(fd, p, n, MSG_NOSIGNAL); if (r <= 0) return false; p += r; n -= (size_t)r; } return true; }
+using Identity = secure::StaticIdentity;   // the X25519 key of this process, certified by an Ed25519 identity (signed once, here: not on every connection)
+inline Identity& identity() {   // a process that has not been given a key (a command, a test) speaks with a fresh one of its own
+  static Identity id = [] { uint8_t xs[32]; crypto::random_bytes(xs, 32); crypto::KeyPair k = crypto::KeyPair::generate(); return Identity(xs, k.seed, k.pk); }();
+  return id;
+}
+inline void set_identity(const crypto::KeyPair& k) { Identity& i = identity(); i = Identity(i.xs, k.seed, k.pk); }   // a node speaks with its own key (call before the first connection)
+inline bool is_loopback(const std::string& host) { return host == "localhost" || host.rfind("127.", 0) == 0; }
+inline const char* secure_mode() { static const char* m = [] { const char* e = getenv("SWARMLLM_SECURE"); return e && *e ? e : "auto"; }(); return m; }
+inline bool want_secure(const std::string& host) { const std::string m = secure_mode(); return m == "always" || (m != "never" && !is_loopback(host)); }
+inline bool peer_is_loopback(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; return getpeername(fd, (sockaddr*)&a, &l) == 0 && a.sin_family == AF_INET && (ntohl(a.sin_addr.s_addr) >> 24) == 127; }
+inline std::atomic<unsigned long long> secure_conns{0}, plain_conns{0};   // connections this process has accepted / opened, by kind (for tests and diagnostics)
+
 struct Conn {  // owns the fd
-  int fd; std::string buf;
+  int fd; std::string buf; std::unique_ptr<secure::Transport> sec; std::string peer;   // sec: the keys, once a secure handshake has run on this connection; peer: the peer's identity key (hex) then
   explicit Conn(int f) : fd(f) { nodelay(f); }
   Conn(const Conn&) = delete;
   ~Conn() { if (fd >= 0) ::close(fd); }
-  bool fill() { char t[65536]; ssize_t n = recv(fd, t, sizeof t, 0); if (n <= 0) return false; buf.append(t, n); return true; }
+  bool fill() {
+    if (sec) {   // one record: [2 bytes length][ciphertext + tag]
+      uint8_t l2[2]; if (!recv_fd(fd, l2, 2)) return false; const size_t n = ((size_t)l2[0] << 8) | l2[1]; if (n < 16) return false;
+      std::string body(n, '\0'); if (!recv_fd(fd, &body[0], n)) return false; std::string pt; if (!sec->open(l2, (const uint8_t*)body.data(), n, pt)) return false; buf += pt; return true;
+    }
+    char t[65536]; ssize_t n = recv(fd, t, sizeof t, 0); if (n <= 0) return false; buf.append(t, n); return true;
+  }
   bool line(std::string& out) {
     size_t p;
     while ((p = buf.find('\n')) == std::string::npos) if (!fill() || buf.size() > (1 << 20)) return false;
@@ -86,10 +115,39 @@ struct Conn {  // owns the fd
   }
   bool exact(std::string& out, size_t n) { while (buf.size() < n) if (!fill()) return false; out = buf.substr(0, n); buf.erase(0, n); return true; }
   bool write(const std::string& s) {
+    if (sec) { for (size_t o = 0; o < s.size(); o += secure::Transport::kMaxPlain) { const std::string rec = sec->seal((const uint8_t*)s.data() + o, std::min(secure::Transport::kMaxPlain, s.size() - o)); if (!send_fd(fd, rec.data(), rec.size())) return false; } return true; }
     for (size_t o = 0; o < s.size();) { ssize_t n = send(fd, s.data() + o, s.size() - o, MSG_NOSIGNAL); if (n <= 0) return false; o += n; }
     return true;
   }
 };
+inline bool frame_send(int fd, const std::string& m, bool magic = false) { std::string f = magic ? "SWRMSEC1" : ""; f += (char)(m.size() >> 8); f += (char)(m.size() & 255); f += m; return send_fd(fd, f.data(), f.size()); }
+inline bool frame_recv(int fd, std::string& m) { uint8_t l[2]; if (!recv_fd(fd, l, 2)) return false; const size_t n = ((size_t)l[0] << 8) | l[1]; if (n > 1024) return false; m.assign(n, '\0'); return n == 0 || recv_fd(fd, &m[0], n); }
+// The caller of a connection runs the handshake first: "SWRMSEC1" + message 1, <- message 2, message 3 ->; then every byte is a record. false: no handshake (the peer is not a node, or not who it should be).
+inline bool secure_connect(Conn& c, const Identity* id = nullptr) {
+  const Identity& i = id ? *id : identity(); secure::Handshake H(true, i);
+  if (!frame_send(c.fd, H.write1(), true)) return false;
+  std::string m2; if (!frame_recv(c.fd, m2) || !H.read2(m2)) return false;
+  if (!frame_send(c.fd, H.write3())) return false;
+  c.sec = std::make_unique<secure::Transport>(H.finish()); c.peer = crypto::hex(H.peer_pk(), 32); secure_conns++; return true;
+}
+// The one that accepts looks at the first bytes: the magic means a secure handshake; anything else is plain text (a command line), which is allowed only if allow_plain (from this machine). 0: refused or failed, 1: plain text, 2: secure.
+inline int secure_accept(Conn& c, bool allow_plain, const Identity* id = nullptr) {
+  static const char magic[] = "SWRMSEC1"; char pk[8]; size_t have = 0;
+  for (int tries = 0; tries < 100; tries++) {   // peek until it is clear which it is (the receive timeout bounds a wait for the first byte)
+    const ssize_t r = recv(c.fd, pk, sizeof pk, MSG_PEEK); if (r <= 0) return 0; have = (size_t)r;
+    if (memcmp(pk, magic, have) != 0 || have == 8) break;   // not the beginning of the magic, or all of it
+    usleep(2000);                                           // a few bytes of it: the rest is on its way
+  }
+  if (have == 8 && memcmp(pk, magic, 8) == 0) {
+    char eat[8]; if (!recv_fd(c.fd, eat, 8)) return 0;
+    const Identity& i = id ? *id : identity(); secure::Handshake H(false, i); std::string m1, m3;
+    if (!frame_recv(c.fd, m1) || !H.read1(m1) || !frame_send(c.fd, H.write2()) || !frame_recv(c.fd, m3) || !H.read3(m3)) return 0;
+    c.sec = std::make_unique<secure::Transport>(H.finish()); c.peer = crypto::hex(H.peer_pk(), 32); secure_conns++; return 2;
+  }
+  if (!allow_plain) { c.write("ERR secure: this node talks only over the secure channel (SWRMSEC1) to anyone who is not on this machine\n"); return 0; }
+  plain_conns++; return 1;
+}
+inline bool accept_secure(Conn& c) { return secure_accept(c, peer_is_loopback(c.fd) && std::string(secure_mode()) != "always") != 0; }
 inline bool send_msg(Conn& c, const std::string& line, const std::string& payload = {}) {
   std::string m = line; if (!payload.empty()) m += " #" + std::to_string(payload.size());
   m += '\n'; m += payload;  // one write: header and payload in the same segment(s)
@@ -106,6 +164,7 @@ inline std::atomic<unsigned long long> rpc_tx{0}, rpc_rx{0};   // bytes this pro
 inline Reply rpc(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
   int fd = dial(host, port, connect_ms); if (fd < 0) return {false, "connect failed", ""};
   Conn c(fd); set_timeout(fd, io_ms);
+  if (want_secure(host)) { if (!secure_connect(c)) return {false, "secure handshake failed", ""}; } else plain_conns++;
   if (!send_msg(c, line, payload ? *payload : std::string())) return {false, "send failed", ""};
   rpc_tx += line.size() + (payload ? payload->size() : 0);
   Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed"; return r; }
