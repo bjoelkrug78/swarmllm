@@ -433,7 +433,7 @@ class Worker {
     os::kill_hard(child);
   }
   void install_stop_handler() {   // SIGTERM / SIGINT end a node cleanly: first the trainer it runs (with its final snapshot), then the node. One thread takes the signal (src/signals.hpp): no worker thread is interrupted.
-    sig::on_stop([this] { stop_trainer_for_shutdown(180); fflush(stdout); fflush(stderr); _exit(0); });
+    sig::on_stop([this] { stop_trainer_for_shutdown(180); os::flush_pending(); fflush(stdout); fflush(stderr); _exit(0); });
   }
   std::string node_assertion(const std::string& conn) { return auth::make_assertion(node_key_, o_.name, conn); }   // X-Swarm-Node value for a request from this machine
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
@@ -458,7 +458,11 @@ class Worker {
   size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static size_t rss_bytes() { return os::rss_bytes(); }
+#ifdef _WIN32
+  static void sync_drop(const std::string&) {}   // (Windows: the file is flushed in the background once it is in place: os::flush_later, see write_atomic)
+#else
   static void sync_drop(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; os::sync_data(fd); os::drop_file_cache(fd); ::close(fd); }  // the disk tier must not secretly live in the page cache
+#endif
   static std::string read_nocache(const std::string& p) {
     int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return {};
     std::string d(os::file_size(fd), '\0');
@@ -812,13 +816,13 @@ class Worker {
   void replace_file(const std::string& from, const std::string& to) { std::error_code ec; os::rename_with(from, to, ec, [&] { release_mappings_for(to); }); if (ec) throw fs::filesystem_error("rename", from, to, ec); }
   std::string write_atomic(const std::string& p, const std::string& data) {
     { std::ofstream f(p + ".tmp", std::ios::binary); f.write(data.data(), data.size()); if (!f) return "disk write failed"; }
-    sync_drop(p + ".tmp"); replace_file(p + ".tmp", p);
+    sync_drop(p + ".tmp"); replace_file(p + ".tmp", p); os::flush_later(p);
     if (p.rfind(o_.dir, 0) == 0) note_written(data.size());   // the RAM directory is not on disk
     return "";
   }
   std::string write_parts(const std::string& p, std::initializer_list<std::pair<const void*, size_t>> parts) {   // write_atomic for data that is not in one string (no copy is made to join it)
     size_t total = 0; { std::ofstream f(p + ".tmp", std::ios::binary); for (auto& [d, n] : parts) { f.write((const char*)d, (std::streamsize)n); total += n; } if (!f) return "disk write failed"; }
-    sync_drop(p + ".tmp"); replace_file(p + ".tmp", p);
+    sync_drop(p + ".tmp"); replace_file(p + ".tmp", p); os::flush_later(p);
     if (p.rfind(o_.dir, 0) == 0) note_written(total);   // the RAM directory is not on disk
     return "";
   }

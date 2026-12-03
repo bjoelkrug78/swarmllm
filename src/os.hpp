@@ -80,6 +80,18 @@ struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };   // (what g
 inline HeapInfo heap_info() { return {}; }
 inline void heap_trim() {}
 inline void limit_malloc_arenas() {}
+// Flushing files to the disk takes seconds on some Windows disks (FlushFileBuffers), and a request that flushes holds the worker's lock for that long. So on Windows a file that was written and renamed into place is
+// flushed a second later by a thread of its own (flush_later); on Linux the caller flushes before the rename, as it always did (a crash in between could leave a file of the right size and zeros in it).
+inline std::mutex& flush_mu() { static std::mutex m; return m; }
+inline std::set<std::string>& flush_set() { static std::set<std::string> s; return s; }
+inline void flush_pending() {
+  std::set<std::string> t; { std::lock_guard<std::mutex> lk(flush_mu()); t.swap(flush_set()); }
+  for (auto& f : t) { HANDLE h = CreateFileA(f.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers(h); CloseHandle(h); } }
+}
+inline void flush_later(const std::string& path) {
+  static const bool started = [] { std::thread([] { for (;;) { Sleep(1000); flush_pending(); } }).detach(); return true; }(); (void)started;
+  std::lock_guard<std::mutex> lk(flush_mu()); flush_set().insert(path);
+}
 inline void sync_range(uint8_t* p, size_t n, bool) { FlushViewOfFile(p, n); }
 inline void unmap(uint8_t* base, size_t, void* handle) { FlushViewOfFile(base, 0); UnmapViewOfFile(base); CloseHandle((HANDLE)handle); }
 inline void advise_willneed(uint8_t*, size_t) {}
@@ -166,6 +178,8 @@ inline HeapInfo heap_info() { return {}; }
 inline void heap_trim() {}
 inline void limit_malloc_arenas() {}
 #endif
+inline void flush_later(const std::string&) {}   // (Linux flushes before the rename, in the caller)
+inline void flush_pending() {}
 inline void sync_range(uint8_t* p, size_t n, bool wait) { msync(p, n, wait ? MS_SYNC : MS_ASYNC); }
 inline void unmap(uint8_t* base, size_t size, void*) { msync(base, size, MS_SYNC); munmap(base, size); }
 inline void advise_willneed(uint8_t* p, size_t n) { madvise(p, n, MADV_WILLNEED); }
