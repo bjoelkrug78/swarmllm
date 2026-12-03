@@ -8,3 +8,8 @@ DRIVE=$(pwd -W | cut -c1-1 | tr A-Z a-z); mkdir -p /$DRIVE/tmp   # (the tests wr
 for t in test_fmath test_basic test_model test_kernels test_growth test_crypto test_secure test_backup test_data test_budget test_bpe test_netsec; do
   echo "=== $t"; clang++ $FLAGS tests/$t.cpp -o out/$t.exe $LIBS 2>&1 | grep -E 'error|fatal' | head -6; [ -f out/$t.exe ] && ./out/$t.exe 2>&1 | tail -3
 done
+
+echo "=== the whole program: tools/main.cpp"
+clang++ $FLAGS tools/main.cpp -o out/swarmllm.exe $LIBS -static > out/main.log 2>&1; echo "main.cpp exit $?"
+grep -E "error|fatal" out/main.log | sed 's/^.*src\///' | head -40
+echo "errors: $(grep -c -E 'error|fatal' out/main.log)"

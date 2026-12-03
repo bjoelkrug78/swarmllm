@@ -25,8 +25,10 @@ jobs:
         run: |
           mkdir -p out; : > out/log.txt
           bash scripts/windows-ci.sh >> out/log.txt 2>&1; echo "exit $?" >> out/log.txt
-      - name: the log, as an annotation
+      - name: the results, as annotations
         if: always()
         run: |
-          msg=$(tail -c 6000 out/log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          msg=$(grep -E '^===|passed|FAIL|terminat|undefined|checks|class portable|^exit' out/log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=windows summary::${msg}"
+          msg=$(tail -c 5000 out/log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=windows log::${msg}"
