@@ -29,7 +29,9 @@ jobs:
       - name: the results, as annotations
         if: always()
         run: |
-          msg=$(grep -E '^===|passed|FAIL|terminat|undefined|checks|class portable|^exit| rc=|did not compile|main.cpp exit|^errors:|^>>' out/log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          msg=$(grep -E '^===|passed|FAIL|terminat|undefined|checks|class portable|^exit| rc=|did not compile|main.cpp exit|^errors:' out/log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=windows summary::${msg}"
+          msg=$(grep -E '^>>' out/log.txt | tr -d '\r' | cut -c1-230 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=windows smoke::${msg}"
           msg=$(cat out/test_errors.txt out/main_errors.txt 2>/dev/null | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=windows program::${msg}"
