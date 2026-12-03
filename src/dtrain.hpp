@@ -107,7 +107,7 @@ class DistTrainer {
           float gn = 0; const auto ts0 = std::chrono::steady_clock::now(); double loss = run_step(step, data, ntr, gn); cur = step; stall_s_ = 5;
           const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
           double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load());
+          report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load(), (long)o_.batch * T);
           pace(step_s);
           if (step % o_.log_every == 0 || step == (int)base + 1 || step == last) {
             printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, (double)lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs); fflush(stdout);
@@ -378,8 +378,8 @@ class DistTrainer {
     paced_s_ += wait;
   }
   double pace_checked_ = 0, reserve_ = 0.25, paced_s_ = 0; bool busy_ = false;
-  void report(int step, double loss, float gnorm, float lr, double tok_s, bool active) {   // progress for `ctl status` and the dashboard (best effort)
-    char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s);
+  void report(int step, double loss, float gnorm, float lr, double tok_s, bool active, long tokens_per_step = 0) {   // progress for `ctl status` and the dashboard (best effort)
+    char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f,\"tps\":%ld}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s, tokens_per_step);
     try { auth::admin_call(o_.master, "/admin/train", b); } catch (...) {}
   }
   // The calls that switch the leader's mode (and release it again) must not be lost: tried up to three times, half a second apart (a leader that is busy answers 503, or not at all, for a moment).

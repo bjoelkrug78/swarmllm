@@ -162,6 +162,10 @@ class Master {
   std::mutex trmu_; TrainInfo train_;
   // ---- tokens/s history (one sample per second, so the dashboard has a curve from its very first paint) ----
   std::mutex tpmu_; std::deque<double> tput_;
+  // Totals since the swarm was made (docs/DESIGN.md, "What the status shows"): tokens the trainer has used, tokens served. In the replicated state (the line `totals`), so a new leader goes on counting.
+  struct Totals { double trained = 0, served_prompt = 0, served_new = 0; long last_step = 0, requests = 0; };
+  std::mutex totmu_; Totals totals_; std::deque<std::pair<double, int>> served_hist_; std::atomic<bool> totals_dirty_{false}; double totals_saved_ = 0;   // served_hist_: (time, generated tokens) of the requests of the last five minutes
+  void totals_touch() { if (now() - totals_saved_ > 30) { totals_saved_ = now(); totals_dirty_ = true; } }   // (saved with the next pass of the leader, at most every 30 s)
   auth::NonceCache nonces_;
   // ---- identities and budgets (src/budget.hpp, docs/DESIGN.md "Fair use") ----
   std::map<std::string, std::string> trainers_;                 // node id -> public key of a node the owner has allowed to train (replicated state; see auth.hpp)
@@ -199,6 +203,7 @@ class Master {
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
       f << "budget2 " << policy_.line() << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& s : sources_) f << "dsource " << s << "\n";
       if (!upd_.empty()) f << upd_.line() << "\n";   // the release the owner put into the swarm (the package itself is the file update.pkg next to this one)
@@ -220,6 +225,7 @@ class Master {
       else if (k == "trainer") { std::string a, b; f >> a >> b; if (!a.empty() && b.size() == 64) trainers_[a] = b; }
       else if (k == "next_data") f >> next_data_;
       else if (k == "data") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) data_.push_back(d); }
+      else if (k == "totals") { long long a = 0, c = 0, d = 0; f >> a >> totals_.last_step >> c >> d >> totals_.requests; totals_.trained = (double)a; totals_.served_prompt = (double)c; totals_.served_new = (double)d; }
       else if (k == "update") { std::string rest; std::getline(f, rest); update::Manifest::parse_line("update" + rest, upd_); }
       else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
@@ -417,6 +423,7 @@ class Master {
       else { nodes[a.target].data[a.name] = a.size; log("DFETCH %s -> %s from %s", a.name.c_str(), net::disp(a.target).c_str(), net::disp(a.source).c_str()); }
     }
     std::lock_guard<std::mutex> lk(mu_); update_budget_locked(); if (now() - save_t_ > 120) { save_t_ = now(); dirty_ = true; }   // (the state is also saved every couple of minutes: it carries how long each node has been around)
+    if (totals_dirty_.exchange(false)) dirty_ = true;
     if (dirty_) { save(); dirty_ = false; }
   }
   // Once a second: who is there, what they contribute, what the swarm can serve - and from it every node's entitlement (src/budget.hpp). Caller holds mu_.
@@ -496,6 +503,8 @@ class Master {
     train_.active = j.get("active").b; if (!j.get("trainer").s.empty()) train_.trainer = j.get("trainer").s; train_.step = step; train_.steps = (int)j.get("steps").num(); train_.loss = j.get("loss").num(); train_.gnorm = j.get("gnorm").num();
     train_.lr = j.get("lr").num(); train_.tok_s = j.get("tok_s").num(); train_.updated = now();
     train_.hist.push_back(train_.loss); while (train_.hist.size() > 200) train_.hist.pop_front();
+    { const long tps = (long)j.get("tps").num(); std::lock_guard<std::mutex> lt(totmu_);   // tokens used: the steps since the last report x the tokens of a step (a report from an earlier step than the last: a run that starts again - counted from there)
+      if (tps > 0 && step > totals_.last_step) totals_.trained += (double)(step - totals_.last_step) * (double)tps; totals_.last_step = step; totals_touch(); }
   }
   void req_begin(uint64_t id, int prompt_tokens) { std::lock_guard<std::mutex> lk(rmu_); last_req_t_ = now(); ReqInfo r; r.id = id; r.start = now(); r.prompt_tokens = prompt_tokens; active_reqs_[id] = r; }
   void req_version(uint64_t id, long v) { std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return; if (it->second.version >= 0 && it->second.version != v) it->second.moves++; it->second.version = v; }
@@ -503,6 +512,7 @@ class Master {
   void req_end(uint64_t id, const std::string& err) {
     std::lock_guard<std::mutex> lk(rmu_); auto it = active_reqs_.find(id); if (it == active_reqs_.end()) return; last_req_t_ = now();
     ReqInfo r = it->second; r.end = now(); r.error = err; active_reqs_.erase(it); recent_reqs_.push_back(r); while (recent_reqs_.size() > 20) recent_reqs_.pop_front();
+    { std::lock_guard<std::mutex> lt(totmu_); totals_.served_prompt += r.prompt_tokens; totals_.served_new += r.new_tokens; totals_.requests++; served_hist_.push_back({r.end, r.new_tokens}); while (!served_hist_.empty() && r.end - served_hist_.front().first > 300) served_hist_.pop_front(); totals_touch(); }
   }
   // Every shard must exist, have a live copy at its latest version, and ALL shards must be at the
   // same version - otherwise layers of two different models would be mixed.
@@ -975,6 +985,9 @@ class Master {
       for (auto& kv : active_reqs_) ra.push(one(kv.second, false));
       for (auto& r : recent_reqs_) rr.push(one(r, true)); }
     reqs.set("active", ra).set("recent", rr).set("idle_s", last_req_t_ > 0 ? now() - last_req_t_ : 1e9);   // idle_s: seconds since a request last started or ended (the trainer paces itself by it)
+    Json tot = Json::object();   // totals and rates (the leader's own counts: they start with the swarm and survive a change of leader through the replicated state)
+    { std::lock_guard<std::mutex> lt(totmu_); double w60 = 0; long r60 = 0; const double tn = now(); for (auto& e : served_hist_) if (tn - e.first <= 60) { w60 += e.second; r60++; }
+      tot.set("trained_tokens", totals_.trained).set("served_prompt_tokens", totals_.served_prompt).set("served_new_tokens", totals_.served_new).set("requests", totals_.requests).set("serve_tok_s_60s", w60 / 60.0).set("requests_60s", r60); }
     Json tr = Json::object(); bool train_act = false;
     { std::lock_guard<std::mutex> lk2(trmu_); bool act = train_.active && now() - train_.updated < 60; train_act = act; Json h = Json::array(); for (double v : train_.hist) h.push(v);
       tr.set("active", act).set("trainer", train_.trainer.empty() ? trainer_id_ : train_.trainer).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
@@ -997,7 +1010,7 @@ class Master {
       Json seeds = Json::array(); { const auto names = shard_names(cfg); for (auto& [nm, n] : nodes) if (n.always_on) { size_t held = 0; for (auto& sn : names) if (n.shards.count(sn)) held++; seeds.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("alive", alive(n)).set("shards", held).set("of", names.size())); } }
       life.set("state", awake ? "awake" : "waking").set("training", tstate).set("train_intent", intent_on_).set("train_args", intent_args_).set("trainer_nodes", able).set("trainers_running", running).set("note", note).set("repairs_pending", repairs_pending_.load()).set("always_on", seeds); }
     Json out = Json::object();
-    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
