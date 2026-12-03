@@ -385,7 +385,7 @@ class DistTrainer {
   void set_maintenance(bool on) {
     try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/maintenance", on ? "{\"on\":true}" : "{\"on\":false}"));
       if (!r.get("ok").b) fprintf(stderr, "master: %s\n", r.get("message").s.c_str()); }
-    catch (std::exception& e) { fprintf(stderr, "maintenance %s failed: %s\n", on ? "on" : "off", e.what()); }
+    catch (std::exception& e) { fprintf(stderr, "maintenance %s failed: %s (socket error %d)\n", on ? "on" : "off", e.what(), sock::last_error()); }
   }
   // Training mode of the master: the model stays in service and is served at published versions. false = the master refused (or is an older one):
   // the caller falls back to maintenance mode.
@@ -394,7 +394,7 @@ class DistTrainer {
       if (!r.get("ok").b) { if (on && r.get("message").s.rfind("another trainer", 0) == 0) { refused_ = true; refusal_ = r.get("message").s; return false; }
         fprintf(stderr, "master: %s%s\n", r.get("message").s.c_str(), on ? " (the model is out of service during this run)" : ""); return false; }
       return true; }
-    catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s\n", e.what()); return false; }
+    catch (std::exception& e) { if (!on) fprintf(stderr, "training mode off failed: %s (socket error %d)\n", e.what(), sock::last_error()); return false; }
   }
   enum class Hold { None, Serving, Maintenance }; Hold hold_ = Hold::None;
   bool refused_ = false; std::string refusal_;   // the leader refused this run's claim: another trainer is training the model

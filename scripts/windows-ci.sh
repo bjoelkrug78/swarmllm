@@ -45,6 +45,8 @@ okg=0; okd=0; for i in $(seq 1 60); do [ "$($EXE ctl $API health 2>/dev/null)" =
 echo ">> 60 health calls each: through the node's gateway $okg answered, straight to the leader $okd answered"
 okp=0; code=""; for i in $(seq 1 30); do code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:7080/admin/train -d '{"on":false}'); [ "$code" != "000" ] && okp=$((okp+1)); done
 echo ">> 30 unsigned POSTs to the leader: $okp got an HTTP answer (the last: $code)"
+for i in $(seq 1 10); do $EXE ctl $API train off < /dev/null > out/bg$i.log 2>&1 & done; sleep 5
+echo ">> 10 signed requests from background processes with their output in files: $(cat out/bg*.log | grep -c 'no longer trains\|already') answered, $(cat out/bg*.log | grep -ci 'eof\|failed\|error') failed"
 okq=0; for i in $(seq 1 15); do out=$($EXE ctl $API train off 2>&1 | head -1); case "$out" in *eof*|"") ;; *) okq=$((okq+1));; esac; done
 echo ">> 15 signed requests (ctl train off) through the gateway: $okq answered (the last: $(echo "$out" | cut -c1-90))"
 mkdir -p out/corpus; head -c 150000 README.md > out/corpus/a.txt; head -c 80000 docs/DESIGN.md > out/corpus/b.txt
