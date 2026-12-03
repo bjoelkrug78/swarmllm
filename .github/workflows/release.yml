@@ -44,6 +44,27 @@ jobs:
         with:
           name: linux-x86_64
           path: dist/*.tar.gz*
+  windows-x86_64:
+    runs-on: windows-latest
+    continue-on-error: true   # (the first releases with a Windows package: a failure here does not stop the Linux release)
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            zip
+      - name: build (three builds in one swarmllm.exe), check the weights against Linux's, package
+        run: scripts/package-windows.sh "${GITHUB_REF_NAME}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*.zip*
   linux-arm64:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.try_arm64 }}
     runs-on: ubuntu-24.04-arm
@@ -71,8 +92,8 @@ jobs:
           name: macos-arm64
           path: dist/*.tar.gz*
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-x86_64]
+    needs: [linux-x86_64, windows-x86_64]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.linux-x86_64.result == 'success' }}   # (the Windows package is added when it was made)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
