@@ -33,5 +33,7 @@ jobs:
           echo "::error title=windows summary::${msg}"
           msg=$(grep -E '^>>' out/log.txt | tr -d '\r' | cut -c1-230 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=windows smoke::${msg}"
+          msg=$(head -70 out/diag.txt 2>/dev/null | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=windows diag::${msg}"
           msg=$(cat out/test_errors.txt out/main_errors.txt 2>/dev/null | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=windows program::${msg}"

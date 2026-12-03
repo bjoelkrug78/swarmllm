@@ -46,6 +46,9 @@ $EXE data add out/corpus --chunk 8K > out/dataadd.log 2>&1; echo ">> data add rc
 $EXE ctl $API train on --batch 8 --lr 3e-3 --snapshot-every 20 > out/trainon.log 2>&1; echo ">> train on rc=$?"
 n=0; for i in $(seq 1 40); do sleep 2; st=$($EXE ctl $API status 2>/dev/null | grep '^TRAINING'); case "$st" in *"running: step"*) n=$(echo "$st" | sed 's/.*step \([0-9]*\).*/\1/'); [ "$n" -ge 60 ] && break;; esac; done
 echo ">> training: $st"; S1=$n
+{ echo "--- status:"; $EXE ctl $API status 2>&1 | grep -E '^(cluster|pipeline|LIFE|TRAINING|DATA)' | cut -c1-200
+  echo "--- trainer.log (first lines):"; head -16 out/t1/trainer.log 2>/dev/null | cut -c1-210
+  echo "--- t1.log (last lines):"; tail -8 out/t1.log | cut -c1-200; echo "--- t2.log (last lines):"; tail -8 out/t2.log | cut -c1-200; } > out/diag.txt 2>&1
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1; sleep 4
 node 1; sleep 6; node 2
 for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
