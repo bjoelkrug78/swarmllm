@@ -50,6 +50,7 @@
 #include "json.hpp"
 #include "signals.hpp"
 #include "net.hpp"
+#include "erasure.hpp"
 #include "bpe.hpp"
 #include "numerics.hpp"
 #include "ramtier.hpp"
@@ -1410,6 +1411,35 @@ class Worker {
       auto r = net::rpc(h, p, "DGET " + shard + " 0 " + std::to_string(size), nullptr, 2000, 120000);
       if (!r.ok || r.payload.size() != size) return reply("ERR fetch of " + shard + " from " + h + ":" + std::to_string(p) + " failed: " + r.line.substr(0, 80));
       const std::string err = store_data(shard, hash, r.payload); return err.empty() ? reply("OK") : reply("ERR " + err);
+    }
+    // Erasure coding of the corpus (src/erasure.hpp, docs/DESIGN.md "Surviving churn"). Blocks of a group are the chunks, zero-padded to the length L of the longest; the parity blocks have that length.
+    // The payload of both commands lists the blocks: "<index> <name> <size> <hash> <host:port,host:port,...>" per line (the holders that are alive).
+    auto fetch_block = [&](const std::string& name, size_t size, const std::string& holders, std::string& out) {   // a whole chunk: from this disk, else from a holder
+      if (read_data(name, 0, size, out)) return true;
+      std::istringstream hs(holders); std::string h;
+      while (std::getline(hs, h, ',')) { const size_t cp = h.rfind(':'); if (cp == std::string::npos) continue; auto r = net::rpc(h.substr(0, cp), atoi(h.c_str() + cp + 1), "DGET " + name + " 0 " + std::to_string(size), nullptr, 2000, 120000); if (r.ok && r.payload.size() == size) { out = r.payload; return true; } }
+      return false; };
+    if (cmd == "DENCODE") {   // DENCODE <K> <M> <L> <parity name 1> ... <parity name M>; payload: the K data blocks. The parity blocks are stored here; the reply lists them: "<name> <size> <hash>" per line.
+      int K = 0, M = 0; size_t L = 0; try { K = std::stoi(shard); } catch (...) {} is >> M >> L; std::vector<std::string> outn; std::string o; while (is >> o) outn.push_back(o);
+      if (K < 1 || M < 1 || K + M > 255 || L == 0 || L > (64u << 20) || (int)outn.size() != M) return reply("ERR bad request");
+      for (auto& n : outn) if (!data::valid_name(n)) return reply("ERR bad parity name");
+      std::vector<std::string> blocks((size_t)K); std::istringstream ps(payload); std::string ln; int got = 0;
+      while (std::getline(ps, ln) && got < K) { std::istringstream ls(ln); int idx; std::string name, hash, hold; size_t size; if (!(ls >> idx >> name >> size >> hash >> hold) || idx < 0 || idx >= K || !data::valid_name(name) || size == 0 || size > L) return reply("ERR bad block line");
+        std::string b; if (!fetch_block(name, size, hold, b)) return reply("ERR cannot fetch " + name); if (data::content_hash(b) != hash) return reply("ERR " + name + " does not match its hash"); b.resize(L, '\0'); blocks[(size_t)idx] = std::move(b); got++; }
+      if (got != K) return reply("ERR the payload lists " + std::to_string(got) + " blocks, not " + std::to_string(K));
+      std::vector<std::string> par; if (!erasure::encode(K, M, blocks, par)) return reply("ERR encode failed");
+      std::string out; for (int j = 0; j < M; j++) { const std::string hash = data::content_hash(par[(size_t)j]); const std::string err = store_data(outn[(size_t)j], hash, par[(size_t)j]); if (!err.empty()) return reply("ERR " + err); out += outn[(size_t)j] + " " + std::to_string(par[(size_t)j].size()) + " " + hash + "\n"; }
+      return reply("OK", out);
+    }
+    if (cmd == "DREBUILD") {   // DREBUILD <name> <index> <K> <M> <L> <size> <hash>; payload: the live blocks of the group. Fetches K of them, decodes, and stores the missing block here.
+      int idx = 0, K = 0, M = 0; size_t L = 0, size = 0; std::string hash; is >> idx >> K >> M >> L >> size >> hash;
+      if (!data::valid_name(shard) || K < 1 || M < 1 || K + M > 255 || idx < 0 || idx >= K + M || L == 0 || size == 0 || size > L || L > (64u << 20) || hash.size() != 32) return reply("ERR bad request");
+      std::vector<std::pair<int, std::string>> have; std::istringstream ps(payload); std::string ln;
+      while (std::getline(ps, ln) && (int)have.size() < K) { std::istringstream ls(ln); int bi; std::string name, bh, hold; size_t bs; if (!(ls >> bi >> name >> bs >> bh >> hold) || bi < 0 || bi >= K + M || bi == idx || !data::valid_name(name) || bs == 0 || bs > L) continue;
+        std::string b; if (!fetch_block(name, bs, hold, b) || data::content_hash(b) != bh) continue; b.resize(L, '\0'); have.push_back({bi, std::move(b)}); }
+      std::vector<std::string> data_blocks; if ((int)have.size() < K || !erasure::decode(K, M, have, data_blocks)) return reply("ERR fewer than " + std::to_string(K) + " readable blocks");
+      std::string block; if (idx < K) { block = data_blocks[(size_t)idx]; block.resize(size); } else { std::vector<std::string> par; if (!erasure::encode(K, M, data_blocks, par)) return reply("ERR encode failed"); block = par[(size_t)(idx - K)]; }
+      const std::string err = store_data(shard, hash, block); return err.empty() ? reply("OK rebuilt") : reply("ERR " + err);
     }
     if (cmd == "DDROP") { if (!data::valid_name(shard)) return reply("ERR bad data name"); std::error_code ec; fs::remove(data_file(shard), ec); return reply("OK"); }
     if (cmd == "FETCH") {

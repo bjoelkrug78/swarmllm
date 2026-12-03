@@ -274,6 +274,9 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
 static int cmd_data(const std::string& http) {
   const std::string what = A.size() > 1 ? A[1] : "list";
   if (what == "clear") { printf("%s\n", auth::admin_call(http, "/admin/data/clear", "{}").c_str()); return 0; }
+  if (what == "cool") {   // synczero data cool [--k 10] [--m 4]: chunks that are only copied become erasure groups (K data + M parity blocks, each stored once, any K of them give the data back)
+    const std::string body = "{\"k\":" + std::to_string((int)optd("--k", 10)) + ",\"m\":" + std::to_string((int)optd("--m", 4)) + "}"; Json j = Json::parse(auth::admin_call(http, "/admin/data/cool", body));
+    printf("%s\n", j.get("message").s.c_str()); return j.get("ok").b ? 0 : 1; }
   if (what == "list") {
     Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data");
     if (d.is_null() || d.get("shards").num() == 0) { printf("the swarm holds no corpus (synczero data add FILE)\n"); return 0; }
@@ -515,6 +518,9 @@ static void print_cluster(const Json& s) {
       const int rep = (int)s.get("replication").num(2), mn = (int)d.get("copies_min").num(); const long under = (long)d.get("under_replicated").num(), lost = (long)d.get("lost").num(), orph = (long)d.get("orphans").num();
       printf("DATA    corpus in the swarm: %s in %ld chunks | every chunk on at least %d node(s) (replication %d)%s%s%s\n", hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), mn, rep,
              under ? (" | " + std::to_string(under) + " being copied").c_str() : "", lost ? (" | " + std::to_string(lost) + " LOST (no live copy)").c_str() : "", orph ? (" | " + std::to_string(orph) + " unlisted chunks, to be dropped").c_str() : ""); } }
+  { auto& d = s.get("data"); if (!d.is_null() && d.get("erasure_groups").num() > 0) {   // chunks stored as erasure groups
+      const double corpus = std::max(1.0, d.get("bytes").num()), stored = d.get("stored_bytes").num(); const int k = (int)d.get("erasure_k").num(), m = (int)d.get("erasure_m").num(), rep = (int)s.get("replication").num(2); const long rb = (long)d.get("rebuilding").num();
+      printf("ERASURE %ld groups of %d data + %d parity blocks, each block stored once: any %d of the %d give the data back, %d nodes may be lost | the corpus takes %s on the disks = %.2fx its size (plain copies at replication %d: %dx)%s\n", (long)d.get("erasure_groups").num(), k, m, k, k + m, m, hs(stored).c_str(), stored / corpus, rep, rep, rb ? (" | " + std::to_string(rb) + " blocks being rebuilt").c_str() : ""); } }
   { const auto& md = s.get("model"); const auto& cf = s.get("config"); const auto& tt = s.get("totals"); const auto& tr = s.get("training"); const auto& nt = s.get("network");   // how big the network is, what it has done in total, how fast it works now
     auto big = [](double v) { char b[32]; if (v >= 1e9) snprintf(b, sizeof b, "%.2f B", v / 1e9); else if (v >= 1e6) snprintf(b, sizeof b, "%.2f M", v / 1e6); else if (v >= 1e3) snprintf(b, sizeof b, "%.1f K", v / 1e3); else snprintf(b, sizeof b, "%.0f", v); return std::string(b); };
     if (!md.is_null() && md.get("params").num() > 0) printf("MODEL   %s parameters (%d layers, d %d, ctx %d, vocab %d), %s per copy | %d of %d nodes alive, %d threads, disk quota %s\n", big(md.get("params").num()).c_str(), (int)md.get("layers").num(), (int)md.get("d_model").num(), (int)cf.get("ctx").num(), (int)cf.get("vocab").num(),
