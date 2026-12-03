@@ -91,7 +91,9 @@ inline void flush_pending() {
   for (auto& f : t) { HANDLE h = CreateFileA(f.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) { const DWORD t0 = GetTickCount(); FlushFileBuffers(h); CloseHandle(h); const DWORD ms = GetTickCount() - t0; if (ms > 300) fprintf(stderr, "[os] slow flush: %lu ms for %s\n", (unsigned long)ms, f.c_str()); } }
 }
+inline bool lazy_flush() { static const bool v = getenv("SWARMLLM_LAZY_FLUSH") != nullptr; return v; }   // opt-in: flush in the background instead of before the rename (for disks on which a flush takes seconds)
 inline void flush_later(const std::string& path) {
+  if (!lazy_flush()) return;
   static const bool started = [] { std::thread([] { for (;;) { Sleep(1000); flush_pending(); } }).detach(); return true; }(); (void)started;
   std::lock_guard<std::mutex> lk(flush_mu()); flush_set().insert(path);
 }

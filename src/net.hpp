@@ -19,10 +19,7 @@
 namespace swarm::net {
 
 inline void nodelay(int fd) { int one = 1; sock::setopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }  // small RPCs must not wait for delayed ACKs
-inline void set_timeout(int fd, int ms) {
-  timeval tv{ms / 1000, (ms % 1000) * 1000};
-  sock::setopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); sock::setopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-}
+inline void set_timeout(int fd, int ms) { sock::set_timeout_ms(fd, ms); }   // (seconds and microseconds on Linux, a number of milliseconds on Windows: sock.hpp)
 inline int dial(const std::string& host, int port, int timeout_ms) {
   addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
   if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return -1;

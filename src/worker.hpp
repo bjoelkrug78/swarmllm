@@ -469,11 +469,7 @@ class Worker {
   size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static size_t rss_bytes() { return os::rss_bytes(); }
-#ifdef _WIN32
-  static void sync_drop(const std::string&) {}   // (Windows: the file is flushed in the background once it is in place: os::flush_later, see write_atomic)
-#else
-  static void sync_drop(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; os::sync_data(fd); os::drop_file_cache(fd); ::close(fd); }  // the disk tier must not secretly live in the page cache
-#endif
+  static void sync_drop(const std::string& p) { if (os::lazy_flush()) return; int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; os::sync_data(fd); os::drop_file_cache(fd); ::close(fd); }  // the disk tier must not secretly live in the page cache (Windows: SWARMLLM_LAZY_FLUSH=1 flushes in the background instead, see os::flush_later)
   static std::string read_nocache(const std::string& p) {
     int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return {};
     std::string d(os::file_size(fd), '\0');
