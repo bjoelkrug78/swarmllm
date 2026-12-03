@@ -34,7 +34,6 @@ taskkill //F //IM swarmllm.exe > /dev/null 2>&1
 fi
 
 echo "=== two nodes: data, training, kill, wake"
-export SWARMLLM_SKIP_FSYNC=1   # experiment: no disk flushes
 EXE=./out/swarmllm.exe; export SWARMLLM_BEACON_PORT=47778; rm -rf out/t1 out/t2
 node() { $EXE node --dir out/t$1 --disk 1G --ram 256M --threads 2 "${@:2}" > out/t$1.log 2>&1 & }
 node 1 --new --d 64 --heads 4 --layers 3 --ctx 32 --ff 256 --replication 2; sleep 6; node 2
@@ -42,6 +41,8 @@ for i in $(seq 1 45); do sleep 2; [ -s out/t1/api.port ] && [ -s out/t2/api.port
 API=127.0.0.1:$(cat out/t1/api.port); export SWARMLLM_OWNER_KEY=out/t1/owner.key
 for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
 echo ">> two nodes: health $($EXE ctl $API health 2>&1 | head -1) after about $((i*2)) s"
+okg=0; okd=0; for i in $(seq 1 60); do [ "$($EXE ctl $API health 2>/dev/null)" = green ] && okg=$((okg+1)); [ "$($EXE ctl 127.0.0.1:7080 health 2>/dev/null)" = green ] && okd=$((okd+1)); done
+echo ">> 60 health calls each: through the node's gateway $okg answered, straight to the leader $okd answered"
 mkdir -p out/corpus; head -c 150000 README.md > out/corpus/a.txt; head -c 80000 docs/DESIGN.md > out/corpus/b.txt
 $EXE data add out/corpus --chunk 8K > out/dataadd.log 2>&1; echo ">> data add rc=$? $(tail -1 out/dataadd.log | cut -c1-110)"
 $EXE ctl $API train on --batch 8 --lr 3e-3 --snapshot-every 20 > out/trainon.log 2>&1; echo ">> train on rc=$?"
