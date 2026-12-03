@@ -53,8 +53,11 @@ OUT=$($T ctl $API1 status | grep '^ALWAYS-ON'); echo "$OUT" | grep -q "holds 5 o
 OUT=$($T ctl $API1 train on --no-grow --repair-every 5 --snapshot-every 20 2>&1) && ok "(options for this test: a model of one size, a repair window at most every 5 s, a snapshot every 20 steps)" || bad "ctl train on: $OUT"
 $T data add $D/corpus --chunk 8K > /dev/null 2>&1 || bad "data add"
 for i in $(seq 1 60); do r=$(status 1 | jget "'%d %d' % (d['data']['copies_min'], d['data']['under_replicated'])"); [ "$r" = "2 0" ] && break; sleep 1; done
+nchunks() { status 1 | jget "d['data']['shards']"; }; seedchunks() { ls $D/n1/data 2>/dev/null | grep -c '\.dat$'; }
+for i in $(seq 1 60); do [ "$(seedchunks)" = "$(nchunks)" ] && break; sleep 1; done   # (the seed's copy of every chunk of the corpus is made first, the surplus copy elsewhere dropped after)
 wait_for 90 eq auto life 1 training && wait_for 90 ge 60 step 1 && ok "the swarm trains by itself: step $(step 1)" || bad "no training: $(life 1 training) / $(life 1 note)"
 [ "$(nshards 1)" = 5 ] && ok "and the seed still holds everything" || bad "the seed holds $(nshards 1) shards"
+[ "$(seedchunks)" = "$(nchunks)" ] && [ "$(nchunks)" -gt 5 ] && ok "and every one of the corpus' $(nchunks) chunks: the seed can go on training alone" || bad "the seed holds $(seedchunks) of $(nchunks) chunks of the corpus"
 
 echo; echo "== 2) a node dies in the middle of training and a new one joins: a repair window heals the swarm"
 kill -9 ${NP[3]} 2>/dev/null; wait ${NP[3]} 2>/dev/null; echo "  node 3 killed at step $(step 1)"

@@ -309,13 +309,20 @@ class Master {
           std::vector<Node*> have; for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.data.find(d.name); if (it != n.data.end() && it->second == d.size) have.push_back(&n); }
           ds.min_copies = std::min(ds.min_copies, (int)have.size());
           if (have.empty()) { ds.lost++; continue; }   // lost, or waiting for a node to return
-          if ((int)have.size() < R) {
+          // An always-on node keeps a copy of EVERY chunk, as it keeps every shard of the model (above): the seed can then go on TRAINING alone when it wakes the swarm, not only answer.
+          int ao_have = 0; for (Node* n : have) if (n->always_on) ao_have++;
+          Node* ao_t = nullptr;
+          if (A && ao_have < A) for (auto& [nm, n] : nodes) { if (!alive(n) || !n.always_on || n.data.count(d.name)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)d.size) continue; if (!ao_t || free_frac(n) > free_frac(*ao_t)) ao_t = &n; }
+          if (ao_t) {   // the seed gets its copy first (the copy that is then one too many is dropped from another node, in a later round)
+            if ((int)have.size() < R) ds.under++;
+            if (dacts.size() < 64) { dacts.push_back({"DFETCH", d.name, ao_t->name, have[0]->name, d.size, d.hash}); ao_t->pending += d.size; planned[ao_t->name]++; }
+          } else if ((int)have.size() < R) {
             ds.under++; Node* best = nullptr; double bs = -1e9;
             for (auto& [nm, n] : nodes) { if (!alive(n) || n.data.count(d.name)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)d.size) continue; const double score = free_frac(n) - 0.001 * planned[nm]; if (score > bs) { bs = score; best = &n; } }
             if (best && dacts.size() < 64) { dacts.push_back({"DFETCH", d.name, best->name, have[0]->name, d.size, d.hash}); best->pending += d.size; planned[best->name]++; }
           } else if ((int)have.size() > R && dacts.size() < 64) {
-            Node* w = *std::min_element(have.begin(), have.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
-            dacts.push_back({"DDROP", d.name, w->name, "", 0, ""});
+            std::vector<Node*> cand; for (Node* n : have) if (!(n->always_on && ao_have <= A)) cand.push_back(n);   // (never the only always-on copy)
+            if (!cand.empty()) { Node* w = *std::min_element(cand.begin(), cand.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); }); dacts.push_back({"DDROP", d.name, w->name, "", 0, ""}); }
           }
         }
         // chunks that are not in the manifest (an ingest that never finished, a corpus that was cleared): the space is freed after a grace period
