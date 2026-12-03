@@ -88,7 +88,8 @@ inline std::mutex& flush_mu() { static std::mutex m; return m; }
 inline std::set<std::string>& flush_set() { static std::set<std::string> s; return s; }
 inline void flush_pending() {
   std::set<std::string> t; { std::lock_guard<std::mutex> lk(flush_mu()); t.swap(flush_set()); }
-  for (auto& f : t) { HANDLE h = CreateFileA(f.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers(h); CloseHandle(h); } }
+  for (auto& f : t) { HANDLE h = CreateFileA(f.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { const DWORD t0 = GetTickCount(); FlushFileBuffers(h); CloseHandle(h); const DWORD ms = GetTickCount() - t0; if (ms > 300) fprintf(stderr, "[os] slow flush: %lu ms for %s\n", (unsigned long)ms, f.c_str()); } }
 }
 inline void flush_later(const std::string& path) {
   static const bool started = [] { std::thread([] { for (;;) { Sleep(1000); flush_pending(); } }).detach(); return true; }(); (void)started;
@@ -234,8 +235,9 @@ inline void kill_hard(long pid) { kill((pid_t)pid, SIGKILL); }
 template <class F>
 inline void rename_with(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec, F release) {
 #ifdef _WIN32
+  const DWORD t0 = GetTickCount();
   for (int i = 0; i < 400; i++) {
-    release(); ec.clear(); if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+    release(); ec.clear(); if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) { const DWORD ms = GetTickCount() - t0; if (ms > 300 || i > 0) fprintf(stderr, "[os] slow rename: %lu ms, %d tries, %s\n", (unsigned long)ms, i + 1, to.string().c_str()); return; }
     const DWORD e = GetLastError(); ec = std::error_code((int)e, std::system_category());
     if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) return;
     Sleep(5);

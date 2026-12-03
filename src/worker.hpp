@@ -815,8 +815,12 @@ class Worker {
   void remove_file(const std::string& p) { std::error_code ec; for (int i = 0; i < 100; i++) { release_mappings_for(p); fs::remove(p, ec); if (!ec) return; std::this_thread::sleep_for(std::chrono::milliseconds(5)); } }   // (on Linux the first attempt always works)
   void replace_file(const std::string& from, const std::string& to) { std::error_code ec; os::rename_with(from, to, ec, [&] { release_mappings_for(to); }); if (ec) throw fs::filesystem_error("rename", from, to, ec); }
   std::string write_atomic(const std::string& p, const std::string& data) {
+    const auto wt0 = std::chrono::steady_clock::now();
     { std::ofstream f(p + ".tmp", std::ios::binary); f.write(data.data(), data.size()); if (!f) return "disk write failed"; }
     sync_drop(p + ".tmp"); replace_file(p + ".tmp", p); os::flush_later(p);
+#ifdef _WIN32
+    { const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wt0).count(); if (ms > 300) fprintf(stderr, "[worker] slow write_atomic: %ld ms, %zu bytes, %s\n", ms, data.size(), p.c_str()); }
+#endif
     if (p.rfind(o_.dir, 0) == 0) note_written(data.size());   // the RAM directory is not on disk
     return "";
   }
