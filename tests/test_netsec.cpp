@@ -16,11 +16,11 @@ struct Server {   // echoes every message back with "OK <line>" and the same pay
   int ls, port; std::atomic<bool> stop{false}; std::thread th; bool allow_plain; net::Identity id; std::atomic<int> accepted{0}, refused{0}, served{0};
   Server(bool plain, const net::Identity& i) : allow_plain(plain), id(i) {
     ls = net::listen_on("127.0.0.1", 0); port = net::bound_port(ls);
-    th = std::thread([this] { while (!stop) { pollfd p{ls, POLLIN, 0}; if (poll(&p, 1, 100) <= 0) continue; int fd = accept(ls, nullptr, nullptr); if (fd < 0) continue;
+    th = std::thread([this] { while (!stop) { pollfd p{}; p.fd = ls; p.events = POLLIN; if (sock::poll(&p, 1, 100) <= 0) continue; int fd = accept(ls, nullptr, nullptr); if (fd < 0) continue;
       std::thread([this, fd] { net::Conn c(fd); net::set_timeout(fd, 3000); const int m = net::secure_accept(c, allow_plain, &id); if (!m) { refused++; return; } accepted++;
         std::string line, payload; while (net::recv_msg(c, line, payload)) { if (!net::send_msg(c, std::string("OK ") + (m == 2 ? "secure " + c.peer.substr(0, 16) : "plain") + " " + line, payload)) break; served++; } }).detach(); } });
   }
-  ~Server() { stop = true; th.join(); ::close(ls); }
+  ~Server() { stop = true; th.join(); sock::close(ls); }
 };
 struct Answer { bool ok = false; std::string line, payload, peer; bool secure = false; };
 static Answer ask(int port, const std::string& line, const std::string& payload, bool secure, const net::Identity* id = nullptr) {
@@ -34,11 +34,11 @@ struct Mitm {
   int ls, port, target, dir; long flip_at; std::atomic<bool> stop{false}; std::thread th;
   Mitm(int tgt, int d, long at) : target(tgt), dir(d), flip_at(at) {
     ls = net::listen_on("127.0.0.1", 0); port = net::bound_port(ls);
-    th = std::thread([this] { while (!stop) { pollfd p{ls, POLLIN, 0}; if (poll(&p, 1, 100) <= 0) continue; int a = accept(ls, nullptr, nullptr); if (a < 0) continue; int b = net::dial("127.0.0.1", target, 2000); if (b < 0) { ::close(a); continue; }
-      auto pump = [this](int from, int to, bool flip) { char buf[4096]; long seen = 0; for (;;) { ssize_t n = recv(from, buf, sizeof buf, 0); if (n <= 0) break; if (flip && flip_at > 0 && seen <= flip_at && flip_at < seen + n) buf[flip_at - seen] ^= 0x01; seen += n; if (!net::send_fd(to, buf, (size_t)n)) break; } shutdown(to, SHUT_RDWR); shutdown(from, SHUT_RDWR); };
+    th = std::thread([this] { while (!stop) { pollfd p{}; p.fd = ls; p.events = POLLIN; if (sock::poll(&p, 1, 100) <= 0) continue; int a = accept(ls, nullptr, nullptr); if (a < 0) continue; int b = net::dial("127.0.0.1", target, 2000); if (b < 0) { sock::close(a); continue; }
+      auto pump = [this](int from, int to, bool flip) { char buf[4096]; long seen = 0; for (;;) { ssize_t n = sock::recv(from, buf, sizeof buf, 0); if (n <= 0) break; if (flip && flip_at > 0 && seen <= flip_at && flip_at < seen + n) buf[flip_at - seen] ^= 0x01; seen += n; if (!net::send_fd(to, buf, (size_t)n)) break; } shutdown(to, SHUT_RDWR); shutdown(from, SHUT_RDWR); };
       std::thread t1(pump, a, b, dir == 0), t2(pump, b, a, dir == 1); t1.detach(); t2.detach(); } });
   }
-  ~Mitm() { stop = true; th.join(); ::close(ls); }
+  ~Mitm() { stop = true; th.join(); sock::close(ls); }
 };
 
 int main() {
@@ -63,9 +63,9 @@ int main() {
   { Server s(true, B); Mitm m(s.port, 0, 0); Answer a = ask(m.port, "MESSAGE", std::string(300, 'x'), true, &A); CHECK(a.ok && a.payload.size() == 300); }   // the same without a flip: through the middle man it works
   // ---- malformed handshakes
   { Server s(true, B);
-    { int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); c.write("SWRM"); ::shutdown(fd, SHUT_WR); char b[16]; CHECK(recv(fd, b, sizeof b, 0) <= 0); }          // the beginning of the magic and nothing
-    { int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); std::string junk(64, 'z'); c.write("SWRMSEC1"); net::frame_send(fd, junk); char b[16]; CHECK(recv(fd, b, sizeof b, 0) <= 0); }   // the magic and garbage
-    { int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); c.write("SWRMSEC1"); std::string big(2, '\xff'); c.write(big); char b[16]; CHECK(recv(fd, b, sizeof b, 0) <= 0); }   // an absurd length
+    { int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); c.write("SWRM"); ::shutdown(fd, sock::kShutWr); char b[16]; CHECK(sock::recv(fd, b, sizeof b, 0) <= 0); }          // the beginning of the magic and nothing
+    { int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); std::string junk(64, 'z'); c.write("SWRMSEC1"); net::frame_send(fd, junk); char b[16]; CHECK(sock::recv(fd, b, sizeof b, 0) <= 0); }   // the magic and garbage
+    { int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); c.write("SWRMSEC1"); std::string big(2, '\xff'); c.write(big); char b[16]; CHECK(sock::recv(fd, b, sizeof b, 0) <= 0); }   // an absurd length
     Answer a = ask(s.port, "AFTER", "", true, &A); CHECK(a.ok); }                                                                                          // and the server still serves
   // ---- many at once
   { Server s(true, B); std::atomic<int> good{0}; std::vector<std::thread> th; for (int t = 0; t < 24; t++) th.emplace_back([&, t] { net::Identity me = make_id(100 + t); for (int k = 0; k < 15; k++) { Answer a = ask(s.port, "N " + std::to_string(t * 100 + k), std::string(1000 + k, 'a' + t % 26), t % 3 != 0, &me); if (a.ok && a.payload.size() == (size_t)1000 + k) good++; } });

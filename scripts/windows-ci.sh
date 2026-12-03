@@ -11,5 +11,5 @@ done
 
 echo "=== the whole program: tools/main.cpp"
 clang++ $FLAGS tools/main.cpp -o out/swarmllm.exe $LIBS -static > out/main.log 2>&1; echo "main.cpp exit $?"
-grep -E "error|fatal" out/main.log | sed 's/^.*src\///' | head -40
+grep -E "error|fatal" out/main.log | sed 's#^.*src/##' | cut -c1-175 | head -30 > out/main_errors.txt; cat out/main_errors.txt
 echo "errors: $(grep -c -E 'error|fatal' out/main.log)"
