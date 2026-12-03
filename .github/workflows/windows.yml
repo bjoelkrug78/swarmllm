@@ -28,8 +28,5 @@ jobs:
       - name: the log, as an annotation
         if: always()
         run: |
-          python3 - <<'PY' || true
-          import re
-          t = open("out/log.txt", errors="replace").read()[-5000:]
-          print("::error title=windows log::" + t.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
-          PY
+          msg=$(tail -c 6000 out/log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=windows log::${msg}"
