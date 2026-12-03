@@ -73,6 +73,7 @@ inline uint8_t* map_file(int fd, size_t size, bool writable, void** handle) {
   void* p = MapViewOfFile(m, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0); if (!p) { CloseHandle(m); return nullptr; } *handle = m; return (uint8_t*)p;
 }
 inline int sync_data(int fd) { return _commit(fd); }
+inline bool local_time(time_t t, struct tm* out) { return localtime_s(out, &t) == 0; }
 inline int hard_link(const std::string& from, const std::string& to) { std::error_code ec; std::filesystem::create_hard_link(from, to, ec); return ec ? -1 : 0; }
 struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };   // (what glibc's mallinfo says; nothing on other systems)
 inline HeapInfo heap_info() { return {}; }
@@ -151,6 +152,7 @@ inline uint8_t* map_file(int fd, size_t size, bool writable, void** handle) {
   (void)handle; void* p = mmap(nullptr, size, writable ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0); return p == MAP_FAILED ? nullptr : (uint8_t*)p;
 }
 inline int sync_data(int fd) { return fdatasync(fd); }
+inline bool local_time(time_t t, struct tm* out) { return localtime_r(&t, out) != nullptr; }
 inline int hard_link(const std::string& from, const std::string& to) { return ::link(from.c_str(), to.c_str()); }
 #ifdef __GLIBC__
 struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };

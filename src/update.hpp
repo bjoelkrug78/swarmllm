@@ -84,6 +84,8 @@ struct Manifest {
   bool matches(const std::string& package) const { return package.size() == size && crypto::sha512_hex(package) == sha512; }
 };
 
+inline std::vector<std::string>& saved_args() { static std::vector<std::string> a; return a; }   // argv of this process, to start the same command again
+inline void remember_args(int argc, char** argv) { saved_args().assign(argv, argv + argc); }
 #ifdef _WIN32
 // Self-update on Windows comes later (a running program cannot be replaced there; the folder swap is done by renaming, which Windows allows for a running executable).
 inline std::string install_root() { return ""; }
@@ -100,8 +102,6 @@ inline std::string install_root() {
   if (!fs::exists(dir / "START-HERE.txt", ec) || !fs::exists(dir / "swarmllm", ec)) return "";   // a build in a source tree, a copy of the binary: not a release install
   return dir.string();
 }
-inline std::vector<std::string>& saved_args() { static std::vector<std::string> a; return a; }   // argv of this process, to start the same command again
-inline void remember_args(int argc, char** argv) { saved_args().assign(argv, argv + argc); }
 
 inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr) {   // no shell: fork, exec, wait; true if it exited with 0. out: what it printed
   int pf[2] = {-1, -1}; if (out && pipe(pf) != 0) return false;

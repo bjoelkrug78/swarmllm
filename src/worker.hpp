@@ -745,7 +745,7 @@ class Worker {
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) {
       if (!e.is_regular_file() || e.path().extension() == ".ver") continue;
       if (!except.empty() && e.path().filename().string().rfind(except + ".", 0) == 0) continue;
-      struct stat sb{}; if (::stat(e.path().c_str(), &sb) == 0 && sb.st_nlink > 1 && !seen.insert({sb.st_dev, sb.st_ino}).second) continue;
+      struct stat sb{}; if (::stat(e.path().string().c_str(), &sb) == 0 && sb.st_nlink > 1 && !seen.insert({sb.st_dev, sb.st_ino}).second) continue;
       t += e.file_size();
     }
     std::error_code ec; for (auto& e : fs::directory_iterator(o_.dir + "/data", ec)) if (e.is_regular_file(ec)) t += e.file_size(ec);   // chunks of the corpus (data shards)
@@ -1312,7 +1312,7 @@ class Worker {
       if (rival && leader_port_ < cp) { fprintf(stderr, "[worker %s] node %s also leads term %lu: I keep the master role (smaller control port)\n", net::disp(o_.name).c_str(), net::disp(id).c_str(), t); return reply("OK ignored"); }
       leader_term_ = t; if (t > cur_term_) { cur_term_ = t; voted_for_.clear(); persist_election(); }
       leader_host_ = ch; leader_port_ = cp; leader_http_ = hh + ":" + std::to_string(hp); last_ok_ = now_s(); elect_wait_ = 0;
-      if (child_ > 0 && (child_term_ < t || rival)) { if (rival) fprintf(stderr, "[worker %s] node %s also leads term %lu and has the smaller control port: I end my master role and follow it\n", net::disp(o_.name).c_str(), net::disp(id).c_str(), t); kill(child_, SIGKILL); }   // somebody else leads now: end my own master role
+      if (child_ > 0 && (child_term_ < t || rival)) { if (rival) fprintf(stderr, "[worker %s] node %s also leads term %lu and has the smaller control port: I end my master role and follow it\n", net::disp(o_.name).c_str(), net::disp(id).c_str(), t); os::kill_hard(child_); }   // somebody else leads now: end my own master role
       return reply("OK");
     }
     if (cmd == "WHO") { std::lock_guard<std::mutex> lk(lmu_); return reply("OK " + std::to_string(leader_term_) + " " + leader_host_ + ":" + std::to_string(leader_port_) + " " + leader_http_ + " " + swarm_id_); }

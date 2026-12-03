@@ -112,7 +112,7 @@ static int cmd_backup() {
     const bool hashes = has_flag("--verify"); backup::Check c = backup::check(vd, hashes, [](const std::string& s) { printf("  %s\n", s.c_str()); });
     if (c.id.empty()) { for (auto& p : c.problems) fprintf(stderr, "  %s\n", p.c_str()); return 1; }
     std::istringstream cs(c.h.config); Config cf; cs >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff;
-    char when[40] = ""; time_t t = (time_t)c.h.created; struct tm tmv; if (localtime_r(&t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+    char when[40] = ""; time_t t = (time_t)c.h.created; struct tm tmv; if (os::local_time(t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
     printf("backup %s of swarm %.8s, made %s: model d=%d, %d layers, %d heads, context %d, ff %d (%zu parameters), version %ld, optimizer step %ld%s%s\n", c.id.c_str(), c.h.swarm_id.c_str(), when, cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, count_params(cf), c.h.version, c.h.step,
            c.h.weights_only ? ", weights only" : ", with the Adam state", c.h.corpus ? ", with the corpus" : "");
     printf("  %d volume(s), %zu files, %s%s\n", c.volumes ? c.volumes : (int)vd.size(), c.items, hs((double)c.bytes).c_str(), c.complete ? " - COMPLETE" : "");
@@ -694,7 +694,7 @@ static bool read_conf(std::vector<std::string>& args, std::string& when) {
 }
 static bool write_conf(const std::vector<std::string>& args) {
   std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.swarmllm", ec); std::ofstream f(conf_path()); if (!f) return false;
-  char when[40] = ""; time_t t = time(nullptr); struct tm tmv; if (localtime_r(&t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+  char when[40] = ""; time_t t = time(nullptr); struct tm tmv; if (os::local_time(t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
   f << "# swarmllm: the settings of this machine's node (made by `swarmllm setup`; `swarmllm` alone starts it, `swarmllm setup` asks again). One argument per line.\n# made " << when << "\n";
   for (auto& a : args) f << a << "\n"; return (bool)f;
 }

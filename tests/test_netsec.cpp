@@ -35,7 +35,7 @@ struct Mitm {
   Mitm(int tgt, int d, long at) : target(tgt), dir(d), flip_at(at) {
     ls = net::listen_on("127.0.0.1", 0); port = net::bound_port(ls);
     th = std::thread([this] { while (!stop) { pollfd p{}; p.fd = ls; p.events = POLLIN; if (sock::poll(&p, 1, 100) <= 0) continue; int a = accept(ls, nullptr, nullptr); if (a < 0) continue; int b = net::dial("127.0.0.1", target, 2000); if (b < 0) { sock::close(a); continue; }
-      auto pump = [this](int from, int to, bool flip) { char buf[4096]; long seen = 0; for (;;) { ssize_t n = sock::recv(from, buf, sizeof buf, 0); if (n <= 0) break; if (flip && flip_at > 0 && seen <= flip_at && flip_at < seen + n) buf[flip_at - seen] ^= 0x01; seen += n; if (!net::send_fd(to, buf, (size_t)n)) break; } shutdown(to, SHUT_RDWR); shutdown(from, SHUT_RDWR); };
+      auto pump = [this](int from, int to, bool flip) { char buf[4096]; long seen = 0; for (;;) { ssize_t n = sock::recv(from, buf, sizeof buf, 0); if (n <= 0) break; if (flip && flip_at > 0 && seen <= flip_at && flip_at < seen + n) buf[flip_at - seen] ^= 0x01; seen += n; if (!net::send_fd(to, buf, (size_t)n)) break; } shutdown(to, sock::kShutRdWr); shutdown(from, sock::kShutRdWr); };
       std::thread t1(pump, a, b, dir == 0), t2(pump, b, a, dir == 1); t1.detach(); t2.detach(); } });
   }
   ~Mitm() { stop = true; th.join(); sock::close(ls); }
