@@ -87,6 +87,28 @@ struct Manifest {
   bool matches(const std::string& package) const { return package.size() == size && crypto::sha512_hex(package) == sha512; }
 };
 
+// ---- after an update: is the new program any good? --------------------------------------------------------------------------------------------------------------------------------------------------
+// apply_update writes a probation file next to the node's state (release, hash, how often the new program has started, and - on Windows - which files were swapped); the new program removes it once it
+// has been healthy for a while (it hears the leader's heartbeat replies). If it is not healthy in time, or it has been started three times without ever being healthy, the previous program is put
+// back, the hash goes to the node's list of bad releases (never tried again here) and the node starts again from the old program.
+using Moves = std::vector<std::pair<std::string, std::string>>;   // (new file, the file it replaced; "" if there was none): Windows swaps file by file
+struct Probation {
+  std::string version, sha; int starts = 0; Moves moves;
+  bool empty() const { return sha.empty(); }
+};
+inline Probation probation_load(const std::string& file) {
+  Probation p; std::ifstream f(file); std::string ln; if (!std::getline(f, ln)) return p;
+  std::istringstream is(ln); if (!(is >> p.version >> p.sha >> p.starts)) return Probation();
+  while (std::getline(f, ln)) if (ln.rfind("move ", 0) == 0) { const size_t t = ln.find('\t', 5); if (t != std::string::npos) p.moves.push_back({ln.substr(5, t - 5), ln.substr(t + 1)}); }
+  return p;
+}
+inline void probation_save(const std::string& file, const Probation& p) {
+  { std::ofstream f(file + ".tmp"); f << p.version << ' ' << p.sha << ' ' << p.starts << "\n"; for (auto& m : p.moves) f << "move " << m.first << '\t' << m.second << "\n"; }
+  std::error_code ec; os::rename(file + ".tmp", file, ec);
+}
+inline bool bad_has(const std::string& file, const std::string& sha) { std::ifstream f(file); std::string h; while (f >> h) if (h == sha) return true; return false; }
+inline void bad_add(const std::string& file, const std::string& sha) { if (!bad_has(file, sha)) std::ofstream(file, std::ios::app) << sha << "\n"; }
+
 inline std::vector<std::string>& saved_args() { static std::vector<std::string> a; return a; }   // argv of this process, to start the same command again
 inline void remember_args(int argc, char** argv) { saved_args().assign(argv, argv + argc); }
 #ifdef _WIN32
@@ -116,7 +138,7 @@ inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr
   WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
   if (out && code != 0) *out += "[exit code " + std::to_string(code) + "]"; return code == 0;
 }
-inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err) {
+inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err, Moves* moved = nullptr) {
   std::error_code ec; const std::string tmp = root + ".new";
   HANDLE lk = INVALID_HANDLE_VALUE; for (int i = 0; i < 600 && lk == INVALID_HANDLE_VALUE; i++) { lk = CreateFileA((root + ".update.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (lk == INVALID_HANDLE_VALUE) Sleep(100); }   // (another node of this machine may be installing: wait up to a minute)
   if (lk == INVALID_HANDLE_VALUE) { err = "cannot write next to " + root; return false; }
@@ -145,7 +167,23 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
     done.push_back({dest, old});
   }
   { std::ofstream f(root + "/.installed"); f << m.sha512 << "\n"; }
+  if (moved) for (auto& d : done) moved->push_back({d.dest.string(), d.old.string()});
   return true;
+}
+// Puts the files of the previous program back (the new ones get the name NAME.bad). false only if that was not possible; true also if the installed release is not `sha` any more (already done).
+inline bool rollback(const std::string& root, const std::string& sha, const Moves& moves, std::string& err) {
+  HANDLE lk = INVALID_HANDLE_VALUE; for (int i = 0; i < 600 && lk == INVALID_HANDLE_VALUE; i++) { lk = CreateFileA((root + ".update.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (lk == INVALID_HANDLE_VALUE) Sleep(100); }
+  if (lk == INVALID_HANDLE_VALUE) { err = "cannot lock " + root; return false; }
+  struct Unlock { HANDLE h; ~Unlock() { CloseHandle(h); } } unlock{lk};
+  { std::ifstream f(root + "/.installed"); std::string h; if (!(f >> h) || h != sha) return true; }
+  if (moves.empty()) { err = "the update did not record which files it replaced"; return false; }
+  std::error_code ec; bool any = false;
+  for (auto it = moves.rbegin(); it != moves.rend(); ++it) {
+    const fs::path dest(it->first), old(it->second), bad = fs::path(it->first + ".bad");
+    fs::remove(bad, ec); os::rename(dest, bad, ec); if (ec && fs::exists(dest)) { err = "cannot move " + dest.string() + " aside: " + ec.message(); return false; }
+    if (!old.empty()) { os::rename(old, dest, ec); if (ec) { err = "cannot put " + dest.string() + " back: " + ec.message(); return false; } any = true; }
+  }
+  fs::remove(root + "/.installed", ec); (void)any; return true;
 }
 inline void cleanup_old(const std::string& root) {   // the files an earlier update moved aside, as far as nothing runs from them any more
   std::error_code ec; for (auto& e : fs::recursive_directory_iterator(root, ec)) if (e.is_regular_file() && e.path().extension().string().rfind(".old", 0) == 0) { std::error_code r; fs::remove(e.path(), r); }
@@ -176,7 +214,7 @@ inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr
 
 // Unpacks the package next to `root`, checks the program in it, and swaps the folders. Several nodes of one machine may share a root: the one that gets the lock first does the work, the others
 // find the marker file and only start again. err: why not.
-inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err) {
+inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err, Moves* = nullptr) {
   std::error_code ec; const std::string tmp = root + ".new", old = root + ".old";
   const int lk = ::open((root + ".update.lock").c_str(), O_CREAT | O_RDWR, 0644); if (lk < 0) { err = "cannot write next to " + root; return false; }
   struct Unlock { int fd; ~Unlock() { flock(fd, LOCK_UN); ::close(fd); } } unlock{lk};
@@ -195,6 +233,19 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
   os::rename(root, old, ec); if (ec) { err = "cannot move " + root + " aside: " + ec.message(); fs::remove_all(tmp, ec); return false; }
   os::rename(top, root, ec); if (ec) { const std::string why = ec.message(); os::rename(old, root, ec); err = "cannot put the new program in place: " + why; fs::remove_all(tmp, ec); return false; }
   fs::remove_all(tmp, ec); return true;
+}
+
+// Puts the previous folder back (the new one becomes ROOT.bad). true also if the installed release is not `sha` any more (another node of this machine has rolled back already).
+inline bool rollback(const std::string& root, const std::string& sha, const Moves&, std::string& err) {
+  std::error_code ec; const std::string old = root + ".old", bad = root + ".bad";
+  const int lk = ::open((root + ".update.lock").c_str(), O_CREAT | O_RDWR, 0644); if (lk < 0) { err = "cannot write next to " + root; return false; }
+  struct Unlock { int fd; ~Unlock() { flock(fd, LOCK_UN); ::close(fd); } } unlock{lk};
+  for (int i = 0; i < 600 && flock(lk, LOCK_EX | LOCK_NB) != 0; i++) usleep(100000);
+  { std::ifstream f(root + "/.installed"); std::string h; if (!(f >> h) || h != sha) return true; }
+  if (!fs::exists(old, ec)) { err = "there is no previous program (" + old + ")"; return false; }
+  fs::remove_all(bad, ec); os::rename(root, bad, ec); if (ec) { err = "cannot move " + root + " aside: " + ec.message(); return false; }
+  os::rename(old, root, ec); if (ec) { const std::string why = ec.message(); os::rename(bad, root, ec); err = "cannot put the previous program back: " + why; return false; }
+  return true;
 }
 
 // Starts this command again from the program in `root`. Descriptors are closed first (the node's directory lock and sockets must not be inherited); the caller has stopped the children.

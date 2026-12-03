@@ -193,7 +193,9 @@ class Worker {
     leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
   }
   // ---- software updates (src/update.hpp, docs/DESIGN.md "Updates") -------------------------------------------------------------------------------------------------------------------------------
-  update::Manifest upd_; std::string upd_root_, loc_token_ = "-", adv_upd_ = "-", upd_bad_; std::atomic<bool> upd_staged_{false}, upd_go_{false}, upd_busy_{false}, upd_applying_{false}; double upd_try_ = 0, upd_bad_t_ = 0;
+  update::Manifest upd_; std::string upd_root_, loc_token_ = "-", adv_upd_ = "-", upd_bad_; std::atomic<bool> upd_rejected_{false}, upd_staged_{false}, upd_go_{false}, upd_busy_{false}, upd_applying_{false}; double upd_try_ = 0, upd_bad_t_ = 0, prob_t0_ = 0, hb_since_ = 0, prob_limit_ = 180; update::Probation prob_;   // prob_: set while the program that an update has just installed has to show that it works
+  std::string prob_file() const { return o_.dir + "/update/probation"; }
+  std::string bad_file() const { return o_.dir + "/update/bad"; }
   std::string stage_file(const update::Manifest& m) const { return o_.dir + "/update/" + m.sha512.substr(0, 32) + ".tar.gz"; }
   static std::string parse_location(const std::string& s) {   // "LAT,LON[,NAME]" -> "lat,lon,name" (one word; coordinates rounded to 0.1 degree), "-" for none
     if (s.empty()) return "-";
@@ -209,6 +211,39 @@ class Worker {
     if (upd_root_.empty()) { printf("[worker %s] this program is not a release install (no START-HERE.txt next to it): it does not update itself\n", net::disp(o_.name).c_str()); return; }
     std::error_code ec; fs::create_directories(o_.dir + "/update", ec); update::cleanup_old(upd_root_);
     printf("[worker %s] automatic updates: this is release %s in %s; a newer one that the owner puts into the swarm is installed by itself\n", net::disp(o_.name).c_str(), update::running_version().c_str(), upd_root_.c_str());
+    if (const char* pl = getenv("SWARMLLM_UPDATE_PROBATION_S")) prob_limit_ = std::max(5.0, atof(pl));
+    prob_ = update::probation_load(prob_file());
+    if (!prob_.empty()) {
+      if (prob_.version != update::running_version()) { fs::remove(prob_file(), ec); prob_ = update::Probation(); }   // (another program runs: the update was replaced or undone)
+      else {
+        prob_.starts++; update::probation_save(prob_file(), prob_); prob_t0_ = now_s();
+        printf("[worker %s] release %s was installed by an update (start %d): it has to hear the leader steadily (30 s, or half the limit) within %.0f s, otherwise the previous program is put back\n", net::disp(o_.name).c_str(), prob_.version.c_str(), prob_.starts, prob_limit_);
+        if (prob_.starts >= 3) rollback_now("it has started " + std::to_string(prob_.starts) + " times without ever being healthy", false);
+      }
+    }
+  }
+  void probation_tick() {   // after an update: healthy for 30 s -> keep it; not healthy in time -> back to the previous program
+    if (prob_.empty()) return; const double t = now_s(); double ok; { std::lock_guard<std::mutex> lk(lmu_); ok = last_ok_; }
+    if (t - ok < 5) { if (hb_since_ == 0) hb_since_ = t; } else hb_since_ = 0;
+    if (hb_since_ > 0 && t - hb_since_ >= std::min(30.0, prob_limit_ / 2) && !getenv("SWARMLLM_TEST_NEVER_HEALTHY")) {
+      std::error_code ec; fs::remove(prob_file(), ec); fprintf(stderr, "[worker %s] release %s works here (the leader has been heard steadily): kept\n", net::disp(o_.name).c_str(), prob_.version.c_str()); fflush(stderr); prob_ = update::Probation(); return; }
+    if (t - prob_t0_ > prob_limit_) rollback_now("it was not healthy within " + std::to_string((int)prob_limit_) + " s", true);
+  }
+  void rollback_now(const std::string& why, bool running) {   // put the previous program back, remember that this release is bad here, start again
+    if (upd_applying_.exchange(true)) return; const update::Probation p = prob_; std::error_code ec;
+    fprintf(stderr, "[worker %s] release %s does not work here (%s): putting the previous program back\n", net::disp(o_.name).c_str(), p.version.c_str(), why.c_str()); fflush(stderr);
+    std::string err; if (!update::rollback(upd_root_, p.sha, p.moves, err)) { fs::remove(prob_file(), ec); prob_ = update::Probation(); upd_applying_ = false; note_once("cannot put the previous program back: " + err + " (the node keeps running release " + p.version + ")"); return; }
+    update::bad_add(bad_file(), p.sha); fs::remove(prob_file(), ec); prob_ = update::Probation();
+    stop_and_restart("the previous program is back in " + upd_root_ + "; starting it", running);
+  }
+  void stop_and_restart(const std::string& msg, bool running) {   // end what this node runs (the trainer with its final snapshot, the leader role if it is here), then start again from the program in the install folder
+    if (running) {
+      stop_trainer_for_shutdown(180);
+      pid_t mc; { std::lock_guard<std::mutex> lk(lmu_); mc = child_; }
+      if (mc > 0) { os::stop(mc); for (int i = 0; i < 50; i++) { if (os::reap(mc)) break; usleep(100000); if (i == 49) { os::kill_hard(mc); for (int w = 0; w < 50 && !os::reap(mc); w++) usleep(100000); } } }
+    }
+    fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), msg.c_str()); fflush(stderr); fflush(stdout);
+    update::restart(upd_root_);
   }
   std::string pinned_owner(const std::string& seen) {   // the owner key this node trusts for updates: the first one it ever saw (a leader that presents another one cannot push code to it)
     const std::string f = o_.dir + "/owner.pin"; std::string p; { std::ifstream in(f); in >> p; }
@@ -218,8 +253,12 @@ class Worker {
   }
   void update_tick() {   // every second, after the heartbeat: is there a newer release, is it here, is it my turn?
     if (upd_root_.empty() || upd_applying_) return;
+    probation_tick(); if (upd_applying_) return;
     update::Manifest m; std::string owner, http; { std::lock_guard<std::mutex> lk(lmu_); m = upd_; owner = owner_pk_; http = leader_http_; }
-    if (m.empty() || !update::version_newer(m.version, update::running_version())) return;
+    if (m.empty()) { upd_rejected_ = false; return; }
+    upd_rejected_ = update::bad_has(bad_file(), m.sha512);   // (told to the leader with the heartbeat: a release that failed here is not rolled out further)
+    if (!update::version_newer(m.version, update::running_version())) return;
+    if (upd_rejected_) { note_once("release " + m.version + " was rolled back on this node earlier: not tried again"); return; }
     if (m.platform != update::platform_name()) { note_once("release " + m.version + " is for " + m.platform + ", this node is " + update::platform_name() + ": not installed"); return; }
     if (m.numerics != numerics_class()) { note_once("release " + m.version + " computes with another arithmetic (" + m.numerics + ", this node: " + numerics_class() + "): it is not installed by itself - the owner decides that"); return; }
     const double t = now_s(); if (m.sha512 == upd_bad_ && t - upd_bad_t_ < 600) return;
@@ -240,12 +279,9 @@ class Worker {
   void apply_update(const update::Manifest& m) {   // install, stop what this node runs (the trainer ends with its final snapshot, the leader role if it is here), start again from the new program
     if (upd_applying_.exchange(true)) return;
     fprintf(stderr, "[worker %s] updating from %s to %s ...\n", net::disp(o_.name).c_str(), update::running_version().c_str(), m.version.c_str()); fflush(stderr);
-    std::string err; if (!update::install(stage_file(m), m, upd_root_, err)) { upd_bad_ = m.sha512; upd_bad_t_ = now_s(); upd_applying_ = false; note_once("the update to " + m.version + " failed (the installed program is untouched): " + err); return; }
-    stop_trainer_for_shutdown(180);
-    pid_t mc; { std::lock_guard<std::mutex> lk(lmu_); mc = child_; }
-    if (mc > 0) { os::stop(mc); for (int i = 0; i < 50; i++) { if (os::reap(mc)) break; usleep(100000); if (i == 49) { os::kill_hard(mc); for (int w = 0; w < 50 && !os::reap(mc); w++) usleep(100000); } } }
-    fprintf(stderr, "[worker %s] release %s installed in %s; starting it\n", net::disp(o_.name).c_str(), m.version.c_str(), upd_root_.c_str()); fflush(stderr); fflush(stdout);
-    update::restart(upd_root_);
+    std::string err; update::Moves moves; if (!update::install(stage_file(m), m, upd_root_, err, &moves)) { upd_bad_ = m.sha512; upd_bad_t_ = now_s(); upd_applying_ = false; note_once("the update to " + m.version + " failed (the installed program is untouched): " + err); return; }
+    { update::Probation p; p.version = m.version; p.sha = m.sha512; p.starts = 0; p.moves = moves; update::probation_save(prob_file(), p); }   // (the new program must show that it works: see probation_tick)
+    stop_and_restart("release " + m.version + " installed in " + upd_root_ + "; starting it", true);
   }
 
   void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
@@ -1010,7 +1046,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la0 * 100) << ' ' << (size_t)(sec ? 0 : sp.available) << ' ' << (size_t)(sec ? 0 : sp.capacity) << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_staged_.load() ? 1 : 0) << ' ' << loc_token_;   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : upd_staged_.load() ? 1 : 0) << ' ' << loc_token_;   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) { on_leader_reply(r); sync_tokenizer(); }
     static double last_warn = 0; double t = now_s();
