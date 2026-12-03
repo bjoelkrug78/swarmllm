@@ -811,7 +811,11 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   } else {
     printf("%s\n", found.empty() ? "No swarm announces itself on this network." : "");
     const std::string what = ask("[c] create a NEW swarm here (this computer becomes its first node), [a] give the ADDRESS of a swarm to join, [w] just wait for one to appear on the network", found.empty() ? "c" : "a");
-    if (what[0] == 'a' || what[0] == 'A') { const std::string ad = ask("Address of the swarm (HOST:PORT of its leader)", ""); if (ad.empty()) return {}; a.push_back("--master"); a.push_back(ad); }
+    if (what[0] == 'a' || what[0] == 'A') {
+      printf("A swarm on the INTERNET is joined through one of its nodes that everybody can reach (its owner gives you HOST:PORT; this computer needs no open port: it takes part through that node).\nA swarm on a network you can reach directly is joined with the address of its leader.\n");
+      const std::string ad = ask("Address of the swarm (HOST:PORT)", ""); if (ad.empty()) return {};
+      const bool inet = yes("Is that the address of a node on the internet (others reach this computer only through it)?", true);
+      a.push_back(inet ? "--join" : "--master"); a.push_back(ad); }
     else if (what[0] == 'c' || what[0] == 'C') {
       printf("\nThe model starts small and grows by itself as the swarm gets more room. Its shape (it can be left as it is):\n");
       const std::string d = ask("  width of the model (d)", "128"), layers = ask("  layers", "4"), heads = ask("  attention heads (must divide the width)", "4"), ctx = ask("  context length", "128"), rep = ask("  copies of every piece (replication)", "2");
@@ -930,7 +934,7 @@ int main(int argc, char** argv) {
           fprintf(stderr, "a leader (term %lu) is already running at %s: this swarm does not need another master here. Add this machine as a worker instead: synczero worker --master %s ...\n", seen, where.c_str(), where.c_str()); return 2; }
         if (term == 0) term = std::max(m.term(), seen) + 1;
       }
-      m.set_term(term); m.set_announce_file(opt("--announce", ""));
+      m.set_term(term); m.set_announce_file(opt("--announce", "")); m.set_advertise(opt("--advertise", ""));
       Server srv(be, name); std::thread([&] { srv.run(host, http); }).detach();
       for (int i = 0; i < 100 && srv.port() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
       m.set_info(host, srv.port());
@@ -954,7 +958,23 @@ int main(int argc, char** argv) {
       wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.synczero/worker"); wo.nice = (int)optd("--nice", 10);
-      wo.eligible = !nomaster; wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
+      wo.eligible = !nomaster; wo.relay = opt("--relay", ""); wo.no_inbound = has_flag("--no-inbound"); if (!wo.relay.empty()) wo.eligible = false;   // reached through a relay (src/relay.hpp): it dials out only and cannot lead
+      wo.ctl_port = (int)optd("--control-port", 0);
+      { const std::string jn = opt("--join", "");   // --join HOST:PORT: the address of any node of the swarm that this computer can reach (its worker port, e.g. a seed on the internet). It says who leads; this node then takes part THROUGH it (a relay), as a computer behind a home router must.
+        if (!jn.empty()) {
+          const size_t jc = jn.rfind(':'); if (jc == std::string::npos || atoi(jn.c_str() + jc + 1) <= 0) { fprintf(stderr, "--join: expected HOST:PORT (the worker port of a node of the swarm), got '%s'\n", jn.c_str()); return 2; }
+          if (!mh.empty() || has_flag("--new")) { fprintf(stderr, "--join joins the swarm of that node: do not combine it with --master or --new\n"); return 2; }
+          std::string leader, swarm; unsigned long term = 0;
+          for (int tries = 0; tries < 30 && leader.empty(); tries++) {
+            const net::Reply r = net::rpc(jn.substr(0, jc), atoi(jn.c_str() + jc + 1), "WHO", nullptr, 4000, 6000);
+            if (r.ok) { std::istringstream is(r.line); std::string ok, hp, http; is >> ok >> term >> hp >> http >> swarm; if (term > 0 && hp.find(':') != std::string::npos && hp.rfind("127.", 0) != 0) leader = hp; else if (term > 0 && hp.rfind("127.", 0) == 0) { fprintf(stderr, "--join: %s knows the leader only as %s (a loopback address): the node that leads must be started with --advertise <its public address>\n", jn.c_str(), hp.c_str()); return 1; } }
+            if (leader.empty()) { if (tries == 0) fprintf(stderr, "asking %s who leads the swarm ...\n", jn.c_str()); std::this_thread::sleep_for(std::chrono::seconds(2)); }
+          }
+          if (leader.empty()) { fprintf(stderr, "--join: %s does not answer, or does not know a leader yet\n", jn.c_str()); return 1; }
+          mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jn + " (a relay: it needs no open port)").c_str());
+          if (!has_flag("--direct")) { wo.relay = jn; wo.eligible = false; }
+        } }
+      wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
       // is none; a swarm that already announces itself makes it an error, because there is only one. Every other node only says what it offers and finds the swarm by

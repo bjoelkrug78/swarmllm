@@ -33,6 +33,8 @@ inline int start() { WSADATA w; return WSAStartup(MAKEWORD(2, 2), &w); }
 inline const int started = start();   // (an inline variable: once, before main, in every program that includes this)
 constexpr int kNoSignal = 0, kShutWr = SD_SEND, kShutRdWr = SD_BOTH;
 inline int close(int fd) { return closesocket((SOCKET)fd); }
+inline int shutdown_both(int fd) { return ::shutdown((SOCKET)fd, SD_BOTH); }
+inline int shutdown_send(int fd) { return ::shutdown((SOCKET)fd, SD_SEND); }
 inline long recv(int fd, void* b, size_t n, int fl) { return ::recv((SOCKET)fd, (char*)b, (int)(n > (1u << 30) ? (1u << 30) : n), fl); }
 inline long send(int fd, const void* b, size_t n, int fl) { return ::send((SOCKET)fd, (const char*)b, (int)(n > (1u << 30) ? (1u << 30) : n), fl); }
 inline int setopt(int fd, int level, int opt, const void* v, int len) { return ::setsockopt((SOCKET)fd, level, opt, (const char*)v, len); }
@@ -48,6 +50,8 @@ inline void sleep_us(unsigned us) { Sleep((us + 999) / 1000); }
 #else
 constexpr int kNoSignal = MSG_NOSIGNAL, kShutWr = SHUT_WR, kShutRdWr = SHUT_RDWR;
 inline int close(int fd) { return ::close(fd); }
+inline int shutdown_both(int fd) { return ::shutdown(fd, SHUT_RDWR); }
+inline int shutdown_send(int fd) { return ::shutdown(fd, SHUT_WR); }
 inline long recv(int fd, void* b, size_t n, int fl) { return ::recv(fd, b, n, fl); }
 inline long send(int fd, const void* b, size_t n, int fl) { return ::send(fd, b, n, fl); }
 inline int setopt(int fd, int level, int opt, const void* v, int len) { return ::setsockopt(fd, level, opt, v, (socklen_t)len); }

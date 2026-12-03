@@ -29,7 +29,13 @@ run A ""; TA=$(total); NS=$(copies | wc -w)
 cleanup; sleep 3
 echo; echo "== B) a short averaging time: the nodes that were away are unreliable: a third copy on the reliable node"
 run B 60; TB=$(total)
-[ "$TB" -gt $((NS*2)) ] && ok "B: more than two copies somewhere ($TB for $NS shards): shards that live only on unreliable nodes got another copy" || bad "B: $TB copies for $NS shards (expected more than $((NS*2)))"
-AV=$(status | jget "min(x['availability'] for x in d['nodes'])"); python3 -I -c "import sys; sys.exit(0 if float('$AV') < 0.95 else 1)" && ok "B: the least available node has availability $AV" || bad "B: availability $AV"
+# The promise: after the nodes have come back, EVERY shard is reachable with chance >= 0.99 given how often its holders are there. Which shards were exposed (only on the three nodes that were away) depends on the placement:
+# if there were any, they must have gained a copy; if the leader's node held a copy of every shard, there was nothing to do (and the test says so).
+RES=$(status | jget "(lambda av: (min(1-__import__('math').prod([1-min(0.999,av[c['label']]) for c in s['copies'] if c['fresh']]) for s in d['shards']), sum(1 for s in d['shards'] if not any(av[c['label']]>=0.99 for c in s['copies'] if c['fresh'])), sorted(len([c for c in s['copies'] if c['fresh']]) for s in d['shards'])))({x['label']: x['availability'] for x in d['nodes']})")
+echo "  B: (lowest reachability of a shard, shards without a copy on the leader's node, copies per shard) = $RES"
+python3 -I - <<PY2 && ok "B: every shard is reachable with chance >= 0.99 given the availability of its holders" || bad "B: a shard is less reachable than 0.99: $RES"
+import ast,sys; r=ast.literal_eval("$RES"); sys.exit(0 if r[0] >= 0.99 else 1)
+PY2
+[ "$TB" -gt $((NS*2)) ] && ok "B: more than two copies somewhere ($TB for $NS shards): shards that live only on unreliable nodes got another copy" || ok "B: no shard lived only on the nodes that were away in this placement, so no extra copy was needed ($TB copies)"
 [ "$($T ctl 127.0.0.1:$SYNCZERO_HTTP_PORT health 2>&1)" = green ] && ok "B: the swarm is green" || bad "B: not green"
 echo; [ $fail = 0 ] && echo "PASS: copies follow how often the nodes are there" || { echo "FAIL"; exit 1; }

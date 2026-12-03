@@ -126,7 +126,7 @@ class Master {
       printf("[master] dashboard: http://%s:%d/ui\n[master] to add a worker (any machine that can reach %s:%d):   synczero worker --master %s:%d --disk 8G --ram 1G --threads 2\n", adv.c_str(), http_port_, adv.c_str(), port_, adv.c_str(), port_);
       if (host == "127.0.0.1") printf("[master] this master listens on 127.0.0.1 only; start it with --host 0.0.0.0 to accept workers from other machines\n");
       fflush(stdout); }
-    { const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = "127.0.0.1"; ctl_adv_ = http_adv_ = adv; }
+    { const bool any = host.empty() || host == "0.0.0.0"; std::string adv = any ? net::local_address_towards("8.8.8.8", 53) : host; if (adv.empty()) adv = "127.0.0.1"; if (!advertise_.empty()) adv = advertise_; ctl_adv_ = http_adv_ = adv; }   // (advertise_: what the node that runs this leader told the swarm about itself - its public address, behind a router)
     { std::lock_guard<std::mutex> lk(mu_); save(); }   // records this term; the state version (seq) moves on
     if (!announce_file_.empty()) { std::ofstream(announce_file_ + ".tmp") << port_ << ' ' << http_port_ << "\n"; os::rename(announce_file_ + ".tmp", announce_file_); }
     std::thread([this] { beacon::announce([this] { return beacon::Info{swarm_id_, ctl_adv_, http_adv_, port_, http_port_, term_}; }, [] { return true; }); }).detach();
@@ -138,6 +138,7 @@ class Master {
   Master() = default;
   std::string dir_, host_; int R = 2, port_ = 0, http_port_ = 0; uint64_t seed = 1; double started_ = 0;
   std::string owner_pk_;   // hex public key of the swarm's owner; "" = open swarm. Part of the replicated state: every node can check the owner's signatures.
+  std::string advertise_;
   std::string swarm_id_, ctl_adv_, http_adv_, announce_file_, state_blob_; unsigned long term_ = 0, seq_ = 0; bool quorum_ = true;
   std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
   // ---- the corpus: data shards (src/data.hpp, docs/DESIGN.md "The corpus lives in the swarm") ----
@@ -535,6 +536,7 @@ class Master {
     return -1;
   }
  public:
+  void set_advertise(const std::string& a) { advertise_ = a; }
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
     training_beat_ = now(); if (j.get("keepalive").b) return;   // (a trainer says that it is alive, also while one step takes long)
@@ -1014,7 +1016,7 @@ class Master {
         if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
       Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
-      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("availability", std::round(n.avail * 1000) / 1000).set("rtt_ms", rtt_json(n)).set("located", n.has_loc).set("lat", n.has_loc ? n.lat : 0.0).set("lon", n.has_loc ? n.lon : 0.0).set("place", n.place).set("address", n.host + ":" + std::to_string(n.port))
+      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("address", n.host + ":" + std::to_string(n.port)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("availability", std::round(n.avail * 1000) / 1000).set("rtt_ms", rtt_json(n)).set("located", n.has_loc).set("lat", n.has_loc ? n.lat : 0.0).set("lon", n.has_loc ? n.lon : 0.0).set("place", n.place).set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
           .set("last_seen_s_ago", now() - n.last).set("shards", shs).set("snapshot_sets", sts)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
