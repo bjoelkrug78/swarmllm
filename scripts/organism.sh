@@ -5,7 +5,7 @@
 #   scripts/organism.sh setup          fetch the text (TinyStories), learn a tokenizer from it
 #   scripts/organism.sh start          start the nodes (the first creates the swarm), wait until it is whole
 #   scripts/organism.sh data           put the text into the swarm (once)
-#   scripts/organism.sh train [ARGS]   switch the swarm's own training on (ARGS: ctl train on's: --batch 96 --lr 1e-3 --dp 6 ...)
+#   scripts/organism.sh train [ARGS]   switch the swarm's own training on (ARGS: ctl train on's: --batch 384 --lr 1e-3 --dp 6 ...)
 #   scripts/organism.sh status         where it stands: step, loss, speed, nodes
 #   scripts/organism.sh sample [TEXT]  ask the model for a story
 #   scripts/organism.sh eval           bits per byte of the model on text it never saw (the TinyStories validation file)
@@ -66,7 +66,7 @@ data)
     say "putting the text into the swarm (the owner's key signs it) ..."; $T data add "$ORG_DIR/text/train" --chunk 4M 2>&1 | tail -3; fi
   $T data sources;;
 train)
-  args=${*:-"--batch 96 --lr 1e-3 --dp $ORG_NODES --snapshot-every 500 --log-every 50"}
+  args=${*:-"--batch 384 --lr 1e-3 --dp $ORG_NODES --snapshot-every 200 --log-every 10"}
   say "ctl train on $args"; $T ctl train on $args; sleep 5; $T ctl status | grep -E '^(LIFE|TRAINING)' | cut -c1-200;;
 status)
   $T ctl status 2>&1 | grep -E '^(cluster|MASTER|LIFE|TRAINING|TOKENS|DATA|SOURCES|NETWORK)' | cut -c1-220;;

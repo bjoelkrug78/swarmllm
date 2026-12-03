@@ -535,7 +535,7 @@ What a backup is not: it does not contain **the owner key** (back that file up s
     scripts/organism.sh setup      # TinyStories (1.9 GB of stories, CDLA-Sharing-1.0) from the Hub, a 4096-symbol tokenizer learned from it (4 bytes of text per token)
     scripts/organism.sh start      # the nodes: the first creates the swarm - the model (d=384, 8 layers, 17.4 M parameters, reads tokens) and its OWNER KEY in $ORG_DIR/n1/owner.key
     scripts/organism.sh data       # the text goes into the swarm, with where it came from (`swarmllm data sources`)
-    scripts/organism.sh train      # the swarm trains by itself (batch 96, lr 1e-3, one group per node), publishes a snapshot every 500 steps, and grows when more training no longer helps
+    scripts/organism.sh train      # the swarm trains by itself (batch 384 = 98,000 tokens a step, lr 1e-3, one group per node), publishes a snapshot every 200 steps, and grows when more training no longer helps
     scripts/organism.sh status     # step, loss, speed;   sample "Once upon a time"  = a story;   eval = held-out bits per byte;   monitor = a log of all that every ten minutes
     scripts/organism.sh backup     # the whole organism (weights, Adam state, corpus, tokenizer, sources) to the NFS home: what to copy to another server
     scripts/organism.sh stop       # the model sleeps on the disks; `start` wakes it exactly where it stopped
