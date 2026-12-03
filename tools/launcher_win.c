@@ -72,6 +72,7 @@ int main(void) {
   if (!cmd) return 127;
   swprintf(cmd, len, L"\"%ls\"%ls", wpath, rest);
   STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si; memset(&pi, 0, sizeof pi);
+  si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si.hStdError = GetStdHandle(STD_ERROR_HANDLE);   /* (the program gets the very handles this one got: a pipe or a file, not just the console) */
   if (!CreateProcessW(wpath, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) { fprintf(stderr, "swarmllm: cannot start %s (error %lu)\n", path, GetLastError()); return 127; }
   if (job) AssignProcessToJobObject(job, pi.hProcess);
   ResumeThread(pi.hThread); CloseHandle(pi.hThread);
@@ -82,7 +83,7 @@ int main(void) {
     wchar_t wself[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, self, -1, wself, MAX_PATH);
     size_t l2 = wcslen(wself) + wcslen(rest) + 8; wchar_t* cmd2 = (wchar_t*)malloc(l2 * sizeof(wchar_t)); if (!cmd2) return 127;
     swprintf(cmd2, l2, L"\"%ls\"%ls", wself, rest);
-    STARTUPINFOW s2; PROCESS_INFORMATION p2; memset(&s2, 0, sizeof s2); s2.cb = sizeof s2; memset(&p2, 0, sizeof p2);
+    STARTUPINFOW s2; PROCESS_INFORMATION p2; memset(&s2, 0, sizeof s2); s2.cb = sizeof s2; memset(&p2, 0, sizeof p2); s2.dwFlags = STARTF_USESTDHANDLES; s2.hStdInput = GetStdHandle(STD_INPUT_HANDLE); s2.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); s2.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     if (!CreateProcessW(wself, cmd2, NULL, NULL, TRUE, 0, NULL, NULL, &s2, &p2)) { fprintf(stderr, "swarmllm: cannot start the updated program %s (error %lu)\n", self, GetLastError()); return 127; }
     CloseHandle(p2.hThread); WaitForSingleObject(p2.hProcess, INFINITE); code = 1; GetExitCodeProcess(p2.hProcess, &code);
   }
