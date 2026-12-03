@@ -25,11 +25,11 @@
 namespace swarm::backup {
 namespace fs = std::filesystem;
 
-struct Item { std::string kind, name; size_t size = 0; std::string hash; int volume = 0; };   // kind: "shard" (a file under shards/) or "data" (under data/)
+struct Item { std::string kind, name; size_t size = 0; std::string hash; int volume = 0; };   // kind: "shard" (a file under shards/), "data" (a chunk of the corpus, under data/) or "meta" (the corpus' provenance records, meta/sources.json)
 struct Header { std::string id, swarm_id, config; long version = 0, step = -1, created = 0; int replication = 0; bool weights_only = false, corpus = false; };
 struct Volume { Header h; int number = 0; bool last = false; int volumes = 0; std::vector<Item> items, manifest; std::string dir; };   // dir: the volume's directory (DRIVE/swarmllm-backup)
 
-inline std::string file_of(const std::string& vdir, const Item& it) { return vdir + (it.kind == "shard" ? "/shards/" : "/data/") + it.name; }
+inline std::string file_of(const std::string& vdir, const Item& it) { return vdir + (it.kind == "shard" ? "/shards/" : it.kind == "meta" ? "/meta/" : "/data/") + it.name; }
 
 // Write a file and make sure it is on the drive (an external drive is unplugged soon after).
 inline bool write_durable(const std::string& path, const std::string& bytes, std::string& err) {
@@ -138,7 +138,7 @@ class Writer {
     std::error_code ec; if (!fs::is_directory(drive, ec)) { err = drive + " is not a directory (is the drive connected?)"; return false; }
     const std::string vd = drive + "/" + name_;
     if (fs::exists(vd + "/volume.txt", ec)) { err = vd + " already holds a finished backup volume: choose another drive or --name"; return false; }
-    fs::create_directories(vd + "/shards", ec); fs::create_directories(vd + "/data", ec); if (ec) { err = "cannot create " + vd + ": " + ec.message(); return false; }
+    fs::create_directories(vd + "/shards", ec); fs::create_directories(vd + "/data", ec); fs::create_directories(vd + "/meta", ec); if (ec) { err = "cannot create " + vd + ": " + ec.message(); return false; }
     cur_ = Volume(); cur_.h = h_; cur_.number = ++number_; cur_.dir = vd; used_ = 0; open_ = true; return true;
   }
   bool close_volume(bool last, std::string& err) {

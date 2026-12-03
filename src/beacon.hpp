@@ -57,6 +57,26 @@ inline void announce(const std::function<Info()>& current, const std::function<b
 }
 
 // Listens for up to `seconds`; returns one entry per swarm (its newest term). With `early`, returns shortly after the first announcement.
+// Every announcement heard in `seconds` (discover() keeps one per swarm: the newest term). Two masters of one swarm can announce at the same time.
+inline std::vector<Info> discover_all(double seconds) {
+  std::vector<Info> v; if (disabled()) return v;
+  int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return v;
+  int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+  sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port()); a.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(s, (sockaddr*)&a, sizeof a) < 0) { close(s); return v; }
+  ip_mreq mr{}; inet_pton(AF_INET, kGroup, &mr.imr_multiaddr); mr.imr_interface.s_addr = htonl(INADDR_ANY);
+  setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
+  timeval tv{0, 200000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  const auto end = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+  while (std::chrono::steady_clock::now() < end) {
+    char buf[512]; ssize_t n = recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
+    Info i; if (!decode(buf, i)) continue;
+    bool seen = false; for (auto& o : v) if (o.swarm_id == i.swarm_id && o.ctl_host == i.ctl_host && o.ctl_port == i.ctl_port) { o = i; seen = true; }
+    if (!seen) v.push_back(i);
+  }
+  close(s); return v;
+}
+
 inline std::vector<Info> discover(double seconds, bool early = true) {
   std::map<std::string, Info> found; if (disabled()) return {};
   int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return {};

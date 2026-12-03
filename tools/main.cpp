@@ -15,6 +15,7 @@
 #include "crypto.hpp"
 #include "dtrain.hpp"
 #include "backup.hpp"
+#include "bpe.hpp"
 #include "grow.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
@@ -147,6 +148,8 @@ static int cmd_backup() {
         chunks++; chunk_bytes += bytes.size(); if (chunks % 25 == 0) fprintf(stderr, "  %zu chunks, %s\n", chunks, hs((double)chunk_bytes).c_str());
       }
     }
+    { Json st0 = Json::parse(http_call(http, "GET", "/status")); const auto& srcs = st0.get("data").get("sources").a;   // where the corpus came from goes with it
+      if (!srcs.empty()) { Json arr = Json::array(); for (auto& x : srcs) arr.push(x); if (!w.put("meta", "sources.json", arr.dump(), err)) throw std::runtime_error(err); } }
   }
   { Json s2 = Json::parse(http_call(http, "GET", "/status")); for (auto& s : s2.get("shards").a) if ((long)s.get("version").num() != version) throw std::runtime_error("the model changed while it was copied (shard " + s.get("name").s + " is at version " + std::to_string((long)s.get("version").num()) + ", the copy is of version " + std::to_string(version) + "): try again with the swarm's training paused (swarmllm ctl train off)"); }
   if (!w.finish(err)) throw std::runtime_error(err);
@@ -195,7 +198,9 @@ static int cmd_restore() {
     if (st.get("data").get("bytes").num() > 0) printf("the swarm already holds a corpus (%s): the backup's corpus was not restored (swarmllm data clear, then restore again, to replace it)\n", hs(st.get("data").get("bytes").num()).c_str());
     else { ChunkUploader up; up.http = http; size_t n = 0;
       for (auto& m : c.manifest) if (m.kind == "data") { std::string b; auto f = c.files.find("data/" + m.name); if (f == c.files.end() || !backup::read_file(f->second, b)) throw std::runtime_error("the backup has no chunk " + m.name); up.upload(b); n++; }
-      up.commit(); printf("corpus restored: %zu chunks, %s (the leader copies every chunk to %d nodes)\n", n, hs((double)up.total).c_str(), (int)st.get("replication").num(2)); }
+      up.commit(); printf("corpus restored: %zu chunks, %s (the leader copies every chunk to %d nodes)\n", n, hs((double)up.total).c_str(), (int)st.get("replication").num(2));
+      for (auto& m : c.manifest) if (m.kind == "meta" && m.name == "sources.json") { std::string b; auto f = c.files.find("meta/sources.json"); if (f == c.files.end() || !backup::read_file(f->second, b)) continue;
+        size_t k = 0; for (auto& x : Json::parse(b).a) { auth::admin_call(http, "/admin/data/source", x.dump()); k++; } printf("sources of the corpus restored: %zu (swarmllm data sources)\n", k); } }
   }
   printf("the swarm goes on from here: %s\n", st.get("life").get("train_intent").b ? "its own training resumes from the restored step by itself" : "swarmllm ctl train on makes it train by itself");
   return 0;
@@ -271,12 +276,23 @@ static int cmd_data(const std::string& http) {
     }
     if (out != stdout) fclose(out); return 0;
   }
-  if (what != "add") { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M] | list | cat [FILE] | clear\n"); return 2; }
+  if (what == "sources") {   // where the corpus came from: dataset, revision, license, which bytes of the corpus (recorded by `data add` from a directory's .source.json, see scripts/hf_fetch.py)
+    Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data"); const auto& src = d.get("sources").a;
+    if (src.empty()) { printf("no source is recorded for the corpus (%s in the swarm). `swarmllm data add DIR` records the .source.json that scripts/hf_fetch.py writes; for your own text: --source-name NAME --source-license LICENSE [--source-url URL]\n", hs(d.get("bytes").num()).c_str()); return 0; }
+    printf("the corpus (%s) comes from %zu source(s):\n", hs(d.get("bytes").num()).c_str(), src.size()); int i = 0;
+    for (auto& s : src) {
+      printf("  %d. %s%s  license %s  %s of text (corpus bytes %.0f .. %.0f)%s%s\n", ++i, s.get("dataset").s.c_str(), s.get("revision").s.empty() ? "" : ("  revision " + s.get("revision").s.substr(0, 10)).c_str(), s.get("license").s.empty() ? "UNKNOWN" : s.get("license").s.c_str(), hs(s.get("bytes").num()).c_str(), s.get("offset").num(), s.get("offset").num() + s.get("bytes").num(),
+             s.get("partial").b ? "  (a part of the dataset)" : "", s.get("documents").num() > 0 ? ("  " + std::to_string((long)s.get("documents").num()) + " documents").c_str() : "");
+      if (!s.get("url").s.empty()) printf("     %s\n", s.get("url").s.c_str());
+    }
+    return 0;
+  }
+  if (what != "add") { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M] [--source FILE | --source-name NAME --source-license LICENSE [--source-url URL]] | list | sources | cat [FILE] | clear\n"); return 2; }
   std::vector<std::string> paths; for (size_t i = 2; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { i++; continue; } paths.push_back(A[i]); }
   if (paths.empty()) { fprintf(stderr, "usage: swarmllm data add PATH... [--chunk 4M]   (files, or directories of files)\n"); return 2; }
   const size_t chunk = parse_size(opt("--chunk", "4M")); if (chunk < 1024 || chunk > (32u << 20)) { fprintf(stderr, "--chunk must be between 1K and 32M\n"); return 2; }
-  std::vector<std::string> files; for (auto& p : paths) { auto v = corpus_files(p); if (v.empty() || (v.size() == 1 && !std::filesystem::exists(v[0]))) { fprintf(stderr, "nothing to add at %s\n", p.c_str()); return 1; } for (auto& f : v) files.push_back(f); }
-  const bool had = Json::parse(http_call(http, "GET", "/status")).get("data").get("bytes").num() > 0;   // a corpus that already has data gets a newline before the next file, as `train --data DIRECTORY` puts one between files
+  std::vector<std::string> files; std::vector<size_t> file_path; for (size_t pi = 0; pi < paths.size(); pi++) { auto v = corpus_files(paths[pi]); if (v.empty() || (v.size() == 1 && !std::filesystem::exists(v[0]))) { fprintf(stderr, "nothing to add at %s\n", paths[pi].c_str()); return 1; } for (auto& f : v) { files.push_back(f); file_path.push_back(pi); } }
+  const double base_bytes = Json::parse(http_call(http, "GET", "/status")).get("data").get("bytes").num(); const bool had = base_bytes > 0;   // a corpus that already has data gets a newline before the next file, as `train --data DIRECTORY` puts one between files
   std::string buf; size_t total = 0, nchunks = 0; std::vector<Json> batch; std::string first, last;
   auto commit = [&]() { if (batch.empty()) return; Json arr = Json::array(); for (auto& e : batch) arr.push(e); Json b = Json::object(); b.set("shards", arr); batch.clear();
     Json r = Json::parse(auth::admin_call(http, "/admin/data/commit", b.dump())); if (!r.get("ok").b) throw std::runtime_error("the leader refused the chunks: " + r.get("message").s); };
@@ -290,17 +306,65 @@ static int cmd_data(const std::string& http) {
     if (nchunks % 25 == 0) { fprintf(stderr, "  %zu chunks, %s stored\n", nchunks, hs((double)total).c_str()); }
   };
   auto drain = [&](bool force) { while (buf.size() >= chunk || (force && !buf.empty())) { const std::string part = buf.substr(0, std::min(chunk, buf.size())); buf.erase(0, part.size()); upload(part); } };
-  bool firstfile = true;
-  for (auto& f : files) {
+  bool firstfile = true; std::vector<double> path_bytes(paths.size(), 0.0);   // how many bytes of the corpus each path became (a newline before every file but the very first)
+  for (size_t fi = 0; fi < files.size(); fi++) {
+    const std::string& f = files[fi];
     std::ifstream in(f, std::ios::binary); if (!in) { fprintf(stderr, "cannot read %s\n", f.c_str()); return 1; }
-    if (!firstfile || had) buf += '\n'; firstfile = false;
-    std::string blk(chunk, '\0'); while (in) { in.read(&blk[0], (std::streamsize)chunk); const size_t n = (size_t)in.gcount(); if (!n) break; buf.append(blk, 0, n); drain(false); }
+    if (!firstfile || had) { buf += '\n'; path_bytes[file_path[fi]] += 1; } firstfile = false;
+    std::string blk(chunk, '\0'); while (in) { in.read(&blk[0], (std::streamsize)chunk); const size_t n = (size_t)in.gcount(); if (!n) break; buf.append(blk, 0, n); path_bytes[file_path[fi]] += (double)n; drain(false); }
   }
   drain(true); commit();
+  // provenance: where these bytes came from. A directory's .source.json (made by scripts/hf_fetch.py), or --source FILE, or --source-name/--source-license for text of your own.
+  { double off = base_bytes; int recorded = 0; std::string given = opt("--source", "");
+    for (size_t pi = 0; pi < paths.size(); pi++) {
+      Json rec; bool have = false; std::string sf = given.empty() ? (std::filesystem::is_directory(paths[pi]) ? paths[pi] + "/.source.json" : "") : given;
+      if (!sf.empty() && std::filesystem::exists(sf)) { std::ifstream sfin(sf); std::string txt((std::istreambuf_iterator<char>(sfin)), {}); try { rec = Json::parse(txt); have = rec.t == Json::Obj; } catch (std::exception&) { fprintf(stderr, "(%s is not valid JSON: no source recorded for %s)\n", sf.c_str(), paths[pi].c_str()); } }
+      if (!have && !opt("--source-name", "").empty()) { rec = Json::object().set("kind", "local").set("dataset", opt("--source-name", "")).set("license", opt("--source-license", "")).set("url", opt("--source-url", "")); have = true; }
+      if (have) { Json out = Json::object(); for (auto& kv : rec.o) if (kv.first != "offset" && kv.first != "bytes") out.set(kv.first, kv.second); out.set("offset", off).set("bytes", path_bytes[pi]); rec = out;   // (these two are the corpus' own bookkeeping: whatever a file says about them is dropped)
+        try { Json r = Json::parse(auth::admin_call(http, "/admin/data/source", rec.dump())); if (r.get("ok").b) recorded++; else fprintf(stderr, "(the leader did not record the source of %s: %s)\n", paths[pi].c_str(), r.get("message").s.c_str()); } catch (std::exception& e) { fprintf(stderr, "(the source of %s was not recorded: %s)\n", paths[pi].c_str(), e.what()); } }
+      off += path_bytes[pi]; }
+    if (recorded) printf("recorded %d source(s) of the text (swarmllm data sources)\n", recorded); else printf("note: no source recorded for this text (a .source.json in the directory, or --source-name NAME --source-license LICENSE): swarmllm data sources shows where a corpus came from\n"); }
   Json st = Json::parse(http_call(http, "GET", "/status")); const Json& d = st.get("data");
   printf("added %s in %zu chunks (%s .. %s) from %zu file(s); the swarm's corpus is now %s in %ld chunks; the leader copies every chunk to %d nodes (swarmllm ctl status shows the DATA line)\n", hs((double)total).c_str(), nchunks, first.c_str(), last.c_str(), files.size(),
          hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), (int)st.get("replication").num(2));
   return 0;
+}
+
+// ---- the tokenizer: swarmllm tokenizer train PATH... --vocab 8192 --out tokenizer.bpe [--max-bytes 200M] | stats TOKENIZER PATH... | encode TOKENIZER TEXT | decode TOKENIZER ID... (src/bpe.hpp) ----
+static int cmd_tokenizer() {
+  const std::string what = A.size() > 1 ? A[1] : "";
+  auto positional = [&](size_t from) { std::vector<std::string> v; for (size_t i = from; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { i++; continue; } v.push_back(A[i]); } return v; };
+  auto load = [&](const std::string& f, bpe::Tokenizer& t) { std::ifstream in(f, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); if (!in || !bpe::Tokenizer::parse(txt, t)) { fprintf(stderr, "%s is not a tokenizer file (swarmllm tokenizer train ... makes one)\n", f.c_str()); return false; } return true; };
+  auto corpus = [&](const std::vector<std::string>& paths, size_t max_bytes) { std::string text; for (auto& p : paths) { std::string t = load_corpus(p); if (!text.empty()) text += '\n'; text += t; if (max_bytes && text.size() >= max_bytes) break; }
+    if (max_bytes && text.size() > max_bytes) { text.resize(max_bytes); const size_t nl = text.rfind('\n'); if (nl != std::string::npos && nl > max_bytes / 2) text.resize(nl + 1); } return text; };
+  if (what == "train") {
+    const auto paths = positional(2); if (paths.empty()) { fprintf(stderr, "usage: swarmllm tokenizer train PATH... [--vocab 8192] [--out tokenizer.bpe] [--max-bytes 200M]   (files or directories of text; documents separated by a line <|endoftext|>)\n"); return 2; }
+    const int vocab = (int)optd("--vocab", 8192); if (vocab < 257 || vocab > 262144) { fprintf(stderr, "--vocab must be between 257 and 262144\n"); return 2; }
+    const std::string text = corpus(paths, parse_size(opt("--max-bytes", "0"))); if (text.empty()) { fprintf(stderr, "no text at %s\n", paths[0].c_str()); return 1; }
+    const auto t0 = std::chrono::steady_clock::now(); bpe::Tokenizer tk = bpe::train(text, vocab, 2, [&](int done, int want) { fprintf(stderr, "  %d of %d merges\n", done, want); });
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); const std::string out = opt("--out", "tokenizer.bpe");
+    { std::ofstream f(out, std::ios::binary); f << tk.serialize(); if (!f) { fprintf(stderr, "cannot write %s\n", out.c_str()); return 1; } }
+    const auto ids = tk.encode(text);
+    printf("tokenizer %s: %d symbols (256 bytes + %zu merges + end-of-text) learned from %s in %.1f s; on that text %.2f bytes per token (%zu tokens); hash %.16s\n", out.c_str(), tk.vocab(), tk.merges.size(), hs((double)text.size()).c_str(), secs, (double)text.size() / std::max<size_t>(1, ids.size()), ids.size(), tk.hash().c_str());
+    return 0;
+  }
+  if (what == "stats") {
+    const auto args = positional(2); if (args.size() < 2) { fprintf(stderr, "usage: swarmllm tokenizer stats TOKENIZER PATH...\n"); return 2; }
+    bpe::Tokenizer tk; if (!load(args[0], tk)) return 1; const std::string text = corpus({args.begin() + 1, args.end()}, parse_size(opt("--max-bytes", "0")));
+    const auto ids = tk.encode(text); std::vector<size_t> use(tk.vocab(), 0); for (int id : ids) use[id]++; size_t used = 0; for (auto u : use) used += u > 0;
+    printf("%s of text -> %zu tokens: %.2f bytes per token; %zu of %d symbols occur; hash %.16s\n", hs((double)text.size()).c_str(), ids.size(), (double)text.size() / std::max<size_t>(1, ids.size()), used, tk.vocab(), tk.hash().c_str());
+    std::vector<int> order(tk.vocab()); for (int i = 0; i < tk.vocab(); i++) order[i] = i; std::sort(order.begin(), order.end(), [&](int a, int b) { return use[a] != use[b] ? use[a] > use[b] : a < b; });
+    printf("most frequent:"); for (int i = 0; i < 12 && use[order[i]] > 0; i++) { std::string b = tk.token_bytes(order[i]); for (auto& c : b) if (c == '\n') c = '~'; printf(" [%s]x%zu", b.c_str(), use[order[i]]); } puts("");
+    return 0;
+  }
+  if (what == "encode" || what == "decode") {
+    const auto args = positional(2); if (args.empty()) { fprintf(stderr, "usage: swarmllm tokenizer %s TOKENIZER %s\n", what.c_str(), what == "encode" ? "TEXT   (or: --file PATH)" : "ID..."); return 2; }
+    bpe::Tokenizer tk; if (!load(args[0], tk)) return 1;
+    if (what == "encode") { std::string text; const std::string f = opt("--file", ""); if (!f.empty()) { std::ifstream in(f, std::ios::binary); text.assign((std::istreambuf_iterator<char>(in)), {}); } else if (args.size() > 1) text = args[1]; else text.assign((std::istreambuf_iterator<char>(std::cin)), {});
+      const auto ids = tk.encode(text); for (size_t i = 0; i < ids.size(); i++) printf("%s%d", i ? " " : "", ids[i]); puts(""); return 0; }
+    std::vector<int> ids; for (size_t i = 1; i < args.size(); i++) ids.push_back(atoi(args[i].c_str())); { const std::string out = tk.decode(ids); fwrite(out.data(), 1, out.size(), stdout); } puts(""); return 0;   // (binary-safe: a token may be a NUL byte)
+  }
+  fprintf(stderr, "usage: swarmllm tokenizer train PATH... [--vocab 8192] [--out tokenizer.bpe] [--max-bytes 200M] | stats TOKENIZER PATH... | encode TOKENIZER TEXT | decode TOKENIZER ID...\n"); return 2;
 }
 
 static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0fs", s); else if (s < 5400) snprintf(b, 32, "%.0fm%02.0fs", s / 60, std::fmod(s, 60)); else snprintf(b, 32, "%.1fh", s / 3600); return b; }
@@ -417,6 +481,8 @@ static void print_cluster(const Json& s) {
       const int rep = (int)s.get("replication").num(2), mn = (int)d.get("copies_min").num(); const long under = (long)d.get("under_replicated").num(), lost = (long)d.get("lost").num(), orph = (long)d.get("orphans").num();
       printf("DATA    corpus in the swarm: %s in %ld chunks | every chunk on at least %d node(s) (replication %d)%s%s%s\n", hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), mn, rep,
              under ? (" | " + std::to_string(under) + " being copied").c_str() : "", lost ? (" | " + std::to_string(lost) + " LOST (no live copy)").c_str() : "", orph ? (" | " + std::to_string(orph) + " unlisted chunks, to be dropped").c_str() : ""); } }
+  { auto& d = s.get("data"); if (!d.is_null() && !d.get("sources").a.empty()) { std::string l; for (auto& x : d.get("sources").a) { if (!l.empty()) l += ", "; l += x.get("dataset").s + " (" + (x.get("license").s.empty() ? "license unknown" : x.get("license").s) + ", " + hs(x.get("bytes").num()) + ")"; }
+      printf("SOURCES %s   (swarmllm data sources)\n", l.substr(0, 400).c_str()); } }
   { auto& b = s.get("budget"); if (!b.is_null() && b.get("capacity").num() > 0) {   // fair use: what the swarm can serve and what each node may use of it
       const double ssum = b.get("sum_of_budgets").num(), serve = b.get("serve_capacity").num();
       printf("BUDGET  the swarm can serve %.0f tokens/s%s; %.0f%% is reserved for training, leaving %.0f tokens/s to share among the nodes (sum %.1f <= %.1f) | load %.0f%%\n", b.get("capacity").num(), b.get("capacity_estimated").b ? " (an estimate; the owner can set it: ctl budget capacity N)" : "",
@@ -671,7 +737,7 @@ int main(int argc, char** argv) {
   auth::trainer_key_override() = opt("--trainer-key", "");   // the node key of a node the owner allowed to train (the swarm runs its trainer with it)
   auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key, ~/.swarmllm/worker/owner.key)
   if (A.size() < 2 && !(A.size() == 1 && (A[0] == "leader" || A[0] == "version" || A[0] == "grow" || A[0] == "chat" || A[0] == "ask" || A[0] == "owner"))) { puts("usage: swarmllm init|status|train|sample|serve <cluster_dir> [options]\n"
-      "  cluster-init --dir D --layers 8 --d 128 --replication 2 | master --dir D --port 7000 --http 7080\n  data add PATH... [--chunk 4M] | data list | data cat [FILE] | data clear   (the corpus that lives in the swarm; dtrain without --data trains on it)\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
+      "  cluster-init --dir D --layers 8 --d 128 --replication 2 | master --dir D --port 7000 --http 7080\n  data add PATH... [--chunk 4M] [--source FILE | --source-name N --source-license L] | data list | data sources | data cat [FILE] | data clear   (the corpus that lives in the swarm; dtrain without --data trains on it)\n  tokenizer train PATH... --vocab 8192 --out FILE | tokenizer stats FILE PATH... | tokenizer encode FILE TEXT | tokenizer decode FILE ID...   (a byte-pair-encoding tokenizer learned from text)\n  worker [--master HOST[:PORT]] --disk 8G --ram 1G --threads 2   (finds the swarm on the LAN by itself without --master; identity, data dir, port, address: automatic; optional --dir D --port P --name LABEL --advertise ADDR --nice 10 --ram-policy scan|lru --prefetch --kv-max 0.5) | ctl HOST:HTTP status|watch|health|replication N\n  push   <local_dir> --master HOST:HTTP   (upload a trained local model into the cluster)\n  pull   <local_dir> --master HOST:HTTP   (export the cluster's weights into a local model dir)\n  dtrain --master HOST:HTTP --data file.txt --steps N --batch 8 --lr 3e-3 [--seed 42 --log-every 1 --retries 6 --microbatches M --dp G --snapshot-every 100 --reattach 300 --lr-schedule cosine|constant --rescan 60 --grow --grow-max-layers N --grow-every 500 --grow-free 0.35 --no-ram --no-chain]   (--steps 0: a standing run with no end, stopped by SIGINT/SIGTERM; --data may be a directory)   (distributed training)\n  (single-process mode:)\n  init   <dir> --nodes N --d 64 --layers 4 --heads 4 --ctx 64 --ff 256 --seed 1\n  train  <dir> --data file.txt --steps 500 --batch 8 --lr 3e-3 [--seed 42 --log-every 25 --threads N]\n  grow   <src_dir> <new_dir> --add-layers N [--at POS] --ff NEW [--ckpt DIR --out-ckpt DIR]   (same function, more capacity)\n  status <dir>   |   sum <dir> (fingerprint of the weights)\n"
       "  sample <dir> --prompt TEXT --n 200 --temp 0.8 [--seed S]\n  serve  <dir> --port 8080 --host 127.0.0.1"); return 1; }
   try {
     if (A[0] == "crypto" && A.size() >= 3) {   // developer tool, used by tests/crypto_demo.sh to cross-check src/crypto.hpp against Python: crypto pub SEEDHEX | sign SEEDHEX FILE | verify PKHEX SIGHEX FILE | sha512 FILE
@@ -803,6 +869,7 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
+    if (A[0] == "tokenizer") return cmd_tokenizer();
     if (A[0] == "backup") return cmd_backup();
     if (A[0] == "restore") return cmd_restore();
     if (A[0] == "ctl") {  // swarmllm ctl HOST:HTTPPORT status | health | replication N

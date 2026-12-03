@@ -93,6 +93,7 @@ class Master {
   std::string swarm_id_, ctl_adv_, http_adv_, announce_file_, state_blob_; unsigned long term_ = 0, seq_ = 0; bool quorum_ = true;
   std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
   // ---- the corpus: data shards (src/data.hpp, docs/DESIGN.md "The corpus lives in the swarm") ----
+  std::vector<std::string> sources_;   // where the corpus came from: one JSON line per source (dataset, revision, license, which bytes of the corpus), see data_source()
   std::vector<data::Shard> data_; std::unordered_map<std::string, size_t> data_size_; long next_data_ = 0; std::map<std::string, double> orphan_seen_;   // data_: the manifest, in corpus order (part of the replicated state); orphan_seen_: chunks nobody asked for, and since when
   struct DataStats { size_t shards = 0, bytes = 0, under = 0, lost = 0, orphans = 0; int min_copies = 0; } dstats_;
   static double orphan_grace_s() { static const double v = [] { const char* e = getenv("SWARMLLM_DATA_ORPHAN_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 600.0; }(); return v; }
@@ -149,6 +150,7 @@ class Master {
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
       f << "budget2 " << policy_.line() << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
+      for (auto& s : sources_) f << "dsource " << s << "\n";
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
     std::filesystem::rename(tmp, dir_ + "/master.txt");
@@ -167,6 +169,7 @@ class Master {
       else if (k == "trainer") { std::string a, b; f >> a >> b; if (!a.empty() && b.size() == 64) trainers_[a] = b; }
       else if (k == "next_data") f >> next_data_;
       else if (k == "data") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) data_.push_back(d); }
+      else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
       else if (k == "train_intent") { std::string st, rest; f >> st; std::getline(f, rest); std::string why; rest = intent::normalize(rest); intent_on_ = st != "off"; intent_args_ = intent::valid(rest, why) ? rest : ""; }
       else if (k == "budget2") { std::string rest; std::getline(f, rest); BudgetPolicy q; if (q.parse(rest)) { q.clamp(); policy_ = q; } }
@@ -669,7 +672,23 @@ class Master {
     log("corpus: %zu chunk(s) added, now %zu chunks, %zu bytes", add.size(), data_.size(), total);
     return Json::object().set("ok", true).set("shards", data_.size()).set("bytes", total);
   }
-  Json data_clear() { std::lock_guard<std::mutex> lk(mu_); const size_t n = data_.size(); data_.clear(); data_size_.clear(); dirty_ = true; log("corpus: cleared (%zu chunks; the nodes drop them after the grace period)", n); return Json::object().set("ok", true).set("cleared", n); }
+  // POST /admin/data/source {dataset, revision, license, url, ...,"offset","bytes"}: where a part of the corpus came from - provenance the owner can read back (`swarmllm data sources`), kept in the replicated state.
+  // Only known fields are kept, cut to a length: whatever the body says, a record stays small and one line.
+  Json data_source(const Json& b, int& code) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto str = [&](const Json& j, const char* k, size_t max) { std::string s = j.get(k).s; if (s.size() > max) s.resize(max); for (auto& c : s) if ((unsigned char)c < 32) c = ' '; return s; };
+    const std::string name = str(b, "dataset", 200);
+    if (name.empty()) { code = 400; return Json::object().set("ok", false).set("message", "a source needs a name (\"dataset\")"); }
+    if (sources_.size() >= 200) { code = 400; return Json::object().set("ok", false).set("message", "too many sources (200)"); }
+    Json r = Json::object(); r.set("dataset", name).set("kind", str(b, "kind", 40)).set("revision", str(b, "revision", 80)).set("license", str(b, "license", 80)).set("url", str(b, "url", 300)).set("fetched", str(b, "fetched", 40)).set("tool", str(b, "tool", 80));
+    r.set("text_bytes", b.get("text_bytes").num(0)).set("documents", b.get("documents").num(0)).set("partial", b.get("partial").b);
+    Json files = Json::array(); size_t nf = 0; for (auto& e : b.get("files").a) { if (nf++ >= 20) break; files.push(Json::object().set("name", str(e, "name", 200)).set("text_bytes", e.get("text_bytes").num(0)).set("sha256", str(e, "sha256", 64))); }
+    r.set("files", files).set("offset", b.get("offset").num(0)).set("bytes", b.get("bytes").num(0)).set("added", (double)auth::unix_now());
+    sources_.push_back(r.dump()); dirty_ = true;
+    log("corpus: source recorded: %s (license %s, %.0f bytes at offset %.0f)", name.c_str(), str(b, "license", 80).c_str(), b.get("bytes").num(0), b.get("offset").num(0));
+    return Json::object().set("ok", true).set("sources", sources_.size());
+  }
+  Json data_clear() { std::lock_guard<std::mutex> lk(mu_); const size_t n = data_.size(); data_.clear(); data_size_.clear(); sources_.clear(); dirty_ = true; log("corpus: cleared (%zu chunks; the nodes drop them after the grace period)", n); return Json::object().set("ok", true).set("cleared", n); }
   // GET /data/manifest: the corpus in order: [[name,size,hash],...]
   std::string data_manifest() {
     std::lock_guard<std::mutex> lk(mu_); Json a = Json::array(); size_t total = 0;
@@ -890,6 +909,7 @@ class Master {
         .set("sum_of_budgets", rates_.sum()).set("load", ledger_.load_rate_now(now())).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("nodes", nl); }
     size_t data_total = 0; for (auto& d : data_) data_total += d.size;
     Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans);
+    { Json srcs = Json::array(); for (auto& s : sources_) srcs.push(Json::parse(s)); dj.set("sources", srcs); }
     any_deg |= dstats_.under > 0 || dstats_.lost > 0;   // a corpus that is not fully replicated is a degraded swarm
     Json life = Json::object();   // the organism's state (docs/DESIGN.md, "A living model that hibernates"): awake when the whole model can be served; trainer = who trains it, and why not
     { int able = 0, running = 0; for (auto& [nm, n] : nodes) if (alive(n)) { if (n.trainer >= 1) able++; if (n.trainer >= 2) running++; }
@@ -946,6 +966,7 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/data/place") { try { int cd = 200; out = m_.data_place((size_t)Json::parse(body).get("bytes").num(0), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/data/commit") { try { int cd = 200; out = m_.data_commit(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
+    if (method == "POST" && path == "/admin/data/source") { try { int cd = 200; out = m_.data_source(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
     if (method == "POST" && path == "/data/holders") { try { out = m_.data_holders(Json::parse(body)); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }

@@ -9,6 +9,13 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 int main() {
+  {   // a directory's hidden files (.source.json: the provenance of the text, .DS_Store, ...) are not part of the corpus; the others are, in name order
+    namespace fs = std::filesystem; const std::string d = "/tmp/swarmllm_test_data_hidden_" + std::to_string(getpid()); fs::remove_all(d); fs::create_directories(d);
+    for (auto n : {"b.txt", "a.txt", ".source.json", ".hidden"}) std::ofstream(d + "/" + n) << n;
+    auto v = corpus_files(d); CHECK(v.size() == 2 && v[0] == d + "/a.txt" && v[1] == d + "/b.txt"); CHECK(load_corpus(d) == "a.txt\nb.txt");
+    CHECK(corpus_files(d + "/.source.json").size() == 1);   // (a file named on its own is taken as it is)
+    fs::remove_all(d);
+  }
   std::mt19937_64 rng(7); size_t crossing = 0, windows = 0;
   for (int round = 0; round < 60; round++) {
     const size_t total = 2000 + rng() % 3000; std::string corpus(total, 0); for (auto& c : corpus) c = (char)(rng() & 0xff);

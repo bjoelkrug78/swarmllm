@@ -1,0 +1,142 @@
+// A byte-level BPE tokenizer (docs/DESIGN.md, "Where the training text comes from": step 2 of the order, and path B's first piece). Text becomes a sequence of token IDs and back,
+// losslessly, whatever the bytes are:
+//   ids 0..255          the bytes themselves (so any input can be encoded, with no "unknown")
+//   ids 256 .. 256+M-1  merge i makes token 256+i out of two earlier tokens, the pairs that were most frequent in the training text, in the order they were found
+//   id  256+M           the special token "<|endoftext|>" (the line that separates documents in the corpus)
+// Everything here is integers and strings: the same text gives the same tokens on every machine, and training is deterministic (ties between pairs are broken by their ids).
+// Text is first cut into PIECES that tokens never cross: a word with the space before it, a run of digits, a run of other symbols, a run of white space (bytes >= 0x80 count as
+// letters, so UTF-8 words stay together). Merges are learned over the distinct pieces and their counts, so training time depends on the vocabulary of the text, not on its size.
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+#include "data.hpp"
+
+namespace swarm {
+namespace bpe {
+
+inline constexpr const char* kEndOfText = "<|endoftext|>";
+
+inline bool is_letter(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 || c == '_'; }
+inline bool is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
+inline bool is_space(unsigned char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v'; }
+
+// Cut text into pieces. A piece is a run of letters, or of digits, or of other symbols, with at most one space in front of it; or a run of white space (of which the last space, when
+// a word follows, goes with the word). The pieces are views into `text` and cover it completely, in order.
+template <class F> inline void for_pieces(std::string_view text, F f) {
+  const size_t n = text.size();
+  auto cls = [](unsigned char c) { return is_letter(c) ? 1 : is_digit(c) ? 2 : is_space(c) ? 0 : 3; };
+  auto run = [&](size_t k) { const int c = cls((unsigned char)text[k]); while (k < n && cls((unsigned char)text[k]) == c) k++; return k; };   // the end of the run of one class that starts at k
+  for (size_t i = 0, k; i < n; i = k) {
+    if (text[i] == ' ' && i + 1 < n && cls((unsigned char)text[i + 1]) != 0) k = run(i + 1);            // " word", " 123", " !?"
+    else if (cls((unsigned char)text[i]) == 0) { k = run(i); if (k < n && text[k - 1] == ' ' && k - 1 > i) k--; }   // white space: its last space belongs to the word after it
+    else k = run(i);
+    f(text.substr(i, k - i));
+  }
+}
+
+struct Tokenizer {
+  std::vector<std::pair<int, int>> merges;          // merge i: token 256+i = (first, second)
+  std::vector<std::string> bytes_of;                // token id -> the bytes it stands for (the special token: its name)
+  std::unordered_map<uint64_t, int> rank;           // (first << 32 | second) -> i
+  std::unordered_map<std::string, std::vector<int>> cache;
+
+  static uint64_t key(int a, int b) { return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b; }
+  int vocab() const { return 256 + (int)merges.size() + 1; }
+  int end_of_text() const { return 256 + (int)merges.size(); }
+
+  void rebuild() {
+    bytes_of.assign(vocab(), ""); rank.clear(); cache.clear();
+    for (int b = 0; b < 256; b++) bytes_of[b] = std::string(1, (char)b);
+    for (size_t i = 0; i < merges.size(); i++) { bytes_of[256 + i] = bytes_of[merges[i].first] + bytes_of[merges[i].second]; rank[key(merges[i].first, merges[i].second)] = (int)i; }
+    bytes_of[end_of_text()] = kEndOfText;
+  }
+
+  // One piece -> tokens: merge the adjacent pair of lowest rank (the earliest learned) until none is left.
+  void encode_piece(std::string_view piece, std::vector<int>& out) {
+    const std::string k(piece); auto c = cache.find(k); if (c != cache.end()) { out.insert(out.end(), c->second.begin(), c->second.end()); return; }
+    std::vector<int> t; t.reserve(piece.size()); for (unsigned char ch : piece) t.push_back(ch);
+    while (t.size() > 1) {
+      int best = -1;
+      for (size_t i = 0; i + 1 < t.size(); i++) { auto r = rank.find(key(t[i], t[i + 1])); if (r != rank.end() && (best < 0 || r->second < best)) best = r->second; }
+      if (best < 0) break;
+      const int id = 256 + best; size_t w = 0;                       // replace every occurrence of that pair (left to right)
+      for (size_t i = 0; i < t.size();) { if (i + 1 < t.size() && t[i] == merges[best].first && t[i + 1] == merges[best].second) { t[w++] = id; i += 2; } else t[w++] = t[i++]; }
+      t.resize(w);
+    }
+    if (cache.size() < (1u << 20)) cache[k] = t;
+    out.insert(out.end(), t.begin(), t.end());
+  }
+
+  // Text -> tokens. The document separator "<|endoftext|>" becomes its own token (when special is true).
+  std::vector<int> encode(std::string_view text, bool special = true) {
+    std::vector<int> out; out.reserve(text.size() / 3 + 8); const std::string_view eot(kEndOfText);
+    size_t i = 0;
+    while (i < text.size()) {
+      size_t j = special ? text.find(eot, i) : std::string_view::npos; const size_t stop = j == std::string_view::npos ? text.size() : j;
+      for_pieces(text.substr(i, stop - i), [&](std::string_view p) { encode_piece(p, out); });
+      if (j == std::string_view::npos) break;
+      out.push_back(end_of_text()); i = j + eot.size();
+    }
+    return out;
+  }
+  std::string decode(const std::vector<int>& ids) const { std::string s; for (int id : ids) if (id >= 0 && id < (int)bytes_of.size()) s += bytes_of[id]; return s; }
+  std::string token_bytes(int id) const { return id >= 0 && id < (int)bytes_of.size() ? bytes_of[id] : std::string(); }
+
+  // The file: a line "swarmllm-bpe 1", a line with the number of merges, then one line per merge "first second". Plain text, so it can be read and diffed.
+  std::string serialize() const { std::ostringstream o; o << "swarmllm-bpe 1\n" << merges.size() << "\n"; for (auto& m : merges) o << m.first << ' ' << m.second << "\n"; return o.str(); }
+  static bool parse(const std::string& s, Tokenizer& t) {
+    std::istringstream in(s); std::string magic; int ver = 0; size_t n = 0; if (!(in >> magic >> ver >> n) || magic != "swarmllm-bpe" || ver != 1 || n > (1u << 20)) return false;
+    t = Tokenizer(); for (size_t i = 0; i < n; i++) { int a, b; if (!(in >> a >> b) || a < 0 || b < 0 || a >= 256 + (int)i || b >= 256 + (int)i) return false; t.merges.push_back({a, b}); }
+    t.rebuild(); return true;
+  }
+  std::string hash() const { return data::content_hash(serialize()); }   // what a model records about its tokenizer
+};
+
+// Learn `vocab_size - 257` merges from `text` (the vocabulary is 256 bytes + merges + the end-of-text token; vocab_size is that total, at least 257). Deterministic: the most frequent pair
+// first, ties by the smaller pair of ids. A pair must occur at least min_count times to be merged.
+inline Tokenizer train(std::string_view text, int vocab_size, long min_count = 2, const std::function<void(int, int)>& progress = nullptr) {
+  Tokenizer tk; const int want = std::max(0, vocab_size - 257);
+  // distinct pieces and how often each occurs (the end-of-text marker splits documents: it is not text)
+  std::unordered_map<std::string, long> counts; const std::string_view eot(kEndOfText); size_t i = 0;
+  while (i < text.size()) {
+    size_t j = text.find(eot, i); const size_t stop = j == std::string_view::npos ? text.size() : j;
+    for_pieces(text.substr(i, stop - i), [&](std::string_view p) { counts[std::string(p)]++; });
+    if (j == std::string_view::npos) break; i = j + eot.size();
+  }
+  struct Word { std::vector<int> t; long n; };
+  std::vector<std::string> keys; keys.reserve(counts.size()); for (auto& kv : counts) keys.push_back(kv.first);
+  std::sort(keys.begin(), keys.end());                                  // a fixed order: the result must not depend on the hash table
+  std::vector<Word> words; words.reserve(keys.size());
+  for (auto& k : keys) { Word w; w.n = counts[k]; for (unsigned char c : k) w.t.push_back(c); words.push_back(std::move(w)); }
+  std::unordered_map<uint64_t, long> pc; std::unordered_map<uint64_t, std::vector<int>> where;   // pair -> its count; pair -> the words that contain it
+  auto add_pairs = [&](int wi) { const auto& t = words[wi].t; for (size_t k = 0; k + 1 < t.size(); k++) { const uint64_t p = Tokenizer::key(t[k], t[k + 1]); pc[p] += words[wi].n; auto& v = where[p]; if (v.empty() || v.back() != wi) v.push_back(wi); } };
+  for (int wi = 0; wi < (int)words.size(); wi++) add_pairs(wi);
+  using Entry = std::pair<long, uint64_t>;                              // (count, pair): the heap's top is the highest count, then the SMALLEST pair
+  auto cmp = [](const Entry& a, const Entry& b) { return a.first != b.first ? a.first < b.first : a.second > b.second; };
+  std::priority_queue<Entry, std::vector<Entry>, decltype(cmp)> heap(cmp); for (auto& kv : pc) heap.push({kv.second, kv.first});
+  while ((int)tk.merges.size() < want && !heap.empty()) {
+    Entry top = heap.top(); heap.pop(); auto it = pc.find(top.second);
+    if (it == pc.end() || it->second != top.first) { if (it != pc.end() && it->second >= min_count) heap.push({it->second, top.second}); continue; }   // stale: the count changed since it was pushed
+    if (top.first < min_count) break;
+    const int a = (int)(top.second >> 32), b = (int)(top.second & 0xffffffffu), id = 256 + (int)tk.merges.size(); tk.merges.push_back({a, b});
+    std::vector<int> touched = where[top.second]; pc.erase(top.second); where.erase(top.second);
+    for (int wi : touched) {
+      auto& t = words[wi].t; const long n = words[wi].n; bool has = false; for (size_t k = 0; k + 1 < t.size(); k++) if (t[k] == a && t[k + 1] == b) { has = true; break; } if (!has) continue;
+      for (size_t k = 0; k + 1 < t.size(); k++) { const uint64_t p = Tokenizer::key(t[k], t[k + 1]); auto f = pc.find(p); if (f != pc.end()) f->second -= n; }   // take the word's pairs out ...
+      size_t w = 0; for (size_t k = 0; k < t.size();) { if (k + 1 < t.size() && t[k] == a && t[k + 1] == b) { t[w++] = id; k += 2; } else t[w++] = t[k++]; } t.resize(w);
+      for (size_t k = 0; k + 1 < t.size(); k++) { const uint64_t p = Tokenizer::key(t[k], t[k + 1]); long& c = pc[p]; c += n; auto& v = where[p]; if (v.empty() || v.back() != wi) v.push_back(wi); heap.push({c, p}); }   // ... and put the new ones in
+    }
+    if (progress && tk.merges.size() % 256 == 0) progress((int)tk.merges.size(), want);
+  }
+  tk.rebuild(); return tk;
+}
+
+}  // namespace bpe
+}  // namespace swarm

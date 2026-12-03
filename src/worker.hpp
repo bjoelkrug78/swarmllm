@@ -123,7 +123,7 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); maybe_elect(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
@@ -186,6 +186,21 @@ class Worker {
       std::lock_guard<std::mutex> lk(lmu_);
       if (!swarm_id_.empty() && i.swarm_id != swarm_id_) continue;
       if (i.term >= leader_term_ && (i.ctl_host != leader_host_ || i.ctl_port != leader_port_)) { leader_host_ = i.ctl_host; leader_port_ = i.ctl_port; leader_http_ = i.http_host + ":" + std::to_string(i.http_port); }
+    }
+  }
+  // Two masters of one swarm and the same term - all the nodes were started at once, and each, finding nobody leading, took the lead - are two leaders with two states. The masters announce
+  // themselves on the network every two seconds, so each hears the other: the one with the smaller control port stays (the rule of the LEADER message), a lower term always yields.
+  double last_rival_ = 0;
+  void check_rival() {
+    { std::lock_guard<std::mutex> lk(lmu_); if (child_ <= 0 || now_s() - last_rival_ < 3.0) return; last_rival_ = now_s(); }
+    for (auto& i : beacon::discover_all(0.9)) {
+      std::lock_guard<std::mutex> lk(lmu_);
+      if (child_ <= 0 || (!swarm_id_.empty() && i.swarm_id != swarm_id_)) continue;
+      if (i.ctl_port == leader_port_) continue;   // my own announcement (the control port of my master)
+      if (!(i.term > child_term_ || (i.term == child_term_ && i.ctl_port < leader_port_))) continue;
+      fprintf(stderr, "[worker %s] another master (%s:%d, term %lu) leads this swarm and wins: I end my master role and follow it\n", net::disp(o_.name).c_str(), i.ctl_host.c_str(), i.ctl_port, i.term);
+      kill(child_, SIGKILL); leader_term_ = i.term; if (i.term > cur_term_) { cur_term_ = i.term; voted_for_.clear(); persist_election(); }
+      leader_host_ = i.ctl_host; leader_port_ = i.ctl_port; leader_http_ = i.http_host + ":" + std::to_string(i.http_port); last_ok_ = now_s(); elect_wait_ = 0; break;
     }
   }
   void maybe_elect() {
@@ -1201,9 +1216,13 @@ class Worker {
       const unsigned long t = strtoul(shard.c_str(), nullptr, 10); std::string id, ch, hh, sw; int cp = 0, hp = 0; is >> id >> ch >> cp >> hh >> hp >> sw;
       std::lock_guard<std::mutex> lk(lmu_);
       if (t < leader_term_ || id == o_.name) return reply("OK ignored");
+      // Two nodes that stand at the same moment - the whole swarm restarted at once, each sees only itself alive - both win a term of their own, the SAME term: two leaders. The master with the
+      // smaller control port stays; the other yields (check_rival() applies the same rule to what the masters announce on the network, so both agree without a vote).
+      const bool rival = child_ > 0 && child_term_ == t && cp != leader_port_;   // (while my master runs, the leader is me: leader_port_ is its control port)
+      if (rival && leader_port_ < cp) { fprintf(stderr, "[worker %s] node %s also leads term %lu: I keep the master role (smaller control port)\n", net::disp(o_.name).c_str(), net::disp(id).c_str(), t); return reply("OK ignored"); }
       leader_term_ = t; if (t > cur_term_) { cur_term_ = t; voted_for_.clear(); persist_election(); }
       leader_host_ = ch; leader_port_ = cp; leader_http_ = hh + ":" + std::to_string(hp); last_ok_ = now_s(); elect_wait_ = 0;
-      if (child_ > 0 && child_term_ < t) kill(child_, SIGKILL);   // somebody else leads now: end my own master role
+      if (child_ > 0 && (child_term_ < t || rival)) { if (rival) fprintf(stderr, "[worker %s] node %s also leads term %lu and has the smaller control port: I end my master role and follow it\n", net::disp(o_.name).c_str(), net::disp(id).c_str(), t); kill(child_, SIGKILL); }   // somebody else leads now: end my own master role
       return reply("OK");
     }
     if (cmd == "WHO") { std::lock_guard<std::mutex> lk(lmu_); return reply("OK " + std::to_string(leader_term_) + " " + leader_host_ + ":" + std::to_string(leader_port_) + " " + leader_http_ + " " + swarm_id_); }
