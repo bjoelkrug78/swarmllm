@@ -28,7 +28,7 @@
 namespace swarm::auth {
 
 inline long unix_now() { return (long)time(nullptr); }
-inline std::string home_dir() { const char* h = getenv("HOME"); return h && *h ? h : "."; }
+inline std::string home_dir() { return os::home_dir(); }
 
 // ---- key files: the 32-byte seed as 64 hex characters, mode 0600 ---------------------------------------------------------------------------------------------
 inline bool save_key(const std::string& path, const crypto::KeyPair& k) {

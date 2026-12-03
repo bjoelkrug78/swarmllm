@@ -17,7 +17,6 @@
 #include <mutex>
 #include <set>
 #include <sstream>
-#include <sys/statvfs.h>
 #include <unistd.h>
 #include <thread>
 #include "backend.hpp"
@@ -903,9 +902,9 @@ class Master {
         .set("machine_fs_free_bytes", net_fs_free).set("machine_fs_total_bytes", net_fs_total)
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
-    Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
-      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
-        .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
+    Json mj = Json::object(); { std::error_code sec; const auto sp = std::filesystem::space(dir_, sec);
+      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", os::rss_bytes())
+        .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", os::load_average()).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)(sec ? 0 : sp.available)); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
       auto one = [&](const ReqInfo& r, bool done) { snprintf(idb, sizeof idb, "%08llx", (unsigned long long)(r.id & 0xffffffffull)); double secs = (done ? r.end : t) - r.start;

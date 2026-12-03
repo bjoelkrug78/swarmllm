@@ -11,16 +11,15 @@
 //   First shard "emb": payload = n int32 tokens, else n*d floats. Last shard "head": reply = logits
 //   of the last position, else n*d floats.
 #pragma once
+#include "os.hpp"
 #include <fcntl.h>
 #include <malloc.h>
 #include <signal.h>
-#include <sys/file.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
-#include <sys/statvfs.h>
-#include <sys/vfs.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>   // (to find out what kind of disk a directory is on)
+#include <sys/vfs.h>         // (and whether it is RAM)
+#endif
 #include <unistd.h>
 #include <array>
 #include <atomic>
@@ -92,7 +91,7 @@ class Worker {
     install_stop_handler();   // (before any thread of the node exists)
     fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
     lock_dir(); identity(); node_identity();
-    if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
+    os::set_nice(o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
     for (auto& e : fs::directory_iterator(o_.dir + "/data")) if (e.path().extension() == ".tmp") fs::remove(e.path());
     ram_rebuild(); last_train_ = now_s();
@@ -217,7 +216,7 @@ class Worker {
       if (i.ctl_port == leader_port_) continue;   // my own announcement (the control port of my master)
       if (!(i.term > child_term_ || (i.term == child_term_ && i.ctl_port < leader_port_))) continue;
       fprintf(stderr, "[worker %s] another master (%s:%d, term %lu) leads this swarm and wins: I end my master role and follow it\n", net::disp(o_.name).c_str(), i.ctl_host.c_str(), i.ctl_port, i.term);
-      kill(child_, SIGKILL); leader_term_ = i.term; if (i.term > cur_term_) { cur_term_ = i.term; voted_for_.clear(); persist_election(); }
+      os::kill_hard(child_); leader_term_ = i.term; if (i.term > cur_term_) { cur_term_ = i.term; voted_for_.clear(); persist_election(); }
       leader_host_ = i.ctl_host; leader_port_ = i.ctl_port; leader_http_ = i.http_host + ":" + std::to_string(i.http_port); last_ok_ = now_s(); elect_wait_ = 0; break;
     }
   }
@@ -251,21 +250,20 @@ class Worker {
     else { std::lock_guard<std::mutex> lk(lmu_); last_ok_ = now_s(); }   // try again after another timeout
   }
   void become_leader(unsigned long term, const std::vector<Peer>& peers) {
-    std::error_code ec; const std::string exe = fs::read_symlink("/proc/self/exe", ec).string();
-    if (ec) { fprintf(stderr, "[worker] cannot find my own executable to start the master role\n"); return; }
+    const std::string exe = os::exe_path();
+    if (exe.empty()) { fprintf(stderr, "[worker] cannot find my own executable to start the master role\n"); return; }
     std::string old_host; int old_port; { std::lock_guard<std::mutex> lk(lmu_); old_host = leader_host_; old_port = leader_port_; }
     const std::string af = o_.dir + "/leader.announce", sd = state_dir(), t = std::to_string(term), lh = o_.host.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0";
-    fs::remove(af, ec);
+    std::error_code ec; fs::remove(af, ec);
     std::string http_hint = "0"; { std::ifstream f(sd + "/master.txt"); std::string line; while (std::getline(f, line)) { std::istringstream ls(line); std::string k; int v; if (ls >> k >> v && k == "http_port") http_hint = std::to_string(v); } }
     if (http_hint == "0" && !o_.http_hint.empty()) http_hint = o_.http_hint;   // a swarm created here has no API port yet: the conventional one
-    const pid_t pid = fork();
-    if (pid < 0) { perror("fork"); return; }
-    if (pid == 0) { sig::unblock_all(); execl(exe.c_str(), "swarmllm", "master", "--dir", sd.c_str(), "--host", lh.c_str(), "--port", "0", "--http", http_hint.c_str(), "--term", t.c_str(), "--child", "--node-id", o_.name.c_str(), "--announce", af.c_str(), (char*)nullptr); _exit(127); }
+    const pid_t pid = (pid_t)os::spawn(exe, {"swarmllm", "master", "--dir", sd, "--host", lh, "--port", "0", "--http", http_hint, "--term", t, "--child", "--node-id", o_.name, "--announce", af});
+    if (pid < 0) { perror("spawn"); return; }
     int ctl = 0, http = 0;
-    for (int i = 0; i < 100; i++) { std::ifstream f(af); if (f >> ctl >> http) break; ctl = 0; if (waitpid(pid, nullptr, WNOHANG) == pid) { fprintf(stderr, "[worker] the master role could not start\n"); return; } usleep(100000); }
-    if (!ctl) { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); fprintf(stderr, "[worker] the master role did not come up in time\n"); return; }
+    for (int i = 0; i < 100; i++) { std::ifstream f(af); if (f >> ctl >> http) break; ctl = 0; if (os::reap(pid)) { fprintf(stderr, "[worker] the master role could not start\n"); return; } usleep(100000); }
+    if (!ctl) { os::kill_hard(pid); for (int w = 0; w < 50 && !os::reap(pid); w++) usleep(100000); fprintf(stderr, "[worker] the master role did not come up in time\n"); return; }
     { std::lock_guard<std::mutex> lk(lmu_); child_ = pid; child_term_ = term; leader_term_ = term; leader_host_ = o_.host; leader_port_ = ctl; leader_http_ = o_.host + ":" + std::to_string(http); last_ok_ = now_s(); }
-    std::thread([this, pid] { int st; waitpid(pid, &st, 0); std::lock_guard<std::mutex> lk(lmu_); if (child_ == pid) { child_ = -1; fprintf(stderr, "[worker %s] my master role has ended\n", net::disp(o_.name).c_str()); } }).detach();
+    std::thread([this, pid] { while (!os::reap(pid)) std::this_thread::sleep_for(std::chrono::milliseconds(200)); std::lock_guard<std::mutex> lk(lmu_); if (child_ == pid) { child_ = -1; fprintf(stderr, "[worker %s] my master role has ended\n", net::disp(o_.name).c_str()); } }).detach();
     if (!old_host.empty() && old_port > 0) net::rpc(old_host, old_port, "DEPOSE " + t, nullptr, 300, 500);   // the previous leader (even a frozen one: it reads this when it wakes up)
     const std::string msg = "LEADER " + t + " " + o_.name + " " + o_.host + " " + std::to_string(ctl) + " " + o_.host + " " + std::to_string(http) + " " + swarm_id_;
     for (auto& p : peers) if (p.id != o_.name) net::rpc(p.host, p.port, msg, nullptr, 300, 1000);
@@ -322,7 +320,7 @@ class Worker {
     } catch (std::exception& e) { why = e.what(); return false; }
   }
   pid_t spawn_trainer(const std::string& args) {
-    std::error_code ec; const std::string exe = fs::read_symlink("/proc/self/exe", ec).string(); if (ec) return -1;
+    const std::string exe = os::exe_path(); if (exe.empty()) return -1;
     std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; }
     std::vector<std::string> v = {"swarmllm", "dtrain"}; bool no_grow = false, has_grow = false;
     for (auto& t : intent::split(args)) { if (t == "--no-grow") no_grow = true; else { if (t == "--grow") has_grow = true; v.push_back(t); } }   // (the first occurrence of an option wins: the owner's own come first)
@@ -330,13 +328,8 @@ class Worker {
     const bool owner = fs::exists(o_.dir + "/owner.key");   // the owner's key if it is here, else this node's own key as an allowed trainer
     for (const char* t : {"--steps", "0", "--master", "", owner ? "--owner-key" : "--trainer-key", "", "--trainer-id", "", "--supervised", "--log-every", "50"}) v.push_back(t);
     for (size_t i = 0; i < v.size(); i++) { if (v[i] == "--master") v[i + 1] = http; else if (v[i] == "--owner-key") v[i + 1] = o_.dir + "/owner.key"; else if (v[i] == "--trainer-key") v[i + 1] = o_.dir + "/node.key"; else if (v[i] == "--trainer-id") v[i + 1] = trainer_id(); }
-    std::vector<char*> av; for (auto& s : v) av.push_back(const_cast<char*>(s.c_str())); av.push_back(nullptr);
     const std::string logf = o_.dir + "/trainer.log";
-    const pid_t pid = fork();
-    if (pid == 0) { const int fd = ::open(logf.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-      sig::unblock_all(); for (int f = 3; f < 1024; f++) close(f);   // (not the node's sockets and directory lock: they must end with the node, not with a trainer that outlives it)
-      execv(exe.c_str(), av.data()); _exit(127); }
-    return pid;
+    return (pid_t)os::spawn(exe, v, {logf, true});   // (the trainer does not inherit the node's sockets and directory lock: they must end with the node, not with a trainer that outlives it)
   }
   // May this node run the swarm's trainer? Yes if the owner's key is here, or if the owner has allowed THIS node to train (`ctl trainer allow NODE`: its own node key then signs the run, for training only).
   int may_train() {   // 0 no, 1 with the owner's key, 2 as an allowed trainer
@@ -354,13 +347,12 @@ class Worker {
         trainer_state_ = child > 0 ? 2 : (able ? 1 : 0);   // (told to the leader with every heartbeat)
         if (!able && child <= 0) continue;
         if (child > 0) {
-          int st = 0; const pid_t r = waitpid(child, &st, WNOHANG);
-          if (r == child || (r < 0 && errno == ECHILD)) {
+          int rc = -1;
+          if (os::reap(child, &rc)) {
             { std::lock_guard<std::mutex> lk(trmu_); trainer_pid_ = -1; } trainer_state_ = able ? 1 : 0; told = false;
-            const int rc = r == child ? (WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st)) : -1;
             backoff = (now_s() - started > 120) ? 5 : std::min(30.0, backoff * 2); next_try = now_s() + (rc == 0 ? 2.0 : backoff);
             fprintf(stderr, "[worker %s] the swarm's trainer has ended (exit %d, log: %s/trainer.log)%s\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str(), on && !down ? "; it will be started again" : ""); fflush(stderr);
-          } else if ((!on || args != running) && !told) { kill(child, SIGTERM); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), !able ? "this node may not train any more" : on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
+          } else if ((!on || args != running) && !told) { os::stop(child); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), !able ? "this node may not train any more" : on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
           continue;
         }
         if (!on || down || now_s() < next_try) continue;
@@ -376,9 +368,9 @@ class Worker {
   void stop_trainer_for_shutdown(int wait_s) {   // the trainer ends with a final snapshot, while this node (and the others) still work
     pid_t child; { std::lock_guard<std::mutex> lk(trmu_); shutting_down_ = true; child = trainer_pid_; }
     if (child <= 0) return;
-    kill(child, SIGTERM); fprintf(stderr, "[worker %s] stopping: the trainer ends with a final snapshot first\n", net::disp(o_.name).c_str()); fflush(stderr);
-    for (int i = 0; i < wait_s * 10; i++) { int st; const pid_t r = waitpid(child, &st, WNOHANG); if (r == child || (r < 0 && errno == ECHILD)) return; usleep(100000); }
-    kill(child, SIGKILL);
+    os::stop(child); fprintf(stderr, "[worker %s] stopping: the trainer ends with a final snapshot first\n", net::disp(o_.name).c_str()); fflush(stderr);
+    for (int i = 0; i < wait_s * 10; i++) { if (os::reap(child)) return; usleep(100000); }
+    os::kill_hard(child);
   }
   void install_stop_handler() {   // SIGTERM / SIGINT end a node cleanly: first the trainer it runs (with its final snapshot), then the node. One thread takes the signal (src/signals.hpp): no worker thread is interrupted.
     sig::on_stop([this] { stop_trainer_for_shutdown(180); fflush(stdout); fflush(stderr); _exit(0); });
@@ -386,7 +378,7 @@ class Worker {
   std::string node_assertion(const std::string& conn) { return auth::make_assertion(node_key_, o_.name, conn); }   // X-Swarm-Node value for a request from this machine
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.
     lock_fd_ = ::open((o_.dir + "/worker.lock").c_str(), O_CREAT | O_RDWR, 0644);
-    if (lock_fd_ >= 0 && flock(lock_fd_, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+    if (lock_fd_ >= 0 && os::lock_exclusive(lock_fd_) == os::Lock::Busy) {
       fprintf(stderr, "error: another worker is already using %s - a second worker on this machine needs its own --dir\n", o_.dir.c_str()); exit(1); }
   }
   void identity() {   // a random 128-bit ID, generated once and kept: a restart is the same node and finds its shards again
@@ -405,7 +397,7 @@ class Worker {
   size_t weight_cap_for(size_t kv) const { if (!o_.ram_quota) return (size_t)1 << 62; const size_t tr = ram_train_.load(); return o_.ram_quota > reserve_ + kv + tr ? o_.ram_quota - reserve_ - kv - tr : 0; }   // training state kept in RAM comes off the weight cache
   size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-  static size_t rss_bytes() { std::ifstream f("/proc/self/statm"); size_t a = 0, b = 0; f >> a >> b; return b * (size_t)sysconf(_SC_PAGESIZE); }
+  static size_t rss_bytes() { return os::rss_bytes(); }
   static void sync_drop(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; fdatasync(fd); posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }  // the disk tier must not secretly live in the page cache
   static std::string read_nocache(const std::string& p) {
     int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return {};
@@ -432,10 +424,14 @@ class Worker {
   std::mutex wmu_; std::map<long, size_t> wbuckets_; size_t write_budget_ = 0; std::string media_ = "unknown"; double wsaved_ = 0; bool wdirty_ = false;
   static long hour_now() { return (long)std::chrono::duration_cast<std::chrono::hours>(std::chrono::system_clock::now().time_since_epoch()).count(); }
   static std::string media_of(const std::string& dir) {   // "ssd", "hdd" or "unknown" (network file systems, tmpfs, ...)
+#ifdef __linux__
     struct stat st{}; if (stat(dir.c_str(), &st) != 0) return "unknown";
     const std::string b = "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
     for (const char* rel : {"/queue/rotational", "/../queue/rotational"}) { std::ifstream f(b + rel); int r; if (f >> r) return r ? "hdd" : "ssd"; }
     return "unknown";
+#else
+    (void)dir; return "ssd";   // (not asked of the system yet: most computers that run Windows have a solid-state disk)
+#endif
   }
   size_t written_24h() {
     std::lock_guard<std::mutex> lk(wmu_); const long h = hour_now(); size_t t = 0;
@@ -500,14 +496,19 @@ class Worker {
   }
   std::string ram_default_dir() const {   // keyed by the DATA DIRECTORY: a RAM state can only ever be adopted by the directory it belongs to
     if (!o_.ram_dir.empty()) return o_.ram_dir;
-    char h[32]; snprintf(h, sizeof h, "%012llx", (unsigned long long)(std::hash<std::string>{}(fs::absolute(o_.dir).string()) & 0xffffffffffffull)); return std::string("/dev/shm/swarmllm-") + h;
+    char h[32]; snprintf(h, sizeof h, "%012llx", (unsigned long long)(std::hash<std::string>{}(fs::absolute(o_.dir).string()) & 0xffffffffffffull)); return os::ram_root() + "/swarmllm-" + h;
   }
   std::atomic<double> last_train_{0};
   bool ram_ready() {   // callers hold mu_
     if (!ramdir_.empty()) return true;
+#ifdef __linux__
     const std::string d = ram_default_dir(); std::error_code ec; fs::create_directories(d, ec); if (ec) return false;
     struct statfs sf{}; if (statfs(d.c_str(), &sf) != 0) return false;
     if (o_.ram_dir.empty() && sf.f_type != 0x01021994 && sf.f_type != 0x858458f6) return false;   // not tmpfs/ramfs: the point is RAM, never a disk directory
+#else
+    if (o_.ram_dir.empty()) return false;   // no tmpfs here: the working state of training stays in ordinary files (a directory on a disk would defeat the point of the RAM mode); --ram-dir names a RAM disk if there is one
+    const std::string d = o_.ram_dir; std::error_code ec; fs::create_directories(d, ec); if (ec) return false;
+#endif
     { std::ofstream f(d + "/owner"); f << fs::absolute(o_.dir).string() << "\n"; }
     ramdir_ = d; return true;
   }
@@ -538,7 +539,7 @@ class Worker {
     if (!have(s)) return "missing";
     if (!ram_ready()) return "disk";
     std::error_code ec; const size_t w = fs::file_size(dpath(s, ".bin"), ec), o = fs::exists(dpath(s, ".opt")) ? fs::file_size(dpath(s, ".opt"), ec) : 2 * w, need = 2 * (w + o);   // live + the staged update next to it
-    struct statvfs vf{}; if (statvfs(ramdir_.c_str(), &vf) != 0 || (size_t)vf.f_bavail * vf.f_frsize < need) return "disk";
+    { std::error_code sec; const auto sp = fs::space(ramdir_, sec); if (sec || (size_t)sp.available < need) return "disk"; }
     if (o_.ram_quota && ram_train_.load() + need > o_.ram_quota * 6 / 10) return "disk";   // leave the weight cache and the KV caches their room
     for (const char* e : {".bin", ".opt", ".ver"}) if (fs::exists(dpath(s, e))) { fs::copy_file(dpath(s, e), ramdir_ + "/" + s + e, fs::copy_options::overwrite_existing, ec); if (ec) return "disk"; }   // .ver last
     { std::lock_guard<std::mutex> lk(rmu_); ramset_.insert(s); } ram_active_ = true; cache_.invalidate_family(s); return "ram";
@@ -914,8 +915,8 @@ class Worker {
     std::ostringstream l;
     l << "HELLO " << o_.name << ' ' << o_.host << ' ' << o_.port << ' ' << o_.disk_quota << ' ' << u << ' ' << o_.ram_quota << ' ' << (cache_.resident_bytes() + ram_train_.load()) << ' ' << kvb << ' '
       << st.hits << ' ' << st.misses << ' ' << st.prefetch_loads << ' ' << st.evictions << ' ' << st.read_bytes << ' ' << (long)(st.stall_s * 1000) << ' ' << o_.threads << ' ' << rss_bytes() << ' ' << weight_cap_for(kvb);
-    struct statvfs vf{}; statvfs(o_.dir.c_str(), &vf); struct stat sd{}; stat(o_.dir.c_str(), &sd); double la[1] = {0}; getloadavg(la, 1);   // the machine this node runs on
-    l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
+    std::error_code sec; const auto sp = fs::space(o_.dir, sec); struct stat sd{}; stat(o_.dir.c_str(), &sd); const double la0 = os::load_average();   // the machine this node runs on
+    l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la0 * 100) << ' ' << (size_t)(sec ? 0 : sp.available) << ' ' << (size_t)(sec ? 0 : sp.capacity) << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
     l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class();   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)

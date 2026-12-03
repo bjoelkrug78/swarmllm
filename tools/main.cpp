@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <sys/prctl.h>
+#include "os.hpp"
 #include "beacon.hpp"
 #include "master.hpp"
 #include "server.hpp"
@@ -133,7 +133,7 @@ static int cmd_backup() {
   h.config = std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff);
   std::vector<std::string> given; for (auto& d : drives) given.push_back(d);
   backup::Writer w(h, name, given, maxv, [&](int n) -> std::string {   // the volume is full: ask for the next drive (when there is somebody to ask)
-    if (!isatty(0)) return ""; fprintf(stderr, "\nvolume %d is full. Connect the next drive and type its directory (q to stop): ", n - 1); fflush(stderr);
+    if (!os::is_tty(0)) return ""; fprintf(stderr, "\nvolume %d is full. Connect the next drive and type its directory (q to stop): ", n - 1); fflush(stderr);
     std::string l; if (!std::getline(std::cin, l) || l == "q" || l.empty()) return ""; return l; });
   std::map<std::string, std::pair<std::string, int>> addr;   // alive nodes
   for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; const auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
@@ -450,7 +450,7 @@ static bool print_hibernation(const std::string& dir) {
   printf("  %s\n", intent ? ("the swarm trains by itself (" + (args.empty() ? std::string("default options") : args) + "): as soon as the model is whole again and a node that holds the owner's key is up, training goes on from the last snapshot").c_str() : "training: off (swarmllm ctl train on makes the swarm train by itself)");
   return true;
 }
-static std::string node_dir_for_status() { const char* home = getenv("HOME"); return opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); }
+static std::string node_dir_for_status() { const std::string home_s = os::home_dir(); const char* home = home_s.c_str(); return opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); }
 
 // What to show for a node/route/copy entry: its short label (random worker IDs are long), else the name.
 static std::string lab(const Json& j, const char* base) { std::string l = j.get("label").s; return l.empty() ? j.get(base).s : l; }
@@ -616,7 +616,7 @@ static std::string make_owner_key(const std::string& path) {
 static std::string resolve_api() {
   const std::string given = opt("--node", opt("--master", ""));
   if (!given.empty()) { try { http_call(given, "GET", "/health"); return given; } catch (std::exception&) { throw std::runtime_error("no answer from " + given); } }
-  const char* home = getenv("HOME"); const std::string dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker");
+  const std::string home_s = os::home_dir(); const char* home = home_s.c_str(); const std::string dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker");
   { std::ifstream f(dir + "/api.port"); int p = 0; if (f >> p && p > 0) { const std::string a = "127.0.0.1:" + std::to_string(p); try { http_call(a, "GET", "/health"); return a; } catch (std::exception&) {} } }
   throw std::runtime_error("no node of the swarm is running on this machine: the swarm is used by running a node of it (swarmllm node --disk .. --ram .. --threads ..); or pass --node HOST:PORT, the API address a node prints when it starts (with --token if that node is not on this machine)");
 }
@@ -654,7 +654,7 @@ static int cmd_ask() {
 }
 // swarmllm chat [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]: a conversation in the terminal (/quit, /reset, /temp T, /max N).
 static int cmd_chat() {
-  const std::string addr = resolve_api(); Json messages = Json::array(); double temp = optd("--temperature", 0.8); int maxt = (int)optd("--max-tokens", 200); const bool tty = isatty(0);
+  const std::string addr = resolve_api(); Json messages = Json::array(); double temp = optd("--temperature", 0.8); int maxt = (int)optd("--max-tokens", 200); const bool tty = os::is_tty(0);
   if (tty) printf("chatting with the swarm through %s\n(a small BASE model: it continues text, it does not follow instructions. /quit to leave, /reset to forget, /temp T, /max N)\n", addr.c_str());
   std::string line;
   for (;;) {
@@ -693,7 +693,7 @@ static bool write_conf(const std::vector<std::string>& args) {
   for (auto& a : args) f << a << "\n"; return (bool)f;
 }
 static std::string line_of(const std::vector<std::string>& args) { std::string s = "swarmllm"; for (auto& a : args) s += " " + (a.find(' ') == std::string::npos ? a : "'" + a + "'"); return s; }
-static size_t mem_total_bytes() { std::ifstream f("/proc/meminfo"); std::string k; size_t v = 0; std::string unit; while (f >> k >> v >> unit) if (k == "MemTotal:") return v * 1024; return 0; }
+static size_t mem_total_bytes() { return os::mem_total_bytes(); }
 // Returns the arguments of `swarmllm node ...` that the person chose (empty: nothing to start). `in` is where the answers come from (a terminal, or a pipe in the tests).
 static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   auto ask = [&](const std::string& q, const std::string& def) -> std::string {
@@ -705,8 +705,8 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   printf("\nswarmllm - a language model that lives on many computers\n\n"
          "This computer can become a NODE of the swarm. A node keeps a part of the model on its disk, computes with some of its CPU threads and answers requests. You decide how much of this\n"
          "machine it may use; it will never use more than you say here, and you can stop it any time (Ctrl-C: it finishes cleanly).\n\n");
-  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); struct statvfs vf{}; const std::string home = auth::home_dir(); std::error_code ec; std::filesystem::create_directories(home + "/.swarmllm", ec);
-  const size_t freeb = statvfs((home + "/.swarmllm").c_str(), &vf) == 0 ? (size_t)vf.f_bavail * vf.f_frsize : 0;
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); const std::string home = auth::home_dir(); std::error_code ec; std::filesystem::create_directories(home + "/.swarmllm", ec);
+  const std::error_code ec0 = ec; const auto spc = std::filesystem::space(home + "/.swarmllm", ec); const size_t freeb = ec ? 0 : (size_t)spc.available; (void)ec0;
   printf("This computer has %u CPU threads, %s of memory and %s free on the disk that holds your home directory.\n\n", hw, hs((double)ram).c_str(), hs((double)freeb).c_str());
   std::vector<std::string> a = {"node"};
   const std::string dir = ask("Where may the node keep its data (the model's pieces)?", home + "/.swarmllm/worker"); a.push_back("--dir"); a.push_back(dir);
@@ -757,8 +757,8 @@ int main(int argc, char** argv) {
   if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
     const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
     if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: swarmllm setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
-    else if (!again && !isatty(0)) { fprintf(stderr, "swarmllm takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: swarmllm node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
-    else { try { A = interactive_setup(std::cin, isatty(0)); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; } if (A.empty()) return 0; }
+    else if (!again && !os::is_tty(0)) { fprintf(stderr, "swarmllm takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: swarmllm node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
+    else { try { A = interactive_setup(std::cin, os::is_tty(0)); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; } if (A.empty()) return 0; }
   }
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
   auth::trainer_key_override() = opt("--trainer-key", "");   // the node key of a node the owner allowed to train (the swarm runs its trainer with it)
@@ -814,7 +814,7 @@ int main(int argc, char** argv) {
       for (auto& a : A) if (a == "--batch") m.set_batching(true);
       m.set_host_node(opt("--node-id", ""));   // set when a node runs this master: requests from this machine are that node's operator's
       unsigned long term = (unsigned long)optd("--term", 0);
-      if (child) prctl(PR_SET_PDEATHSIG, SIGKILL);   // the master role ends with the worker that runs it
+      if (child) os::die_with_parent();   // the master role ends with the worker that runs it
       else {
         unsigned long seen = 0; std::string where;
         if (other_leader_alive(mdir, m.swarm_id(), seen, where)) {
@@ -839,7 +839,7 @@ int main(int argc, char** argv) {
       size_t disk = parse_size(disk_arg), ram = parse_size(opt("--ram", "1G"));
       if ((disk == 0 || disk > kDisk) && !force) { fprintf(stderr, "worker disk quota clamped to 8G (asked for %s; pass --force-quota to override)\n", disk_arg.c_str()); disk = kDisk; }
       if ((ram == 0 || ram > kRam) && !force) { fprintf(stderr, "worker RAM quota clamped to 1G (asked for %s; pass --force-quota to override)\n", opt("--ram", "unlimited").c_str()); ram = kRam; }
-      const char* home = getenv("HOME");
+      const std::string home_s = os::home_dir(); const char* home = home_s.c_str();
       WorkerOpts wo; wo.name = opt("--name", ""); wo.host = opt("--host", ""); wo.advertise = opt("--advertise", ""); wo.port = (int)optd("--port", 0);
       { const std::string wb = opt("--write-budget", "auto"); wo.write_budget = wb == "auto" ? -1 : (long long)parse_size(wb); }   // bytes per 24 h for deferrable writes; 0 = unlimited
       wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
@@ -887,9 +887,9 @@ int main(int argc, char** argv) {
     if (A[0] == "dtrain") {   // distributed training over the worker pipeline
       sig::block_stop_signals(); sig::on_stop([] { DistTrainer::request_stop(); });   // (a standing run is stopped by SIGINT / SIGTERM: taken by one thread, so no request of the run is interrupted)
       if (!require_verified_numerics()) return 3;   // (after the signals are taken: the self-test starts the thread pool)
-      if (has_flag("--supervised")) prctl(PR_SET_PDEATHSIG, SIGKILL);   // run by a node (the swarm trains by itself): it ends with that node
+      if (has_flag("--supervised")) os::die_with_parent();   // run by a node (the swarm trains by itself): it ends with that node
       DTrainOpts o; o.trainer = opt("--trainer-id", "");
-      if (o.trainer.empty()) { char hn[128] = "host"; gethostname(hn, sizeof hn - 1); o.trainer = std::string("t-") + hn + "-" + std::to_string((long)getuid()); }
+      if (o.trainer.empty()) { char hn[128] = "host"; gethostname(hn, sizeof hn - 1); o.trainer = std::string("t-") + hn + "-" + std::to_string(os::user_tag()); }
       // (a run is named after its machine and user: running the same command again after a crash is the SAME trainer, it takes over at once; another machine's run waits for the first to be gone)
       o.master = resolve_http(opt("--master", "")); o.data = opt("--data", ""); o.steps = (int)optd("--steps", 100); o.batch = (int)optd("--batch", 8);
       o.lr = (float)optd("--lr", 3e-3); o.seed = (uint64_t)optd("--seed", 42); o.log_every = (int)optd("--log-every", 1); o.retries = (int)optd("--retries", 6); o.stop_after = (int)optd("--stop-after", 0);

@@ -4,6 +4,22 @@
 // the first one runs `first` (in a thread of its own, so that waiting for something does not stop the second signal from being seen); a second one ends the process at once.
 // block_stop_signals() must run before the process starts any other thread (the signal mask is inherited), which is why commands call it first thing.
 #pragma once
+#ifdef _WIN32
+// Windows has no SIGTERM and no signal masks: a console program is told to stop by a control event (Ctrl+C, Ctrl+Break - which a parent sends to a child it has started in a group of its own - closing the
+// window, shutting down). The first one runs `first` in a thread of its own; a second one ends the process at once.
+#include <windows.h>
+#include <atomic>
+#include <functional>
+#include <thread>
+namespace swarm::sig {
+inline void block_stop_signals() {}
+inline void unblock_all() {}
+inline void on_stop(std::function<void()> first) {
+  static std::function<void()> f; static std::atomic<int> n{0}; f = std::move(first);
+  SetConsoleCtrlHandler([](DWORD t) -> BOOL { if (t != CTRL_C_EVENT && t != CTRL_BREAK_EVENT && t != CTRL_CLOSE_EVENT && t != CTRL_SHUTDOWN_EVENT) return FALSE; if (++n == 1) std::thread(f).detach(); else _exit(130); return TRUE; }, TRUE);
+}
+}  // namespace swarm::sig
+#else
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
@@ -25,3 +41,4 @@ inline void on_stop(std::function<void()> first) {
 }
 
 }  // namespace swarm::sig
+#endif

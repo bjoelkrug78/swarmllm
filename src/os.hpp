@@ -6,7 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +19,7 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <psapi.h>
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -24,8 +28,16 @@
 #include <sys/types.h>
 #else
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -63,6 +75,61 @@ inline void unmap(uint8_t* base, size_t, void* handle) { FlushViewOfFile(base, 0
 inline void advise_willneed(uint8_t*, size_t) {}
 inline void advise_dontneed(uint8_t*, size_t) {}
 inline void drop_file_cache(int) {}
+
+// ---- the system this program runs on -------------------------------------------------------------------------------------------------------------------------------------------------------------
+inline std::string exe_path() {   // the file this program was started from
+  wchar_t w[4096]; const DWORD n = GetModuleFileNameW(nullptr, w, 4096); if (n == 0 || n >= 4096) return "";
+  const int len = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr); std::string out((size_t)len, '\0'); WideCharToMultiByte(CP_UTF8, 0, w, (int)n, &out[0], len, nullptr, nullptr); return out;
+}
+inline std::string home_dir() { const char* h = getenv("HOME"); if (!h || !*h) h = getenv("USERPROFILE"); return h && *h ? h : "."; }
+inline size_t rss_bytes() { PROCESS_MEMORY_COUNTERS pmc{}; return GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc) ? (size_t)pmc.WorkingSetSize : 0; }
+inline double load_average() { return 0; }   // (Windows has no load average)
+inline size_t mem_total_bytes() { MEMORYSTATUSEX m{}; m.dwLength = sizeof m; return GlobalMemoryStatusEx(&m) ? (size_t)m.ullTotalPhys : 0; }
+inline bool is_tty(int fd) { return _isatty(fd) != 0; }
+inline void set_nice(int n) { if (n > 0) SetPriorityClass(GetCurrentProcess(), n >= 10 ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS); }   // politer to whatever else runs: every thread started from now on
+inline std::string ram_root() { char t[MAX_PATH + 1]; const DWORD n = GetTempPathA(MAX_PATH, t); std::string r(t, n); while (!r.empty() && (r.back() == '\\' || r.back() == '/')) r.pop_back(); return r; }   // (no tmpfs: a directory in the temp folder)
+inline long user_tag() { return 0; }
+enum class Lock { Held, Busy, Error };
+inline Lock lock_exclusive(int fd) {   // an exclusive lock on the file that lives as long as the descriptor: a second program that asks is told Busy
+  OVERLAPPED o{}; return LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &o) ? Lock::Held : (GetLastError() == ERROR_LOCK_VIOLATION ? Lock::Busy : Lock::Error);
+}
+inline void unlock(int fd) { OVERLAPPED o{}; UnlockFileEx((HANDLE)_get_osfhandle(fd), 0, 1, 0, &o); }
+inline void die_with_parent() {}   // (the parent puts its children in a job object that ends them with it, see spawn)
+
+// Child programs: the node starts the leader role and the trainer as programs of their own, asks them to stop (a final snapshot) or ends them.
+struct SpawnOpts { std::string log_file; bool close_fds = false; };
+inline std::string quote_arg(const std::string& a) {   // CommandLineToArgvW's rules
+  if (!a.empty() && a.find_first_of(" \t\n\v\"") == std::string::npos) return a;
+  std::string q = "\""; size_t bs = 0;
+  for (char c : a) { if (c == '\\') { bs++; continue; } if (c == '"') { q.append(bs * 2 + 1, '\\'); q += '"'; } else { q.append(bs, '\\'); q += c; } bs = 0; }
+  q.append(bs * 2, '\\'); q += '"'; return q;
+}
+inline std::map<DWORD, HANDLE>& procs() { static std::map<DWORD, HANDLE> m; return m; }
+inline std::mutex& procs_mu() { static std::mutex m; return m; }
+inline long spawn(const std::string& exe, const std::vector<std::string>& args, const SpawnOpts& o = {}) {
+  static HANDLE job = [] { HANDLE j = CreateJobObjectA(nullptr, nullptr); JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{}; li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof li); return j; }();
+  std::string cmd = quote_arg(exe); for (size_t i = 1; i < args.size(); i++) cmd += " " + quote_arg(args[i]);
+  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE}; HANDLE hin = GetStdHandle(STD_INPUT_HANDLE), hout = GetStdHandle(STD_OUTPUT_HANDLE), herr = GetStdHandle(STD_ERROR_HANDLE), logh = INVALID_HANDLE_VALUE;
+  if (!o.log_file.empty()) { logh = CreateFileA(o.log_file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (logh != INVALID_HANDLE_VALUE) hout = herr = logh; }
+  HANDLE hl[3]; DWORD nh = 0;   // only these handles are inherited: not the node's sockets and directory lock, they must end with the node
+  for (HANDLE h : {hin, hout, herr}) { if (!h || h == INVALID_HANDLE_VALUE) continue; bool dup = false; for (DWORD i = 0; i < nh; i++) if (hl[i] == h) dup = true; if (!dup) { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); hl[nh++] = h; } }
+  STARTUPINFOEXA si{}; si.StartupInfo.cb = sizeof si; si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = hin; si.StartupInfo.hStdOutput = hout; si.StartupInfo.hStdError = herr;
+  SIZE_T sz = 0; InitializeProcThreadAttributeList(nullptr, 1, 0, &sz); std::vector<char> attr(sz); si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attr.data();
+  InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &sz); if (nh) UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, hl, nh * sizeof(HANDLE), nullptr, nullptr);
+  PROCESS_INFORMATION pi{}; const BOOL ok = CreateProcessA(exe.c_str(), &cmd[0], nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED, nullptr, nullptr, &si.StartupInfo, &pi);
+  DeleteProcThreadAttributeList(si.lpAttributeList); if (logh != INVALID_HANDLE_VALUE) CloseHandle(logh);
+  if (!ok) return -1;
+  AssignProcessToJobObject(job, pi.hProcess); ResumeThread(pi.hThread); CloseHandle(pi.hThread);
+  { std::lock_guard<std::mutex> lk(procs_mu()); procs()[pi.dwProcessId] = pi.hProcess; } return (long)pi.dwProcessId;
+}
+inline bool reap(long pid, int* rc = nullptr) {   // has it ended? (and then forget it)
+  HANDLE h = nullptr; { std::lock_guard<std::mutex> lk(procs_mu()); auto it = procs().find((DWORD)pid); if (it != procs().end()) h = it->second; }
+  if (!h) { if (rc) *rc = -1; return true; }
+  if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) return false;
+  DWORD code = 0; GetExitCodeProcess(h, &code); if (rc) *rc = (int)code; CloseHandle(h); { std::lock_guard<std::mutex> lk(procs_mu()); procs().erase((DWORD)pid); } return true;
+}
+inline void stop(long pid) { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, (DWORD)pid); }   // the child's stop handler (src/signals.hpp) takes it like SIGTERM
+inline void kill_hard(long pid) { HANDLE h = nullptr; { std::lock_guard<std::mutex> lk(procs_mu()); auto it = procs().find((DWORD)pid); if (it != procs().end()) h = it->second; } if (h) TerminateProcess(h, 1); }
 #else
 inline bool random_bytes(void* p, size_t n) { FILE* f = fopen("/dev/urandom", "rb"); const size_t got = f ? fread(p, 1, n, f) : 0; if (f) fclose(f); return got == n; }
 inline uint64_t file_size(int fd) { struct stat st; return fstat(fd, &st) == 0 ? (uint64_t)st.st_size : 0; }
@@ -80,6 +147,46 @@ inline void unmap(uint8_t* base, size_t size, void*) { msync(base, size, MS_SYNC
 inline void advise_willneed(uint8_t* p, size_t n) { madvise(p, n, MADV_WILLNEED); }
 inline void advise_dontneed(uint8_t* p, size_t n) { madvise(p, n, MADV_DONTNEED); }
 inline void drop_file_cache(int fd) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); }
+// ---- the system this program runs on -------------------------------------------------------------------------------------------------------------------------------------------------------------
+inline std::string exe_path() { char b[4096]; const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1); return n > 0 ? std::string(b, (size_t)n) : std::string(); }
+inline std::string home_dir() { const char* h = getenv("HOME"); return h && *h ? h : "."; }
+inline size_t rss_bytes() { FILE* f = fopen("/proc/self/statm", "r"); unsigned long a = 0, b = 0; if (f) { if (fscanf(f, "%lu %lu", &a, &b) != 2) b = 0; fclose(f); } return (size_t)b * (size_t)sysconf(_SC_PAGESIZE); }
+inline double load_average() { double la[1] = {0}; getloadavg(la, 1); return la[0]; }
+inline size_t mem_total_bytes() { FILE* f = fopen("/proc/meminfo", "r"); size_t v = 0; if (f) { char k[64], u[16]; unsigned long long x; while (fscanf(f, "%63s %llu %15s", k, &x, u) >= 2) if (!strcmp(k, "MemTotal:")) { v = (size_t)x * 1024; break; } fclose(f); } return v; }
+inline bool is_tty(int fd) { return isatty(fd) != 0; }
+inline void set_nice(int n) { if (n > 0) setpriority(PRIO_PROCESS, 0, n); }   // this thread and every thread started from now on
+inline std::string ram_root() { return "/dev/shm"; }
+inline long user_tag() { return (long)getuid(); }
+enum class Lock { Held, Busy, Error };
+inline Lock lock_exclusive(int fd) { if (flock(fd, LOCK_EX | LOCK_NB) == 0) return Lock::Held; return errno == EWOULDBLOCK ? Lock::Busy : Lock::Error; }
+inline void unlock(int fd) { flock(fd, LOCK_UN); }
+inline void die_with_parent() {
+#ifdef __linux__
+  prctl(PR_SET_PDEATHSIG, SIGKILL);   // the child ends with the process that started it
+#endif
+}
+
+// Child programs: the node starts the leader role and the trainer as programs of their own, asks them to stop (a final snapshot) or ends them.
+struct SpawnOpts { std::string log_file; bool close_fds = false; };
+inline long spawn(const std::string& exe, const std::vector<std::string>& args, const SpawnOpts& o = {}) {
+  std::vector<char*> av; for (auto& s : args) av.push_back(const_cast<char*>(s.c_str())); av.push_back(nullptr);
+  const pid_t pid = fork(); if (pid < 0) return -1;
+  if (pid == 0) {
+    if (!o.log_file.empty()) { const int fd = ::open(o.log_file.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) ::close(fd); } }
+    sigset_t none; sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &none, nullptr);   // (a program that is started must not inherit blocked stop signals)
+    if (o.close_fds) for (int f = 3; f < 1024; f++) ::close(f);                         // (not the node's sockets and directory lock: they must end with the node, not with a child that outlives it)
+    execv(exe.c_str(), av.data()); _exit(127);
+  }
+  return pid;
+}
+inline bool reap(long pid, int* rc = nullptr) {   // has it ended? (and then forget it); rc: its exit code, 128 + the signal if it was killed, -1 if unknown
+  int st = 0; const pid_t r = waitpid((pid_t)pid, &st, WNOHANG);
+  if (r == (pid_t)pid) { if (rc) *rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st); return true; }
+  if (r < 0 && errno == ECHILD) { if (rc) *rc = -1; return true; }
+  return false;
+}
+inline void stop(long pid) { kill((pid_t)pid, SIGTERM); }
+inline void kill_hard(long pid) { kill((pid_t)pid, SIGKILL); }
 #endif
 
 }  // namespace swarm::os
