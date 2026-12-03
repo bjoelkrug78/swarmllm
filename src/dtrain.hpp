@@ -385,8 +385,9 @@ class DistTrainer {
   // The calls that switch the leader's mode (and release it again) must not be lost: tried up to three times, half a second apart (a leader that is busy answers 503, or not at all, for a moment).
   std::string admin_retry(const char* path, const std::string& body) {
     for (int i = 0; i < 3; i++) {
-      try { std::string r = auth::admin_call(o_.master, path, body); if (!r.empty()) return r; } catch (std::exception& e) { if (i == 2) throw; fprintf(stderr, "%s: %s - again\n", path, e.what()); }
-      fprintf(stderr, "%s: the leader answered '%s' - again\n", path, net::last_http_status().c_str()); std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      const auto t0 = std::chrono::steady_clock::now(); auto ms = [&] { return (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
+      try { std::string r = auth::admin_call(o_.master, path, body); if (!r.empty()) return r; } catch (std::exception& e) { if (i == 2) throw; fprintf(stderr, "%s: %s after %ld ms - again\n", path, e.what(), ms()); }
+      fprintf(stderr, "%s: the leader answered '%s' after %ld ms - again\n", path, net::last_http_status().c_str(), ms()); std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     return std::string();   // (the caller's JSON parse then fails with the reason)
   }

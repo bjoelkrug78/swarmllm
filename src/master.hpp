@@ -1056,7 +1056,8 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/trainer") { try { int cd = 200; out = m_.set_trainer(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/intent") { try { int cd = 200; out = m_.set_intent(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/training") {
-      try { Json bj = Json::parse(body); bool on = bj.get("on").b; std::string msg; bool ok = m_.set_training(on, msg, bj.get("trainer").s); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      try { Json bj = Json::parse(body); bool on = bj.get("on").b; std::string msg; const auto t0 = std::chrono::steady_clock::now(); bool ok = m_.set_training(on, msg, bj.get("trainer").s); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump();
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); if (sec > 1.5) fprintf(stderr, "[master] training mode %s took %.1f s: %s\n", on ? "on" : "off", sec, msg.c_str()); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
