@@ -7,10 +7,28 @@ LIBS="-lbcrypt -lws2_32 -lpsapi"
 DRIVE=$(pwd -W | cut -c1-1 | tr A-Z a-z); mkdir -p /$DRIVE/tmp   # (the tests write to /tmp: for a native Windows program that is the root of the current drive)
 for t in test_fmath test_basic test_model test_kernels test_growth test_crypto test_secure test_backup test_data test_budget test_bpe test_netsec; do
   echo "=== $t"; clang++ $FLAGS tests/$t.cpp -o out/$t.exe $LIBS > out/$t.cc 2>&1; grep -E 'error|fatal' out/$t.cc 2>/dev/null | sed 's#^.*/##' | cut -c1-170 | head -6 | sed "s/^/$t: /" >> out/test_errors.txt
-  if [ -f out/$t.exe ]; then ./out/$t.exe > out/$t.out 2>&1; echo "$t rc=$?"; tail -3 out/$t.out; else echo "$t: did not compile"; fi
+  if [ -f out/$t.exe ]; then ./out/$t.exe > out/$t.out 2>&1; rc=$?; echo "$t rc=$rc"; tail -3 out/$t.out; [ $rc = 0 ] || tail -6 out/$t.out | cut -c1-160 | sed "s/^/$t: /" >> out/test_errors.txt; else echo "$t: did not compile"; fi
 done
 
 echo "=== the whole program: tools/main.cpp"
 clang++ $FLAGS tools/main.cpp -o out/swarmllm.exe $LIBS -static > out/main.log 2>&1; echo "main.cpp exit $?"
 grep -E "error|fatal" out/main.log | sed 's#^.*src/##' | cut -c1-175 | head -30 > out/main_errors.txt; cat out/main_errors.txt
 echo "errors: $(grep -c -E 'error|fatal' out/main.log)"
+
+if [ -f out/swarmllm.exe ]; then
+EXE=./out/swarmllm.exe
+echo ">> version: $($EXE version 2>&1 | tr '\n' ' ' | cut -c1-170)"
+seq 1 3000 > out/check.txt
+$EXE init out/m --nodes 1 --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --seed 3 > out/init.log 2>&1; echo ">> init rc=$?"
+$EXE train out/m --data out/check.txt --steps 25 --batch 4 --lr 3e-3 --log-every 100000 > out/train.log 2>&1; echo ">> train rc=$? $(tail -3 out/train.log | head -1)"
+echo ">> weights: $($EXE sum out/m 2>&1 | cut -c1-40)    (Linux: 788b776f9048268f)"
+export SWARMLLM_BEACON_PORT=47777
+$EXE node --dir out/n1 --disk 1G --ram 256M --threads 2 --new --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --replication 1 > out/n1.log 2>&1 &
+for i in $(seq 1 30); do sleep 2; [ -s out/n1/api.port ] && break; done; API=127.0.0.1:$(cat out/n1/api.port 2>/dev/null)
+for i in $(seq 1 30); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
+echo ">> node: health '$($EXE ctl $API health 2>&1 | head -1)' after about $((i*2)) s, api $API"
+$EXE ctl $API status 2>&1 | head -5 | cut -c1-150 | sed 's/^/>> /'
+echo ">> ask: $($EXE ask "The swarm " --max-tokens 8 --node $API 2>&1 | head -c 90 | tr '\n' ' ')"
+echo ">> node log:"; tail -14 out/n1.log | cut -c1-170 | sed 's/^/>>   /'
+taskkill //F //IM swarmllm.exe > /dev/null 2>&1
+fi
