@@ -90,7 +90,7 @@ class Worker {
     // everything the step used stays in the arenas for good - and malloc_trim cannot return the top of an arena that is not the main one. Measured on a node whose shards
     // are 28 MB: ~200 MB resident for ever, of which 0.7 MB was in use. With ONE arena (the main one: its top is trimmed by malloc_trim) an idle node is back to its
     // 6 MB, the peak during training is a third of what it was, and neither training nor serving is slower (docs/DESIGN.md, "Space"). SWARMLLM_MALLOC=default: glibc's own.
-    if (!getenv("SWARMLLM_MALLOC")) mallopt(M_ARENA_MAX, 1);
+    if (!getenv("SWARMLLM_MALLOC")) os::limit_malloc_arenas();
     install_stop_handler();   // (before any thread of the node exists)
     fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
     lock_dir(); identity(); node_identity(); init_update();
@@ -458,22 +458,22 @@ class Worker {
   size_t weight_cap() const { return weight_cap_for(kv_bytes_.load()); }
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static size_t rss_bytes() { return os::rss_bytes(); }
-  static void sync_drop(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; fdatasync(fd); posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }  // the disk tier must not secretly live in the page cache
+  static void sync_drop(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return; os::sync_data(fd); os::drop_file_cache(fd); ::close(fd); }  // the disk tier must not secretly live in the page cache
   static std::string read_nocache(const std::string& p) {
     int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return {};
-    struct stat st; fstat(fd, &st); std::string d(st.st_size, '\0');
-    for (size_t o = 0; o < d.size();) { ssize_t n = pread(fd, &d[o], d.size() - o, o); if (n <= 0) { d.clear(); break; } o += n; }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); return d;
+    std::string d(os::file_size(fd), '\0');
+    for (size_t o = 0; o < d.size();) { long n = os::pread_n(fd, &d[o], d.size() - o, o); if (n <= 0) { d.clear(); break; } o += n; }
+    os::drop_file_cache(fd); ::close(fd); return d;
   }
 
   // The optimizer state of a shard read straight into its two vectors (no copy of the file in between); false if it is not what it should be.
   static bool read_opt(const std::string& p, size_t nf, long& t, std::vector<float>& m, std::vector<float>& v) {
-    int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return false; struct stat st; fstat(fd, &st); bool ok = (size_t)st.st_size == 24 + 8 * nf; char hdr[24]; uint64_t tt = 0, n = 0;
-    auto all = [&](void* d, size_t len, size_t at) { for (size_t o = 0; o < len;) { ssize_t k = pread(fd, (char*)d + o, len - o, at + o); if (k <= 0) return false; o += (size_t)k; } return true; };
+    int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) return false; bool ok = os::file_size(fd) == 24 + 8 * nf; char hdr[24]; uint64_t tt = 0, n = 0;
+    auto all = [&](void* d, size_t len, size_t at) { for (size_t o = 0; o < len;) { long k = os::pread_n(fd, (char*)d + o, len - o, at + o); if (k <= 0) return false; o += (size_t)k; } return true; };
     if (ok) ok = all(hdr, 24, 0) && memcmp(hdr, "SWOPT001", 8) == 0;
     if (ok) { memcpy(&tt, hdr + 8, 8); memcpy(&n, hdr + 16, 8); ok = n == nf; }
     if (ok) { m.resize(nf); v.resize(nf); ok = all(m.data(), nf * 4, 24) && all(v.data(), nf * 4, 24 + nf * 4); t = (long)tt; }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); return ok;
+    os::drop_file_cache(fd); ::close(fd); return ok;
   }
 
   // ---- write budget (docs/DESIGN.md, "Write endurance") -------------------------------------------------------------------------------------
@@ -581,9 +581,9 @@ class Worker {
   void trim_idle() {
     static const double idle = [] { const char* e = getenv("SWARMLLM_TRIM_IDLE_S"); const double x = e ? atof(e) : 0; return x > 0 ? x : 10.0; }();
     if (!(trim_needed_.load() && now_s() - last_train_.load() > idle && trim_needed_.exchange(false))) return;
-    static const bool dbg = getenv("SWARMLLM_DEBUG_MEM") != nullptr; struct mallinfo b = mallinfo();
-    malloc_trim(0);
-    if (dbg) { struct mallinfo a = mallinfo(); fprintf(stderr, "[worker %s] heap before trim: in use %.1f MB, free in arenas %.1f MB, mmapped %.1f MB | after: in use %.1f MB, free %.1f MB, mmapped %.1f MB | resident %.1f MB\n", net::disp(o_.name).c_str(),
+    static const bool dbg = getenv("SWARMLLM_DEBUG_MEM") != nullptr; const os::HeapInfo b = os::heap_info();
+    os::heap_trim();
+    if (dbg) { const os::HeapInfo a = os::heap_info(); fprintf(stderr, "[worker %s] heap before trim: in use %.1f MB, free in arenas %.1f MB, mmapped %.1f MB | after: in use %.1f MB, free %.1f MB, mmapped %.1f MB | resident %.1f MB\n", net::disp(o_.name).c_str(),
                                        b.uordblks / 1048576.0, b.fordblks / 1048576.0, b.hblkhd / 1048576.0, a.uordblks / 1048576.0, a.fordblks / 1048576.0, a.hblkhd / 1048576.0, rss_bytes() / 1048576.0); }
   }
   void ram_rebuild() {   // a restarted worker keeps its RAM state (tmpfs outlives the process; a reboot clears it)
@@ -694,7 +694,7 @@ class Worker {
   // `dst` becomes another name of `src`: no byte is written (a copy only if the file system cannot link). The new name replaces the old one atomically.
   std::string link_replace(const std::string& src, const std::string& dst) {
     const std::string tmp = dst + ".lnk"; std::error_code ec; fs::remove(tmp, ec);
-    if (::link(src.c_str(), tmp.c_str()) == 0) { fs::rename(tmp, dst, ec); return ec ? "cannot replace " + dst : ""; }
+    if (os::hard_link(src, tmp) == 0) { fs::rename(tmp, dst, ec); return ec ? "cannot replace " + dst : ""; }
     const std::string data = read_nocache(src); if (data.empty()) return "cannot read " + src;
     return write_atomic(dst, data);
   }
@@ -709,7 +709,7 @@ class Worker {
       const std::string ob = dpath(s, ".s" + std::to_string(oldv));
       if (!held && !fs::exists(ob + ".meta") && !fs::exists(ob + ".bin")) {   // (a set of that name that is not this version: do not touch it)
         std::error_code ec; const bool oo = fs::exists(dpath(s, ".opt"));
-        if (::link(dpath(s, ".bin").c_str(), (ob + ".bin").c_str()) == 0 && (!oo || ::link(dpath(s, ".opt").c_str(), (ob + ".opt").c_str()) == 0))
+        if (os::hard_link(dpath(s, ".bin"), ob + ".bin") == 0 && (!oo || os::hard_link(dpath(s, ".opt"), ob + ".opt") == 0))
           write_atomic(ob + ".meta", std::to_string(oldv) + " " + std::to_string(oldv) + " " + (oo ? "1" : "0") + "\n");
         else { fs::remove(ob + ".bin", ec); fs::remove(ob + ".opt", ec); }
       }

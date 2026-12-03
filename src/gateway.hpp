@@ -81,7 +81,7 @@ class Gateway {
       head = h + rest;
     }
     if (!send_all(b, head.data(), head.size())) { sock::close(b); return; }
-    pollfd p[2] = {{c, POLLIN, 0}, {b, POLLIN, 0}}; bool open[2] = {true, true};
+    pollfd p[2] = {sock::make_poll(c, POLLIN), sock::make_poll(b, POLLIN)}; bool open[2] = {true, true};
     while (open[0] || open[1]) {
       if (sock::poll(p, 2, 600000) <= 0) break;
       for (int i = 0; i < 2; i++) {

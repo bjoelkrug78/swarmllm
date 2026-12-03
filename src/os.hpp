@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <filesystem>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -28,6 +29,7 @@
 #include <sys/types.h>
 #else
 #include <fcntl.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
 #ifdef __linux__
@@ -70,6 +72,12 @@ inline uint8_t* map_file(int fd, size_t size, bool writable, void** handle) {
   (void)size; HANDLE m = CreateFileMappingA((HANDLE)_get_osfhandle(fd), nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr); if (!m) return nullptr;
   void* p = MapViewOfFile(m, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0); if (!p) { CloseHandle(m); return nullptr; } *handle = m; return (uint8_t*)p;
 }
+inline int sync_data(int fd) { return _commit(fd); }
+inline int hard_link(const std::string& from, const std::string& to) { std::error_code ec; std::filesystem::create_hard_link(from, to, ec); return ec ? -1 : 0; }
+struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };   // (what glibc's mallinfo says; nothing on other systems)
+inline HeapInfo heap_info() { return {}; }
+inline void heap_trim() {}
+inline void limit_malloc_arenas() {}
 inline void sync_range(uint8_t* p, size_t n, bool) { FlushViewOfFile(p, n); }
 inline void unmap(uint8_t* base, size_t, void* handle) { FlushViewOfFile(base, 0); UnmapViewOfFile(base); CloseHandle((HANDLE)handle); }
 inline void advise_willneed(uint8_t*, size_t) {}
@@ -142,6 +150,19 @@ inline void free_aligned(void* p) { free(p); }
 inline uint8_t* map_file(int fd, size_t size, bool writable, void** handle) {
   (void)handle; void* p = mmap(nullptr, size, writable ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0); return p == MAP_FAILED ? nullptr : (uint8_t*)p;
 }
+inline int sync_data(int fd) { return fdatasync(fd); }
+inline int hard_link(const std::string& from, const std::string& to) { return ::link(from.c_str(), to.c_str()); }
+#ifdef __GLIBC__
+struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };
+inline HeapInfo heap_info() { struct mallinfo m = mallinfo(); return {(size_t)m.uordblks, (size_t)m.fordblks, (size_t)m.hblkhd}; }
+inline void heap_trim() { malloc_trim(0); }   // give the memory that training has freed back to the system
+inline void limit_malloc_arenas() { mallopt(M_ARENA_MAX, 1); }   // one arena: freed memory is found again, the process does not grow by one per thread
+#else
+struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };
+inline HeapInfo heap_info() { return {}; }
+inline void heap_trim() {}
+inline void limit_malloc_arenas() {}
+#endif
 inline void sync_range(uint8_t* p, size_t n, bool wait) { msync(p, n, wait ? MS_SYNC : MS_ASYNC); }
 inline void unmap(uint8_t* base, size_t size, void*) { msync(base, size, MS_SYNC); munmap(base, size); }
 inline void advise_willneed(uint8_t* p, size_t n) { madvise(p, n, MADV_WILLNEED); }

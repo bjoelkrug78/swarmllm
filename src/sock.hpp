@@ -27,6 +27,7 @@
 #endif
 
 namespace swarm::sock {
+inline pollfd make_poll(int fd, short events) { pollfd p{}; p.fd = fd; p.events = events; return p; }
 #ifdef _WIN32
 inline int start() { WSADATA w; return WSAStartup(MAKEWORD(2, 2), &w); }
 inline const int started = start();   // (an inline variable: once, before main, in every program that includes this)
