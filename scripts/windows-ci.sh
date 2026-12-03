@@ -49,8 +49,9 @@ echo ">> training: $st"; S1=$n
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1; sleep 4
 node 1; sleep 6; node 2
 for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = green ] && break; done
-st=""; for i in $(seq 1 30); do sleep 2; st=$($EXE ctl $API status 2>/dev/null | grep '^TRAINING'); case "$st" in *"running: step"*) break;; esac; done
-echo ">> after a kill and a restart: health $($EXE ctl $API health 2>&1 | head -1); $st (before the kill: step $S1)"
+life=""; for i in $(seq 1 60); do sleep 2; life=$($EXE ctl $API status 2>/dev/null | grep '^LIFE'); case "$life" in *"running at step"*) break;; esac; done
+echo ">> after a kill and a restart, in about $((i*2)) s: health $($EXE ctl $API health 2>&1 | head -1); $(echo "$life" | cut -c1-150)   (before the kill: step $S1)"
+echo ">> trainer log (node 1): $(tail -3 out/t1/trainer.log 2>/dev/null | tr '\n' '|' | cut -c1-230)"
 echo ">> messages with error/cannot/failed in the logs: $(cat out/t1.log out/t2.log | grep -ciE 'error|cannot|failed|exception')"
 cat out/t1.log out/t2.log | grep -iE "error|cannot|failed|exception" | head -5 | cut -c1-170 | sed 's/^/>>   /'
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1
