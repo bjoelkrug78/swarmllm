@@ -43,6 +43,10 @@ for i in $(seq 1 45); do sleep 2; [ "$($EXE ctl $API health 2>/dev/null)" = gree
 echo ">> two nodes: health $($EXE ctl $API health 2>&1 | head -1) after about $((i*2)) s"
 okg=0; okd=0; for i in $(seq 1 60); do [ "$($EXE ctl $API health 2>/dev/null)" = green ] && okg=$((okg+1)); [ "$($EXE ctl 127.0.0.1:7080 health 2>/dev/null)" = green ] && okd=$((okd+1)); done
 echo ">> 60 health calls each: through the node's gateway $okg answered, straight to the leader $okd answered"
+okp=0; code=""; for i in $(seq 1 30); do code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:7080/admin/train -d '{"on":false}'); [ "$code" != "000" ] && okp=$((okp+1)); done
+echo ">> 30 unsigned POSTs to the leader: $okp got an HTTP answer (the last: $code)"
+okq=0; for i in $(seq 1 15); do out=$($EXE ctl $API train off 2>&1 | head -1); case "$out" in *eof*|"") ;; *) okq=$((okq+1));; esac; done
+echo ">> 15 signed requests (ctl train off) through the gateway: $okq answered (the last: $(echo "$out" | cut -c1-90))"
 mkdir -p out/corpus; head -c 150000 README.md > out/corpus/a.txt; head -c 80000 docs/DESIGN.md > out/corpus/b.txt
 $EXE data add out/corpus --chunk 8K > out/dataadd.log 2>&1; echo ">> data add rc=$? $(tail -1 out/dataadd.log | cut -c1-110)"
 $EXE ctl $API train on --batch 8 --lr 3e-3 --snapshot-every 20 > out/trainon.log 2>&1; echo ">> train on rc=$?"
