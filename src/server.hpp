@@ -181,7 +181,8 @@ class Server {
     if (auto q = path.find('?'); q != std::string::npos) path.resize(q);
     size_t clen = 0; std::string lower = head; for (auto& ch : lower) ch = tolower(ch);
     if (auto p = lower.find("content-length:"); p != std::string::npos) clen = strtoul(lower.c_str() + p + 15, nullptr, 10);
-    if (clen > kMaxBody) return error(fd, 413, "the request body is larger than " + std::to_string(kMaxBody >> 20) + " MB");
+    const size_t limit = path == "/admin/update" ? (64u << 20) : kMaxBody;   // (a release package: owner-signed, checked after it is read)
+    if (clen > limit) return error(fd, 413, "the request body is larger than " + std::to_string(limit >> 20) + " MB");
     while (body.size() < clen) { ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; body.append(tmp, n); }
     net::set_timeout(fd, 900000);
 

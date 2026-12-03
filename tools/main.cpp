@@ -488,6 +488,12 @@ static void print_cluster(const Json& s) {
              (int)nt.get("nodes_alive").num(), (int)nt.get("nodes_total").num(), (int)nt.get("machines").num(), (int)nt.get("threads_configured").num(), (int)nt.get("hw_threads_total").num(),
              nt.get("disk_quota_unlimited_nodes").b ? "unlimited+" : hs(nt.get("disk_quota_bytes").num()).c_str(), hs(nt.get("disk_used_bytes").num()).c_str(), hs(nt.get("ram_quota_bytes").num()).c_str(), hs(nt.get("ram_in_use_bytes").num()).c_str(),
              hs(nt.get("machine_fs_free_bytes").num()).c_str(), hs(nt.get("machine_fs_total_bytes").num()).c_str());
+      { const Json& up = ms.get("update"); if (!up.is_null() && !up.get("version").s.empty()) { std::string bh; for (auto& e : up.get("behind").a) bh += (bh.empty() ? "" : ", ") + e.s;
+          printf("UPDATE  release %s (%s, arithmetic %s) is in the swarm: %d of %d nodes run it%s%s\n", up.get("version").s.c_str(), up.get("platform").s.c_str(), up.get("numerics").s.c_str(), (int)up.get("nodes_current").num(), (int)up.get("nodes_total").num(),
+                 up.get("held_back").b ? " - NOT installed by itself: its arithmetic is not the swarm's, the owner decides" : "", bh.empty() ? "" : (" | still on an older one: " + bh).c_str()); } }
+      { std::map<std::string, int> where; int located = 0, all = 0; for (auto& x : s.get("nodes").a) { if (x.get("state").s != "alive") continue; all++; if (!x.get("located").b) continue; located++; std::string pl = x.get("place").s; for (auto& ch : pl) if (ch == '_') ch = ' ';
+          if (pl.empty()) { char b[48]; snprintf(b, sizeof b, "%.1f,%.1f", x.get("lat").num(), x.get("lon").num()); pl = b; } where[pl]++; }
+        if (located) { std::string l; for (auto& [k, v] : where) l += (l.empty() ? "" : ", ") + k + (v > 1 ? " x" + std::to_string(v) : std::string()); printf("PLACES  %d of %d nodes say where they are: %s\n", located, all, l.c_str()); } }
       printf("        model %s x%d replicas = %s stored = %.2f%% of the disk quota; usable model capacity %s\n", hs(nt.get("model_bytes").num()).c_str(), (int)s.get("replication").num(), hs(nt.get("model_stored_bytes").num()).c_str(),
              100 * nt.get("model_fill").num(), hs(nt.get("usable_model_bytes").num()).c_str());
     } }
@@ -752,6 +758,7 @@ static bool require_verified_numerics() {
 }
 
 int main(int argc, char** argv) {
+  update::remember_args(argc, argv);   // (a node that updates itself starts the same command again)
   fm::set_default_fp_state();   // round to nearest, no flush-to-zero: what the arithmetic of the swarm assumes (src/fmath.hpp)
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
   if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
@@ -797,6 +804,25 @@ int main(int argc, char** argv) {
       printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
+    if (A[0] == "release") {   // swarmllm release push PACKAGE.tar.gz: the owner puts a release into the swarm; its nodes install it by themselves, one at a time (src/update.hpp)
+      if (A.size() < 3 || A[1] != "push") { fprintf(stderr, "usage: swarmllm release push swarmllm-VERSION-PLATFORM.tar.gz [--version V] [--platform P] [--numerics CLASS] [--master HOST:PORT]\nneeds the owner key; the nodes check the signature with it, so nothing else vouches for the release\n"); return 2; }
+      std::ifstream in(A[2], std::ios::binary); if (!in) { fprintf(stderr, "cannot read %s\n", A[2].c_str()); return 1; } const std::string pkg((std::istreambuf_iterator<char>(in)), {});
+      std::string ver = opt("--version", ""), plat = opt("--platform", ""), numc = opt("--numerics", ""); std::string base = std::filesystem::path(A[2]).filename().string();
+      if ((ver.empty() || plat.empty()) && base.rfind("swarmllm-", 0) == 0) { std::string rest = base.substr(9); const size_t e = rest.find(".tar.gz"); if (e != std::string::npos) rest.resize(e); const size_t d = rest.find("-linux-"); if (d != std::string::npos) { if (ver.empty()) ver = rest.substr(0, d); if (plat.empty()) plat = rest.substr(d + 1); } }
+      if (ver.empty() || plat.empty()) { fprintf(stderr, "which release is this? name the file swarmllm-VERSION-PLATFORM.tar.gz or pass --version and --platform\n"); return 2; }
+      const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "no owner key found (--owner-key FILE, $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key): only the owner can put a release into the swarm\n"); return 1; }
+      if (numc.empty()) {   // what arithmetic does the program in the package compute? Unpack it and ask it.
+        char tmpl[] = "/tmp/swarmllm-release-XXXXXX"; if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; } const std::string td = tmpl; std::string said;
+        if (update::run({"tar", "-xzf", A[2], "-C", td, "--no-same-owner"})) for (auto& e : std::filesystem::directory_iterator(td)) if (e.is_directory()) update::run({e.path().string() + "/swarmllm", "version"}, &said);
+        std::filesystem::remove_all(td); const size_t a = said.find("arithmetic: "); if (a != std::string::npos) { std::istringstream is(said.substr(a + 12)); is >> numc; }
+        if (numc.empty()) { fprintf(stderr, "cannot tell which arithmetic the package computes (its program does not run here): pass --numerics portable-1\n"); return 1; }
+      }
+      const update::Manifest m = update::Manifest::make(*ok, ver, plat, numc, pkg); if (!m.well_formed()) { fprintf(stderr, "version, platform or arithmetic class has a character that does not belong in a release name\n"); return 2; }
+      try { const std::string r = auth::admin_call(resolve_http(opt("--master", "")), "/admin/update", m.line() + "\n" + pkg); Json j = Json::parse(r);
+        if (!j.get("ok").b) { fprintf(stderr, "refused: %s\n", j.get("message").s.c_str()); return 1; }
+        printf("release %s (%s, arithmetic %s, %.1f MB) is in the swarm: %s\n(watch it spread: swarmllm ctl status - the UPDATE line)\n", ver.c_str(), plat.c_str(), numc.c_str(), pkg.size() / 1e6, j.get("message").s.c_str()); return 0;
+      } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+    }
     if (A[0] == "version") {
       printf("swarmllm %s\narithmetic: %s (%s)\n", SWARMLLM_VERSION, numerics_class().c_str(), numerics_build().c_str());
       if (!numerics_verified()) printf("THIS BUILD DOES NOT COMPUTE THE REFERENCE ARITHMETIC (self-test hash %s, expected %016llx): it would refuse to join a swarm.\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
@@ -845,7 +871,7 @@ int main(int argc, char** argv) {
       wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
-      wo.eligible = !nomaster; wo.always_on = has_flag("--always-on");
+      wo.eligible = !nomaster; wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
       // is none; a swarm that already announces itself makes it an error, because there is only one. Every other node only says what it offers and finds the swarm by

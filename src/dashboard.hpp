@@ -31,7 +31,7 @@ button{font:inherit;background:var(--acc);color:#fff;border:0;border-radius:8px;
 <h2>Network</h2><div class="grid" id="cards"></div>
 <h2>Throughput</h2><div class="card"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="tps">0</b><span>tokens/s now</span></div><svg id="spark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="perf"></div></div></div>
 <h2>Training</h2><div class="card" id="trcard"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="trstep">-</b><span id="trsub">no training run yet</span></div><svg id="trspark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="trinfo"></div></div></div>
-<h2>Nodes</h2><div class="wrap"><table><thead><tr><th>node</th><th>address</th><th>disk used / quota</th><th>RAM: weights + KV / quota</th><th>RAM hit</th><th>sessions</th><th>cpu</th><th>fs free</th><th>shards</th></tr></thead><tbody id="nodes"></tbody></table></div>
+<h2>Nodes</h2><div class="wrap"><table><thead><tr><th>node</th><th>address</th><th>where</th><th>release</th><th>disk used / quota</th><th>RAM: weights + KV / quota</th><th>RAM hit</th><th>sessions</th><th>cpu</th><th>fs free</th><th>shards</th></tr></thead><tbody id="nodes"></tbody></table></div>
 <h2>Token budgets</h2><div class="small" id="bsub"></div><div class="wrap"><table><thead><tr><th>node</th><th>entitlement (tokens/s)</th><th>bucket</th><th>used</th><th>served / refused</th></tr></thead><tbody id="budget"></tbody></table></div>
 <h2>Pipeline route (one generation step)</h2><div class="route" id="route"></div>
 <h2>Requests</h2><div class="wrap"><table><thead><tr><th>request</th><th>state</th><th>prompt tok</th><th>new tok</th><th>seconds</th><th>tok/s</th></tr></thead><tbody id="reqs"></tbody></table></div>
@@ -83,7 +83,7 @@ function render(s){
     }
   var tb=$('nodes');tb.textContent='';
   (s.nodes||[]).forEach(function(x){var r=el('tr');var a=td(r,'');a.appendChild(el('span','dot'+(x.state==='alive'?' on':'')));a.appendChild(document.createTextNode(x.label||x.name));if(x.dashboard){var lk=el('a','small',' ↗');lk.href='http://'+x.dashboard+'/ui';lk.target='_blank';lk.title='this node\'s own dashboard (the same swarm, seen through this node)';a.appendChild(lk)}
-    td(r,x.address);var d=td(r,'');d.appendChild(bar([{v:x.used_bytes,c:'b1'}],x.quota_bytes));d.appendChild(el('div','small',hs(x.used_bytes)+' / '+(x.quota_bytes?hs(x.quota_bytes):'unlimited')));
+    td(r,x.address);td(r,x.located?((x.place?x.place.replace(/_/g,' ')+' ':'')+'('+x.lat.toFixed(1)+', '+x.lon.toFixed(1)+')'):'-','small');td(r,x.version||'-','small');var d=td(r,'');d.appendChild(bar([{v:x.used_bytes,c:'b1'}],x.quota_bytes));d.appendChild(el('div','small',hs(x.used_bytes)+' / '+(x.quota_bytes?hs(x.quota_bytes):'unlimited')));
     var q=td(r,'');q.appendChild(bar([{v:x.ram_weights_bytes,c:'b1'},{v:x.ram_kv_bytes,c:'b2'}],x.ram_quota_bytes));q.appendChild(el('div','small',hs(x.ram_weights_bytes)+' + '+hs(x.ram_kv_bytes)+' / '+(x.ram_quota_bytes?hs(x.ram_quota_bytes):'unlimited')));
     var t=(x.cache_hits||0)+(x.cache_misses||0);td(r,t?(100*x.cache_hits/t).toFixed(0)+'%':'-');td(r,String(x.sessions||0));
     td(r,(x.threads||0)+' thr · load '+(x.load1||0).toFixed(1)+'/'+(x.hw_threads||0));td(r,hs(x.fs_free_bytes));td(r,(x.shards||[]).join(' '),'small');tb.appendChild(r)});
