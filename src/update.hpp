@@ -24,13 +24,16 @@
 
 namespace swarm::update {
 namespace fs = std::filesystem;
+constexpr int kRestartExit = 75;   // Windows: the exit code with which a node says to its launcher (swarmllm.exe) "an update is installed: run the new swarmllm.exe with the same arguments"
 
 #ifndef SWARMLLM_VERSION
 #define SWARMLLM_VERSION "dev"
 #endif
 inline std::string running_version() { static const char* volatile v = SWARMLLM_VERSION; return v; }   // (a pointer read at run time: the text stays one string in the program, which the update test patches in a copy)
 inline std::string platform_name() {
-#if defined(__x86_64__)
+#if defined(_WIN32)
+  return "windows-x86_64";
+#elif defined(__x86_64__)
   return "linux-x86_64";
 #elif defined(__aarch64__)
   return "linux-arm64";
@@ -87,12 +90,68 @@ struct Manifest {
 inline std::vector<std::string>& saved_args() { static std::vector<std::string> a; return a; }   // argv of this process, to start the same command again
 inline void remember_args(int argc, char** argv) { saved_args().assign(argv, argv + argc); }
 #ifdef _WIN32
-// Self-update on Windows comes later (a running program cannot be replaced there; the folder swap is done by renaming, which Windows allows for a running executable).
-inline std::string install_root() { return ""; }
-inline bool run(const std::vector<std::string>&, std::string* = nullptr) { return false; }
-inline bool install(const std::string&, const Manifest&, const std::string&, std::string& err) { err = "automatic updates are not available on Windows yet"; return false; }
-[[noreturn]] inline void restart(const std::string&) { _exit(1); }
+// ---- Windows: a running program cannot be overwritten or deleted, but it CAN be renamed ---------------------------------------------------------------------------------------------------------------
+// The release is a zip with one folder (swarmllm.exe, START-HERE.txt, README.md, docs/, ...). The installed program is swarmllm.exe, the launcher with the three builds inside: it passes its own path
+// in SWARMLLM_LAUNCHER to the build it runs (that build is a different file, in %LOCALAPPDATA%\swarmllm\bin, which nothing replaces). An install renames each file that exists to NAME.old and moves the new
+// one in (the running swarmllm.exe included: that is allowed); `restart` ends the node with kRestartExit, and the launcher - which still runs from the renamed file - starts the NEW swarmllm.exe with the
+// same arguments and waits for it. Old `.old` files are removed at the next start, the ones that are still running a bit later.
+inline std::string install_root() {
+  const char* l = getenv("SWARMLLM_LAUNCHER"); if (!l || !*l) return ""; std::error_code ec; const fs::path exe(l), dir = exe.parent_path();
+  if (!fs::exists(exe, ec) || !fs::exists(dir / "START-HERE.txt", ec)) return "";   // not started through swarmllm.exe of a release folder
+  return dir.string();
+}
+inline std::string tar_program() {   // tar.exe (bsdtar) is part of Windows 10 and later; the one in System32, not whatever else is on the PATH
+  char b[MAX_PATH]; const UINT n = GetSystemDirectoryA(b, sizeof b); if (n > 0 && n < sizeof b) { const std::string p = std::string(b) + "\\tar.exe"; std::error_code ec; if (fs::exists(p, ec)) return p; }
+  return "tar";
+}
+inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr) {   // no shell; true if it exited with 0; out: what it printed
+  std::string cmd; for (auto& a : argv) { if (!cmd.empty()) cmd += ' '; cmd += '"' + a + '"'; }
+  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE}; HANDLE rd = nullptr, wr = nullptr, nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+  STARTUPINFOA si{}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = nul;
+  if (out) { if (!CreatePipe(&rd, &wr, &sa, 0)) { CloseHandle(nul); return false; } SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0); si.hStdOutput = si.hStdError = wr; } else si.hStdOutput = si.hStdError = nul;
+  PROCESS_INFORMATION pi{}; const BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(nul); if (wr) CloseHandle(wr);
+  if (!ok) { if (rd) CloseHandle(rd); return false; }
+  if (out) { out->clear(); char b[4096]; DWORD n; while (ReadFile(rd, b, sizeof b, &n, nullptr) && n > 0) out->append(b, n); CloseHandle(rd); }
+  WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); return code == 0;
+}
+inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err) {
+  std::error_code ec; const std::string tmp = root + ".new";
+  HANDLE lk = INVALID_HANDLE_VALUE; for (int i = 0; i < 600 && lk == INVALID_HANDLE_VALUE; i++) { lk = CreateFileA((root + ".update.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (lk == INVALID_HANDLE_VALUE) Sleep(100); }   // (another node of this machine may be installing: wait up to a minute)
+  if (lk == INVALID_HANDLE_VALUE) { err = "cannot write next to " + root; return false; }
+  struct Unlock { HANDLE h; ~Unlock() { CloseHandle(h); } } unlock{lk};
+  { std::ifstream f(root + "/.installed"); std::string h; if (f >> h && h == m.sha512) return true; }   // already done by another node
+  fs::remove_all(tmp, ec); fs::create_directories(tmp, ec); if (ec) { err = "cannot create " + tmp + ": " + ec.message(); return false; }
+  struct Clean { const std::string& d; ~Clean() { std::error_code e; fs::remove_all(d, e); } } clean{tmp};
+  if (!run({tar_program(), "-xf", package_file, "-C", tmp})) { err = "cannot unpack the package (tar.exe is part of Windows 10 and later)"; return false; }
+  std::string top; int dirs = 0; for (auto& e : fs::directory_iterator(tmp, ec)) { if (e.is_directory()) { top = e.path().string(); dirs++; } else dirs += 100; }
+  if (dirs != 1) { err = "the package does not hold exactly one folder"; return false; }
+  if (!fs::exists(top + "/swarmllm.exe") || !fs::exists(top + "/START-HERE.txt")) { err = "the package is not a swarmllm release (swarmllm.exe / START-HERE.txt missing)"; return false; }
+  std::string said;   // the new program must start, say the version of the release and compute the arithmetic class the manifest names
+  if (!run({top + "/swarmllm.exe", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
+    err = "the new program does not start, or does not say what the manifest says (" + m.version + ", " + m.numerics + "): " + said.substr(0, 160); return false; }
+  std::vector<fs::path> files; for (auto& e : fs::recursive_directory_iterator(top, ec)) if (e.is_regular_file()) { const fs::path rel = fs::relative(e.path(), top); if (*rel.begin() != "models" && rel != ".installed") files.push_back(rel); }   // (models/ is the user's: it is not replaced)
+  std::stable_sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return (a == "swarmllm.exe") > (b == "swarmllm.exe"); });   // (the program first: if that fails, nothing has changed)
+  struct Moved { fs::path dest, old; }; std::vector<Moved> done;
+  auto rollback = [&] { for (auto it = done.rbegin(); it != done.rend(); ++it) { std::error_code e; fs::remove(it->dest, e); if (!it->old.empty()) os::rename(it->old, it->dest, e); } };
+  for (auto& rel : files) {
+    const fs::path dest = fs::path(root) / rel, src = fs::path(top) / rel; fs::create_directories(dest.parent_path(), ec); fs::path old;
+    if (fs::exists(dest, ec)) {
+      old = dest; old += ".old"; fs::remove(old, ec); if (fs::exists(old, ec)) { old = dest; old += ".old" + std::to_string(GetTickCount()); }   // (an older .old may still be running: the launcher of the version before)
+      os::rename(dest, old, ec); if (ec) { err = "cannot move " + dest.string() + " aside: " + ec.message(); rollback(); return false; }
+    }
+    os::rename(src, dest, ec); if (ec) { const std::string why = ec.message(); std::error_code e; if (!old.empty()) os::rename(old, dest, e); err = "cannot put " + dest.string() + " in place: " + why; rollback(); return false; }
+    done.push_back({dest, old});
+  }
+  { std::ofstream f(root + "/.installed"); f << m.sha512 << "\n"; }
+  return true;
+}
+inline void cleanup_old(const std::string& root) {   // the files an earlier update moved aside, as far as nothing runs from them any more
+  std::error_code ec; for (auto& e : fs::recursive_directory_iterator(root, ec)) if (e.is_regular_file() && e.path().extension().string().rfind(".old", 0) == 0) { std::error_code r; fs::remove(e.path(), r); }
+}
+[[noreturn]] inline void restart(const std::string&) { fflush(stdout); fflush(stderr); _exit(kRestartExit); }
 #else
+inline void cleanup_old(const std::string&) {}
 // ---- the installed program ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // A release install is a folder with `swarmllm` (the launcher), `libexec/` and START-HERE.txt; the running build is libexec/swarmllm-<cpu>, or - one build only - swarmllm itself.
 // Computed once at the start: after an update has swapped the folders, /proc/self/exe of a node that has not restarted yet points into the OLD folder.

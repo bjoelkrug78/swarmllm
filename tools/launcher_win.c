@@ -50,6 +50,8 @@ int main(void) {
   const size_t size = (size_t)(builds[pick].e - builds[pick].s);
   char base[MAX_PATH]; DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof base);
   if (n == 0 || n >= sizeof base) { n = GetTempPathA(sizeof base, base); if (n == 0 || n >= sizeof base) { fprintf(stderr, "swarmllm: no place to unpack the program (LOCALAPPDATA)\n"); return 127; } }
+  char self[MAX_PATH]; DWORD sn = GetModuleFileNameA(NULL, self, sizeof self);   /* (taken now: after an update this file is renamed) */
+  if (sn > 0 && sn < sizeof self) SetEnvironmentVariableA("SWARMLLM_LAUNCHER", self);   /* the build tells the node where the installed swarmllm.exe is: that is what an update replaces */
   char dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH];
   snprintf(dir, sizeof dir, "%s\\swarmllm", base); CreateDirectoryA(dir, NULL); snprintf(dir, sizeof dir, "%s\\swarmllm\\bin", base); CreateDirectoryA(dir, NULL);
   snprintf(path, sizeof path, "%s\\swarmllm-%s-%016llx.exe", dir, builds[pick].name, fnv1a(builds[pick].s, size));
@@ -73,6 +75,16 @@ int main(void) {
   if (!CreateProcessW(wpath, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) { fprintf(stderr, "swarmllm: cannot start %s (error %lu)\n", path, GetLastError()); return 127; }
   if (job) AssignProcessToJobObject(job, pi.hProcess);
   ResumeThread(pi.hThread); CloseHandle(pi.hThread);
-  WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+  WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess);
+  if (code == 75 && sn > 0 && sn < sizeof self) {   /* the node installed an update (src/update.hpp: kRestartExit): the swarmllm.exe on disk is the new one now; run it with the same arguments */
+    if (job) CloseHandle(job);
+    SetEnvironmentVariableA("SWARMLLM_AFTER_UPDATE", "1");
+    wchar_t wself[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, self, -1, wself, MAX_PATH);
+    size_t l2 = wcslen(wself) + wcslen(rest) + 8; wchar_t* cmd2 = (wchar_t*)malloc(l2 * sizeof(wchar_t)); if (!cmd2) return 127;
+    swprintf(cmd2, l2, L"\"%ls\"%ls", wself, rest);
+    STARTUPINFOW s2; PROCESS_INFORMATION p2; memset(&s2, 0, sizeof s2); s2.cb = sizeof s2; memset(&p2, 0, sizeof p2);
+    if (!CreateProcessW(wself, cmd2, NULL, NULL, TRUE, 0, NULL, NULL, &s2, &p2)) { fprintf(stderr, "swarmllm: cannot start the updated program %s (error %lu)\n", self, GetLastError()); return 127; }
+    CloseHandle(p2.hThread); WaitForSingleObject(p2.hProcess, INFINITE); code = 1; GetExitCodeProcess(p2.hProcess, &code);
+  }
   return (int)code;
 }

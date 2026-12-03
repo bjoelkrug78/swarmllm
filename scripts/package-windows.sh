@@ -39,8 +39,9 @@ This is an early research prototype of a language model that lives on many volun
  4. Windows may ask whether to allow the program through the firewall the first time a node listens on the network: it listens on this computer only unless you say --host 0.0.0.0.
  5. README.md explains everything (the "Getting started" chapter is the one to read), docs\\DESIGN.md is the design, models\\demo is a small trained model to try.
 
-Not on Windows yet: automatic updates (the program does not replace itself while it runs: download the next release), the RAM-resident training state (training keeps its working state in ordinary
-files), and it is unsigned: Windows SmartScreen may warn about an unknown publisher.
+Updates: when the owner of the swarm puts a newer release into it, this node installs it by itself (swarmllm.exe is renamed to swarmllm.exe.old and replaced, the node starts again with the same
+arguments; --no-autoupdate switches that off). Not on Windows yet: the RAM-resident training state (training keeps its working state in ordinary files), and the program is unsigned:
+Windows SmartScreen may warn about an unknown publisher.
 TXT
 (cd "$HERE/dist" && zip -qr "$NAME.zip" "$NAME" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
 echo "built $HERE/dist/$NAME.zip ($(du -h "$HERE/dist/$NAME.zip" | cut -f1)); swarmllm.exe is $(du -h "$OUT/swarmllm.exe" | cut -f1)"

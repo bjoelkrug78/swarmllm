@@ -809,12 +809,16 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
     if (A[0] == "release") {   // swarmllm release push PACKAGE.tar.gz: the owner puts a release into the swarm; its nodes install it by themselves, one at a time (src/update.hpp)
-      if (A.size() < 3 || A[1] != "push") { fprintf(stderr, "usage: swarmllm release push swarmllm-VERSION-PLATFORM.tar.gz [--version V] [--platform P] [--numerics CLASS] [--master HOST:PORT]\nneeds the owner key; the nodes check the signature with it, so nothing else vouches for the release\n"); return 2; }
+      if (A.size() < 3 || A[1] != "push") { fprintf(stderr, "usage: swarmllm release push swarmllm-VERSION-PLATFORM.(tar.gz|zip) [--version V] [--platform P] [--numerics CLASS] [--master HOST:PORT]\nneeds the owner key; the nodes check the signature with it, so nothing else vouches for the release\n"); return 2; }
       std::ifstream in(A[2], std::ios::binary); if (!in) { fprintf(stderr, "cannot read %s\n", A[2].c_str()); return 1; } const std::string pkg((std::istreambuf_iterator<char>(in)), {});
       std::string ver = opt("--version", ""), plat = opt("--platform", ""), numc = opt("--numerics", ""); std::string base = std::filesystem::path(A[2]).filename().string();
-      if ((ver.empty() || plat.empty()) && base.rfind("swarmllm-", 0) == 0) { std::string rest = base.substr(9); const size_t e = rest.find(".tar.gz"); if (e != std::string::npos) rest.resize(e); const size_t d = rest.find("-linux-"); if (d != std::string::npos) { if (ver.empty()) ver = rest.substr(0, d); if (plat.empty()) plat = rest.substr(d + 1); } }
-      if (ver.empty() || plat.empty()) { fprintf(stderr, "which release is this? name the file swarmllm-VERSION-PLATFORM.tar.gz or pass --version and --platform\n"); return 2; }
+      if ((ver.empty() || plat.empty()) && base.rfind("swarmllm-", 0) == 0) { std::string rest = base.substr(9); size_t e = rest.find(".tar.gz"); if (e == std::string::npos) e = rest.find(".zip"); if (e != std::string::npos) rest.resize(e); size_t d = rest.find("-linux-"); if (d == std::string::npos) d = rest.find("-windows-"); if (d != std::string::npos) { if (ver.empty()) ver = rest.substr(0, d); if (plat.empty()) plat = rest.substr(d + 1); } }
+      if (ver.empty() || plat.empty()) { fprintf(stderr, "which release is this? name the file swarmllm-VERSION-PLATFORM.tar.gz (or .zip) or pass --version and --platform\n"); return 2; }
       const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "no owner key found (--owner-key FILE, $SWARMLLM_OWNER_KEY, ~/.swarmllm/owner.key): only the owner can put a release into the swarm\n"); return 1; }
+#ifdef _WIN32
+      if (numc.empty()) numc = numerics_class();   // (a Windows owner: the package is checked in CI to compute what this program computes)
+#endif
+      if (numc.empty() && plat != update::platform_name()) { numc = numerics_class(); fprintf(stderr, "(the package is for %s and cannot be run here: its arithmetic class is taken to be this program's, %s - the release build checks that)\n", plat.c_str(), numc.c_str()); }
       if (numc.empty()) {   // what arithmetic does the program in the package compute? Unpack it and ask it.
         char tmpl[] = "/tmp/swarmllm-release-XXXXXX"; if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; } const std::string td = tmpl; std::string said;
         if (update::run({"tar", "-xzf", A[2], "-C", td, "--no-same-owner"})) for (auto& e : std::filesystem::directory_iterator(td)) if (e.is_directory()) update::run({e.path().string() + "/swarmllm", "version"}, &said);

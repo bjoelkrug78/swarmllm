@@ -207,7 +207,7 @@ class Worker {
     loc_token_ = parse_location(o_.location); upd_root_ = update::install_root(); const char* e = getenv("SWARMLLM_AUTOUPDATE");
     if (!o_.autoupdate || (e && std::string(e) == "off")) { upd_root_.clear(); printf("[worker %s] automatic updates are switched off\n", net::disp(o_.name).c_str()); return; }
     if (upd_root_.empty()) { printf("[worker %s] this program is not a release install (no START-HERE.txt next to it): it does not update itself\n", net::disp(o_.name).c_str()); return; }
-    std::error_code ec; fs::create_directories(o_.dir + "/update", ec);
+    std::error_code ec; fs::create_directories(o_.dir + "/update", ec); update::cleanup_old(upd_root_);
     printf("[worker %s] automatic updates: this is release %s in %s; a newer one that the owner puts into the swarm is installed by itself\n", net::disp(o_.name).c_str(), update::running_version().c_str(), upd_root_.c_str());
   }
   std::string pinned_owner(const std::string& seen) {   // the owner key this node trusts for updates: the first one it ever saw (a leader that presents another one cannot push code to it)

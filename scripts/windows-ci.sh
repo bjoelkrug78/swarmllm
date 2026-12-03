@@ -68,6 +68,9 @@ echo ">> messages with error/cannot/failed in the logs: $(cat out/t1.log out/t2.
 cat out/t1.log out/t2.log | grep -iE "error|cannot|failed|exception" | head -5 | cut -c1-170 | sed 's/^/>>   /'
 taskkill //F //IM swarmllm.exe > /dev/null 2>&1
 
+echo "=== self-update: scripts/windows-update-test.sh"
+bash scripts/windows-update-test.sh > out/update.log 2>&1; echo ">> update test rc=$?"; grep '^>>' out/update.log
+
 echo "=== the package: scripts/package-windows.sh"
 bash scripts/package-windows.sh v0.0.0-ci > out/package.log 2>&1; echo ">> package rc=$?"
 tail -9 out/package.log | cut -c1-175 | sed 's/^/>> /'
