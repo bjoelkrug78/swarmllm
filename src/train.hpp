@@ -27,7 +27,7 @@ namespace swarm {
 // a standing trainer runs; corpus_signature() tells cheaply whether anything changed.
 inline std::vector<std::string> corpus_files(const std::string& path) {
   std::vector<std::string> v; std::error_code ec;
-  if (std::filesystem::is_directory(path, ec)) { for (auto& e : std::filesystem::directory_iterator(path, ec)) if (e.is_regular_file(ec) && e.path().filename().string()[0] != '.') v.push_back(e.path().string()); std::sort(v.begin(), v.end()); }   // (hidden files - .source.json, the provenance of what is in the directory - are not text)
+  if (std::filesystem::is_directory(path, ec)) { for (auto& e : std::filesystem::directory_iterator(path, ec)) if (e.is_regular_file(ec) && e.path().filename().string()[0] != '.') v.push_back(e.path().generic_string()); std::sort(v.begin(), v.end()); }   // (hidden files - .source.json, the provenance of what is in the directory - are not text)
   else v.push_back(path);
   return v;
 }

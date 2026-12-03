@@ -110,12 +110,12 @@ int main() {
   // cluster: create 3 nodes, check every tensor is placed exactly once, reopen, status
   std::string root = "/tmp/swarmllm_cluster_test"; std::filesystem::remove_all(root);
   swarm::Cluster::create(root, c, 3);
-  swarm::Cluster cl; cl.open(root);
+  { swarm::Cluster cl; cl.open(root);   // (a scope: the files are mapped, and on Windows a directory with a mapped file cannot be removed)
   size_t sum = 0; for (auto& n : cl.nodes) sum += n->params;
   if (sum != swarm::count_params(c) || cl.nodes.size() != 3) { puts("FAIL cluster param count"); return 1; }
   swarm::Model m2(cl.cfg, cl.resolver()); m2.init_random(1);
   float l = m2.fwd_bwd(seq, 8, 0.f);
-  if (!(l > 0 && l < 10)) { puts("FAIL cluster forward"); return 1; }
+  if (!(l > 0 && l < 10)) { puts("FAIL cluster forward"); return 1; } }
   std::filesystem::remove_all(root);
   puts("all model tests passed");
 }
