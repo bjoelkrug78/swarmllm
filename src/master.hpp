@@ -33,12 +33,14 @@
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "shards.hpp"
+#include "update.hpp"
 
 namespace swarm {
 
 class Master {
  public:
-  struct Node { std::string name, host; int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
+  struct Node { std::string name, host; std::string ver, place; bool staged = false, has_loc = false; double lat = 0, lon = 0;   // ver: the release this node runs; staged: it holds the owner's newest package; lat, lon, place: where it says it is
+              int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; bool always_on = false; std::string numc, pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; int trainer = 0; };   // trainer: 0 = no owner key on this node, 1 = it can run the swarm's trainer, 2 = it does; data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
@@ -58,6 +60,41 @@ class Master {
   // fixed for the life of the swarm - the model's vocabulary is its size.
   void load_tokenizer() { tok_.reset(); std::ifstream f(dir_ + "/tokenizer.bpe", std::ios::binary); std::string txt((std::istreambuf_iterator<char>(f)), {}); auto t = std::make_shared<bpe::Tokenizer>(); if (f && bpe::Tokenizer::parse(txt, *t)) tok_ = t; }
   const bpe::Tokenizer* tokenizer() const { return tok_.get(); }
+  // ---- software updates (src/update.hpp, docs/DESIGN.md "Updates") ----------------------------------------------------------------------------------------------------------------------------
+  // The owner puts a signed release into the swarm (POST /admin/update: the manifest line, a newline, the package); nodes fetch it (GET /update) and install it when it is their turn: ONE node at a
+  // time, and the node that hosts this leader last (its restart means a new election). mu_ is held by the callers.
+  bool grant_update(const std::string& name) {
+    if (upd_.empty()) return false; auto it = nodes.find(name); if (it == nodes.end()) return false; const Node& n = it->second;
+    if (n.ver.empty() || !n.staged || !update::version_newer(upd_.version, n.ver)) return false;   // nothing to do, or not ready (the package is not on the node yet)
+    if (!numerics_.empty() && upd_.numerics != numerics_) return false;                           // another arithmetic class: only the owner may decide that (the nodes hold back too)
+    const double t = now();
+    if (!upd_grant_.empty() && upd_grant_ != name && t - upd_grant_t_ < 150) { auto g = nodes.find(upd_grant_); if (g != nodes.end() && alive(g->second) && update::version_newer(upd_.version, g->second.ver)) return false; }   // another node is on its way
+    if (name == host_node_) {   // the leader's node goes last: after the others that CAN update (they hold the package) - a node that opted out, or that has failed three times, is not waited for - and not in the first 30 s
+      if (t - std::max(upd_since_, started_) < 30) return false;
+      for (auto& [nm, o] : nodes) if (nm != name && alive(o) && o.staged && !o.ver.empty() && update::version_newer(upd_.version, o.ver) && upd_grants_[nm] < 3) return false; }
+    if (upd_grant_ != name) { upd_grant_ = name; upd_grants_[name]++; log("update to %s: it is the turn of node %s", upd_.version.c_str(), net::disp(name).c_str()); }
+    upd_grant_t_ = t; return true;
+  }
+  Json update_json() const {
+    if (upd_.empty()) return Json();
+    int cur = 0, total = 0; Json behind = Json::array();
+    for (auto& [nm, n] : nodes) { if (!alive(n) || n.ver.empty()) continue; total++; if (!update::version_newer(upd_.version, n.ver)) cur++; else behind.push(net::disp(nm)); }
+    return Json::object().set("version", upd_.version).set("platform", upd_.platform).set("numerics", upd_.numerics).set("size", upd_.size).set("nodes_current", cur).set("nodes_total", total).set("behind", behind)
+        .set("held_back", !numerics_.empty() && upd_.numerics != numerics_);
+  }
+  std::string update_package() const { std::ifstream f(dir_ + "/update.pkg", std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {}); }
+  Json admin_update(const std::string& body, int& code) {
+    auto fail = [&](int c, const std::string& m) { code = c; return Json::object().set("ok", false).set("message", m); };
+    const size_t nl = body.find('\n'); update::Manifest m;
+    if (nl == std::string::npos || !update::Manifest::parse_line(body.substr(0, nl), m)) return fail(400, "expected the manifest line (update VERSION PLATFORM NUMERICS SIZE SHA512 SIGNATURE), a newline and the package");
+    const std::string pkg = body.substr(nl + 1);
+    { std::lock_guard<std::mutex> lk(mu_); if (owner_pk_.empty()) return fail(400, "a swarm without an owner key cannot take updates (nobody could sign them)"); if (!m.verify(owner_pk_)) return fail(403, "the manifest is not signed by this swarm's owner key"); }
+    if (!m.matches(pkg)) return fail(400, "the package is not the one the manifest names (size or SHA-512 differ)");
+    { std::ofstream o(dir_ + "/update.pkg.tmp", std::ios::binary); o << pkg; if (!o) return fail(500, "cannot write the package"); } std::filesystem::rename(dir_ + "/update.pkg.tmp", dir_ + "/update.pkg");
+    std::string note; { std::lock_guard<std::mutex> lk(mu_); upd_ = m; upd_grant_.clear(); upd_grants_.clear(); upd_since_ = now(); dirty_ = true; log("update: release %s (%s, arithmetic %s, %.1f MB) is in the swarm; the nodes install it one at a time", m.version.c_str(), m.platform.c_str(), m.numerics.c_str(), pkg.size() / 1e6);
+      if (!numerics_.empty() && m.numerics != numerics_) note = "its arithmetic class (" + m.numerics + ") is not the swarm's (" + numerics_ + "): the nodes will NOT install it by themselves"; }
+    return Json::object().set("ok", true).set("version", m.version).set("message", note.empty() ? "in the swarm: the nodes install it one at a time, the node that hosts the leader last" : note);
+  }
   std::string tokenizer_file() const { return tok_ ? tok_->serialize() : std::string(); }
   Json tokenizer_json() const { return tok_ ? Json::object().set("hash", tok_->hash()).set("vocab", tok_->vocab()) : Json(); }
 
@@ -126,7 +163,8 @@ class Master {
   std::map<std::string, std::string> trainers_;                 // node id -> public key of a node the owner has allowed to train (replicated state; see auth.hpp)
   std::map<std::string, std::string> bound_pk_;                 // node id -> the public key it is bound to (first heartbeat wins; in the replicated state: nobody can take over an ID)
   std::map<std::string, std::pair<long, double>> known_;        // node id -> (first seen, availability) from the replicated state, so a new leader does not forget how long nodes have been around
-  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_;   // host_node_: the node whose child process this master is ("" = a dedicated master)
+  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_; update::Manifest upd_; std::string upd_grant_; double upd_grant_t_ = 0, upd_since_ = 0; std::map<std::string, int> upd_grants_;   // upd_: the release the owner has put into the swarm; upd_grant_: the node that is installing it now
+  // host_node_: the node whose child process this master is ("" = a dedicated master)
   auth::LeaseCache leases_; std::mutex tokmu_; std::unordered_map<std::string, long> tok_ok_;   // verified node tokens (a signature check costs ~2 ms)
   std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
   // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
@@ -159,6 +197,7 @@ class Master {
       f << "budget2 " << policy_.line() << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& s : sources_) f << "dsource " << s << "\n";
+      if (!upd_.empty()) f << upd_.line() << "\n";   // the release the owner put into the swarm (the package itself is the file update.pkg next to this one)
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
     std::filesystem::rename(tmp, dir_ + "/master.txt");
@@ -177,6 +216,7 @@ class Master {
       else if (k == "trainer") { std::string a, b; f >> a >> b; if (!a.empty() && b.size() == 64) trainers_[a] = b; }
       else if (k == "next_data") f >> next_data_;
       else if (k == "data") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) data_.push_back(d); }
+      else if (k == "update") { std::string rest; std::getline(f, rest); update::Manifest::parse_line("update" + rest, upd_); }
       else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
       else if (k == "train_intent") { std::string st, rest; f >> st; std::getline(f, rest); std::string why; rest = intent::normalize(rest); intent_on_ = st != "off"; intent_args_ = intent::valid(rest, why) ? rest : ""; }
@@ -193,7 +233,8 @@ class Master {
     net::Conn c(fd); net::set_timeout(fd, 3000); if (!net::accept_secure(c)) return;   // (a node from another machine must come through the secure channel)
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
     std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk, numc; long bench10 = 10; int trn = 0, ao = 0;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn >> ao >> numc;
+    std::string ver, loc; int stg = 0;
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn >> ao >> numc >> ver >> stg >> loc;
     if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
       if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
       net::send_msg(c, "OK ignored"); return;
@@ -223,7 +264,7 @@ class Master {
         else if (numerics_ != numc) { static double lw = 0; if (now() - lw > 10) { log("refused a node whose build computes differently (%s, the swarm's is %s)", numc.c_str(), numerics_.c_str()); lw = now(); }
           net::send_msg(c, "ERR numerics: this swarm computes with arithmetic version " + numerics_ + " and this node's build computes " + numc + ": its results would differ in the last bits. Use the same release of swarmllm as the other nodes (swarmllm version says which one a build is)"); return; }
       }
-      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
+      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg != 0; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -235,7 +276,7 @@ class Master {
       } }
     std::string pl, head;
     { std::lock_guard<std::mutex> lk(mu_);   // the reply tells the worker who leads, who else is in the swarm (for elections) and, if it is behind, the durable state
-      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_ + " " + (tok_ ? tok_->hash().substr(0, 16) : "-");   // (the last word: the tokenizer's hash, "-" for a byte-level model)
+      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_ + " " + (tok_ ? tok_->hash().substr(0, 16) : "-") + " " + (upd_.empty() ? std::string("-") : upd_.sha512.substr(0, 16)) + " " + (grant_update(name) ? "1" : "0");   // (the words after the swarm: the tokenizer's hash, "-" for a byte-level model; the owner's release (hash) and whether it is THIS node's turn to install it) (the last word: the tokenizer's hash, "-" for a byte-level model)
       std::ostringstream o; std::vector<const Node*> v; for (auto& [id, n] : nodes) if (now() - n.last < 600) v.push_back(&n);
       o << "R " << v.size() << "\n"; for (auto* n : v) o << n->name << ' ' << n->host << ' ' << n->port << ' ' << (n->elig ? 1 : 0) << ' ' << (alive(*n) ? 1 : 0) << "\n";
       if (wseq < seq_) o << "S\n" << state_blob_;
@@ -868,7 +909,7 @@ class Master {
         if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
       Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
-      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("address", n.host + ":" + std::to_string(n.port))
+      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("located", n.has_loc).set("lat", n.has_loc ? n.lat : 0.0).set("lon", n.has_loc ? n.lon : 0.0).set("place", n.place).set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
           .set("last_seen_s_ago", now() - n.last).set("shards", shs).set("snapshot_sets", sts)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
@@ -904,7 +945,7 @@ class Master {
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
     Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
-      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
+      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("update", update_json()).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
         .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
@@ -985,6 +1026,8 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
     if (method == "POST" && path == "/admin/data/source") { try { int cd = 200; out = m_.data_source(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
+    if (method == "POST" && path == "/admin/update") { try { int cd = 200; out = m_.admin_update(body, cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "GET" && path == "/update") { out = m_.update_package(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"no release in this swarm\"}"; return true; }
     if (method == "GET" && path == "/tokenizer") { out = m_.tokenizer_file(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"this swarm has no tokenizer: its model is byte-level\"}"; return true; }
     if (method == "POST" && path == "/data/holders") { try { out = m_.data_holders(Json::parse(body)); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }

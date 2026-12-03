@@ -94,6 +94,7 @@ echo; echo "== 4) the owner takes the permission back"
 OUT=$($T ctl trainer remove $N2 2>&1); RC=$?; [ $RC = 0 ] && ok "$(echo "$OUT" | cut -c1-110)" || bad "ctl trainer remove: rc $RC '$OUT'"
 wait_for 60 eq 0 bash -c "pgrep -f '[s]warmllm dtrain .*$D/n2/node.key' | wc -l" && ok "node 2's trainer has ended" || bad "node 2's trainer still runs"
 sleep 2; R=$(raw $WH $WP "~$L2 TINFO l0"); echo "$R" | grep -q "ERR forbidden" && ok "and its lease is refused now: '$(echo "$R" | cut -c1-90)'" || bad "node 2's lease after the removal: '$R'"
+for i in $(seq 1 60); do [ "$(life 2 training)" != auto ] && break; sleep 1; done   # (the leader counts a trainer as running until it has reported that it ended)
 [ "$(life 2 training)" != auto ] && ok "the swarm waits for a trainer: '$(life 2 note | cut -c1-90)'" || bad "training goes on after the removal"
 
 echo; echo "== 5) the owner's node comes back: the model is one organism, whoever trained it"

@@ -55,6 +55,7 @@
 #include "numerics.hpp"
 #include "ramtier.hpp"
 #include "shards.hpp"
+#include "update.hpp"
 
 namespace swarm {
 namespace fs = std::filesystem;
@@ -67,6 +68,8 @@ struct WorkerOpts {
   int port = 0, master_port = 7000, threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
+  bool autoupdate = true;   // install the owner's newer releases by itself (--no-autoupdate; SWARMLLM_AUTOUPDATE=off)
+  std::string location;     // where this node says it is: LAT,LON[,NAME] (--location); coordinates are rounded to 0.1 degree (about 11 km)
   bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
   bool lead_now = false; std::string http_hint;   // this node has just CREATED the swarm (worker --new): it starts the master role at once, as the first leader (http_hint: the API port to try)
   std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/swarmllm-<hash of the data directory> (must be RAM)
@@ -91,7 +94,7 @@ class Worker {
     if (!getenv("SWARMLLM_MALLOC")) mallopt(M_ARENA_MAX, 1);
     install_stop_handler();   // (before any thread of the node exists)
     fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
-    lock_dir(); identity(); node_identity();
+    lock_dir(); identity(); node_identity(); init_update();
     if (o_.nice > 0) setpriority(PRIO_PROCESS, 0, o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
     for (auto& e : fs::directory_iterator(o_.dir + "/data")) if (e.path().extension() == ".tmp") fs::remove(e.path());
@@ -124,7 +127,7 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); update_tick(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
@@ -143,10 +146,11 @@ class Worker {
   std::string leader_host_, leader_http_, swarm_id_, voted_for_, owner_pk_; int leader_port_ = 0;   // owner_pk_: the swarm's owner (hex public key) from the replicated state; "" = an open swarm
   auth::LeaseCache leases_; std::set<std::string> trainers_;   // trainers_: public keys of the nodes the owner allowed to train (replicated state; guarded by lmu_ like owner_pk_)
   void read_keys(const std::string& state) {   // owner and trainers from a copy of the replicated state (the caller holds lmu_, or nobody else runs yet)
-    std::istringstream st(state); std::string ln; std::set<std::string> tr; std::string own;
-    while (std::getline(st, ln)) { std::istringstream ls(ln); std::string k; if (!(ls >> k)) continue; if (k == "owner") ls >> own; else if (k == "trainer") { std::string id, pk; if ((ls >> id >> pk) && pk.size() == 64) tr.insert(pk); } }
+    std::istringstream st(state); std::string ln; std::set<std::string> tr; std::string own; update::Manifest um;
+    while (std::getline(st, ln)) { std::istringstream ls(ln); std::string k; if (!(ls >> k)) continue; if (k == "owner") ls >> own; else if (k == "trainer") { std::string id, pk; if ((ls >> id >> pk) && pk.size() == 64) tr.insert(pk); } else if (k == "update") update::Manifest::parse_line(ln, um); }
     if (tr != trainers_) leases_.clear();   // (a permission was given or taken back: no lease that was checked before may stand)
     owner_pk_ = own; trainers_ = tr;
+    if (um.sig != upd_.sig) { upd_ = um; upd_staged_ = !um.empty() && fs::exists(stage_file(um)); }   // (a new release: its package is fetched again unless it is here already)
   }
   // The swarm's tokenizer (src/bpe.hpp): the leader advertises its hash with every heartbeat reply; a node that does not have it fetches it (GET /tokenizer), keeps it as a file next to the
   // replicated state - so that a node that becomes leader has it - and uses it to turn the byte windows of the corpus into tokens. "-": a byte-level swarm. (Guarded by lmu_.)
@@ -178,11 +182,67 @@ class Worker {
     { std::ifstream f(state_dir() + "/master.txt"); std::stringstream ss; ss << f.rdbuf(); read_keys(ss.str()); }
     leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
   }
+  // ---- software updates (src/update.hpp, docs/DESIGN.md "Updates") -------------------------------------------------------------------------------------------------------------------------------
+  update::Manifest upd_; std::string upd_root_, loc_token_ = "-", adv_upd_ = "-", upd_bad_; std::atomic<bool> upd_staged_{false}, upd_go_{false}, upd_busy_{false}, upd_applying_{false}; double upd_try_ = 0, upd_bad_t_ = 0;
+  std::string stage_file(const update::Manifest& m) const { return o_.dir + "/update/" + m.sha512.substr(0, 32) + ".tar.gz"; }
+  static std::string parse_location(const std::string& s) {   // "LAT,LON[,NAME]" -> "lat,lon,name" (one word; coordinates rounded to 0.1 degree), "-" for none
+    if (s.empty()) return "-";
+    double la = 0, lo = 0; char nm[200] = ""; const int got = sscanf(s.c_str(), "%lf,%lf,%199[^\n]", &la, &lo, nm);
+    if (got < 2 || la < -90 || la > 90 || lo < -180 || lo > 180) { fprintf(stderr, "--location: expected LAT,LON[,NAME] in degrees (for example 52.5,13.4,Berlin), got '%s'\n", s.c_str()); exit(2); }
+    std::string name; for (const char* c = nm; *c; c++) { if (*c == ' ') name += '_'; else if ((unsigned char)*c >= 0x80 || isalnum((unsigned char)*c) || *c == '_' || *c == '-' || *c == '.') name += *c; }
+    char b[64]; snprintf(b, sizeof b, "%.1f,%.1f,", std::round(la * 10) / 10, std::round(lo * 10) / 10); return std::string(b) + (name.empty() ? "-" : name.substr(0, 60));
+  }
+  void note_once(const std::string& msg) { static std::mutex m; static std::map<std::string, double> seen; std::lock_guard<std::mutex> lk(m); const double t = now_s(); auto it = seen.find(msg); if (it != seen.end() && t - it->second < 600) return; seen[msg] = t; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), msg.c_str()); fflush(stderr); }
+  void init_update() {
+    loc_token_ = parse_location(o_.location); upd_root_ = update::install_root(); const char* e = getenv("SWARMLLM_AUTOUPDATE");
+    if (!o_.autoupdate || (e && std::string(e) == "off")) { upd_root_.clear(); printf("[worker %s] automatic updates are switched off\n", net::disp(o_.name).c_str()); return; }
+    if (upd_root_.empty()) { printf("[worker %s] this program is not a release install (no START-HERE.txt next to it): it does not update itself\n", net::disp(o_.name).c_str()); return; }
+    std::error_code ec; fs::create_directories(o_.dir + "/update", ec);
+    printf("[worker %s] automatic updates: this is release %s in %s; a newer one that the owner puts into the swarm is installed by itself\n", net::disp(o_.name).c_str(), update::running_version().c_str(), upd_root_.c_str());
+  }
+  std::string pinned_owner(const std::string& seen) {   // the owner key this node trusts for updates: the first one it ever saw (a leader that presents another one cannot push code to it)
+    const std::string f = o_.dir + "/owner.pin"; std::string p; { std::ifstream in(f); in >> p; }
+    if (p.empty() && seen.size() == 64) { std::ofstream(f) << seen << "\n"; p = seen; }
+    if (!p.empty() && !seen.empty() && p != seen) note_once("the owner key this swarm announces is not the one this node pinned (" + p.substr(0, 16) + "...): updates are ignored. If the swarm really has a new owner, delete " + f);
+    return p;
+  }
+  void update_tick() {   // every second, after the heartbeat: is there a newer release, is it here, is it my turn?
+    if (upd_root_.empty() || upd_applying_) return;
+    update::Manifest m; std::string owner, http; { std::lock_guard<std::mutex> lk(lmu_); m = upd_; owner = owner_pk_; http = leader_http_; }
+    if (m.empty() || !update::version_newer(m.version, update::running_version())) return;
+    if (m.platform != update::platform_name()) { note_once("release " + m.version + " is for " + m.platform + ", this node is " + update::platform_name() + ": not installed"); return; }
+    if (m.numerics != numerics_class()) { note_once("release " + m.version + " computes with another arithmetic (" + m.numerics + ", this node: " + numerics_class() + "): it is not installed by itself - the owner decides that"); return; }
+    const double t = now_s(); if (m.sha512 == upd_bad_ && t - upd_bad_t_ < 600) return;
+    const std::string pin = pinned_owner(owner); if (pin.empty() || !m.verify(pin)) { note_once("release " + m.version + " is not signed by the owner key this node pinned: ignored"); return; }
+    if (!upd_staged_) { if (t - upd_try_ > 5 && !upd_busy_.exchange(true)) { upd_try_ = t; std::thread([this, m, http] { stage_update(m, http); upd_busy_ = false; }).detach(); } return; }
+    if (upd_go_) apply_update(m);
+  }
+  void stage_update(const update::Manifest& m, const std::string& http) {   // fetch the package from the leader, check it against the signed manifest, keep it (also where a leader role here would serve it from)
+    try {
+      const std::string pkg = net::http_call(http, "GET", "/update"); if (!m.matches(pkg)) { note_once("the package the leader sent is not the one release " + m.version + " names: not used"); return; }
+      std::error_code ec; fs::create_directories(o_.dir + "/update", ec); fs::create_directories(state_dir(), ec);
+      { std::ofstream f(stage_file(m) + ".tmp", std::ios::binary); f << pkg; } fs::rename(stage_file(m) + ".tmp", stage_file(m));
+      { std::ofstream f(state_dir() + "/update.pkg.tmp", std::ios::binary); f << pkg; } fs::rename(state_dir() + "/update.pkg.tmp", state_dir() + "/update.pkg");
+      { std::lock_guard<std::mutex> lk(lmu_); if (upd_.sha512 == m.sha512) upd_staged_ = true; }
+      fprintf(stderr, "[worker %s] release %s (%.1f MB) is here and checked; it is installed when the leader says it is this node's turn\n", net::disp(o_.name).c_str(), m.version.c_str(), pkg.size() / 1e6);
+    } catch (std::exception&) {}
+  }
+  void apply_update(const update::Manifest& m) {   // install, stop what this node runs (the trainer ends with its final snapshot, the leader role if it is here), start again from the new program
+    if (upd_applying_.exchange(true)) return;
+    fprintf(stderr, "[worker %s] updating from %s to %s ...\n", net::disp(o_.name).c_str(), update::running_version().c_str(), m.version.c_str()); fflush(stderr);
+    std::string err; if (!update::install(stage_file(m), m, upd_root_, err)) { upd_bad_ = m.sha512; upd_bad_t_ = now_s(); upd_applying_ = false; note_once("the update to " + m.version + " failed (the installed program is untouched): " + err); return; }
+    stop_trainer_for_shutdown(180);
+    pid_t mc; { std::lock_guard<std::mutex> lk(lmu_); mc = child_; }
+    if (mc > 0) { kill(mc, SIGTERM); for (int i = 0; i < 50; i++) { int st; if (waitpid(mc, &st, WNOHANG) == mc) break; usleep(100000); if (i == 49) { kill(mc, SIGKILL); waitpid(mc, &st, 0); } } }
+    fprintf(stderr, "[worker %s] release %s installed in %s; starting it\n", net::disp(o_.name).c_str(), m.version.c_str(), upd_root_.c_str()); fflush(stderr); fflush(stdout);
+    update::restart(upd_root_);
+  }
+
   void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
-    std::istringstream is(r.line); std::string ok, ctl, http, sw, tkh; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw >> tkh;
+    std::istringstream is(r.line); std::string ok, ctl, http, sw, tkh, uph, go; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw >> tkh >> uph >> go;
     std::lock_guard<std::mutex> lk(lmu_);
     if (term < leader_term_) return;   // an old leader that still answers
-    adv_tok_ = tkh.empty() ? "-" : tkh;
+    adv_tok_ = tkh.empty() ? "-" : tkh; upd_go_ = go == "1";   // (go: the leader says it is this node's turn to install the release it holds)
     leader_term_ = term; if (term > cur_term_) { cur_term_ = term; voted_for_.clear(); persist_election(); }
     last_ok_ = now_s();
     const size_t cp = ctl.rfind(':'); if (cp != std::string::npos) { leader_host_ = ctl.substr(0, cp); leader_port_ = atoi(ctl.c_str() + cp + 1); }
@@ -918,7 +978,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la[0] * 100) << ' ' << (size_t)vf.f_bavail * vf.f_frsize << ' ' << (size_t)vf.f_blocks * vf.f_frsize << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class();   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_staged_.load() ? 1 : 0) << ' ' << loc_token_;   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) { on_leader_reply(r); sync_tokenizer(); }
     static double last_warn = 0; double t = now_s();
