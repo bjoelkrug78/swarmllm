@@ -5,12 +5,13 @@
 # Lines that start with ">>" are what the CI annotation shows.
 U=out/u; rm -rf $U; mkdir -p $U/blob; export SWARMLLM_BEACON_PORT=47779
 FLAGS="-std=c++20 -O2 -fno-fast-math -ffp-contract=off -I src"; LIBS="-lbcrypt -lws2_32 -lpsapi -static"
+mkdir -p $U/blob2; clang++ $FLAGS '-DSWARMLLM_VERSION="0.0.2"' tools/main.cpp -o $U/blob2/swarmllm-baseline.exe $LIBS > $U/build2.log 2>&1 &   # (a second build: patching the bytes of the first with sed broke the executable - exit code 0xC000007B)
 clang++ $FLAGS '-DSWARMLLM_VERSION="0.0.1"' tools/main.cpp -o $U/blob/swarmllm-baseline.exe $LIBS > $U/build.log 2>&1 || { echo ">> update test: the program does not build"; grep error $U/build.log | head -5 | sed 's/^/>> /'; exit 1; }
 cp $U/blob/swarmllm-baseline.exe $U/blob/swarmllm-avx2.exe; cp $U/blob/swarmllm-baseline.exe $U/blob/swarmllm-avx512.exe
 mkrel() {   # VERSION BLOBDIR
   local d=$U/rel/swarmllm-$1-windows-x86_64; mkdir -p $d; echo "a release folder" > $d/START-HERE.txt; echo "readme $1" > $d/README.md
   clang -O2 "-DBLOB_DIR=\"$PWD/$2\"" tools/launcher_win.c -o $d/swarmllm.exe -static || return 1; }
-mkdir -p $U/blob2; for b in baseline avx2 avx512; do LC_ALL=C sed 's/0\.0\.1/0.0.2/g' $U/blob/swarmllm-baseline.exe > $U/blob2/swarmllm-$b.exe; done
+wait; [ -f $U/blob2/swarmllm-baseline.exe ] || { echo ">> update test: the 0.0.2 program does not build"; exit 1; }; cp $U/blob2/swarmllm-baseline.exe $U/blob2/swarmllm-avx2.exe; cp $U/blob2/swarmllm-baseline.exe $U/blob2/swarmllm-avx512.exe
 mkrel 0.0.1 $U/blob && mkrel 0.0.2 $U/blob2 || { echo ">> update test: the launcher does not build"; exit 1; }
 OLD=$U/rel/swarmllm-0.0.1-windows-x86_64; (cd $U/rel && zip -qr ../swarmllm-0.0.2-windows-x86_64.zip swarmllm-0.0.2-windows-x86_64)
 echo ">> release folders: $($OLD/swarmllm.exe version | head -1) in $OLD; the package for 0.0.2 is $(du -k $U/swarmllm-0.0.2-windows-x86_64.zip | cut -f1) KB"
