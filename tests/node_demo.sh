@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tm
 fail=0; NP=(); PIDS=""; OP=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
-cleanup() { kill ${NP[@]} $OP 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} $OP 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master --dir $D.*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 node() {  # node N [flags]: start node N (its data directory is $D/nN); only its quotas, and for the first one the model to create
   $T node --dir $D/n$1 --disk 1G --ram 256M --threads 2 "${@:2}" > $D/n$1.log 2>&1 & NP[$1]=$!
@@ -24,7 +24,7 @@ green_at() { for i in $(seq 1 ${2:-90}); do [ "$($T ctl 127.0.0.1:$1 health 2>/d
 nodes_alive() { curl -s -m 5 http://127.0.0.1:$1/status | python3 -I -c 'import sys,json; d=json.load(sys.stdin); print(d["nodes_alive"])' 2>/dev/null; }
 swarm_id() { curl -s -m 5 http://127.0.0.1:$1/status | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["master"]["swarm_id"])' 2>/dev/null; }
 say() { curl -s -m 60 "http://127.0.0.1:$1/v1/messages" -d '{"max_tokens":30,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}' | python3 -I -c 'import sys,json; sys.stdout.write(json.load(sys.stdin)["content"][0]["text"])' 2>/dev/null; }
-masters() { pgrep -f "[s]ynczero master .*--child" | wc -l; }
+masters() { pgrep -f "[s]ynczero master --dir $D.*--child" | wc -l; }
 dash() { code=$(curl -s -m 10 -o $D/dash.html -w '%{http_code}' http://127.0.0.1:$1/ui); [ "$code" = 200 ] && grep -q "synczero" $D/dash.html; }   # the dashboard page
 
 echo "== 1) four nodes, started with one command each"
@@ -61,7 +61,7 @@ grep -q "found the swarm" $D/n1.log && ! grep -q "creating" $D/n1.log && ok "it 
 P1=$(port 1); green_at $P1 90 && [ "$(nodes_alive $P1)" = 4 ] && [ "$(swarm_id $P1)" = "$SID" ] && ok "four nodes again, one swarm ($(echo $SID | cut -c1-8))" || bad "after the restart: $(nodes_alive $P1) nodes, swarm $(swarm_id $P1)"
 
 echo; echo "== 4) every node is stopped; then ONE of them (node 3, not the creator) is started again"
-for i in 1 2 3 4; do kill -9 ${NP[$i]} 2>/dev/null; done; sleep 1; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; sleep 1
+for i in 1 2 3 4; do kill -9 ${NP[$i]} 2>/dev/null; done; sleep 1; for p in $(pgrep -f "[s]ynczero master --dir $D.*--child"); do kill -9 $p 2>/dev/null; done; sleep 1
 node 3
 for i in $(seq 1 120); do grep -q "ELECTED master" $D/n3.log && break; sleep 1; done
 grep -q "no swarm announces itself, but this node holds the state" $D/n3.log && grep -q "ELECTED master" $D/n3.log && ok "node 3 found nobody leading, took the swarm's state it holds and led it again" || bad "node 3 did not resume the swarm: $(tail -3 $D/n3.log | tr '\n' ' ' | cut -c1-200)"

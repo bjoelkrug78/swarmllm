@@ -10,7 +10,7 @@ export SYNCZERO_TRIM_IDLE_S=3                                 # free memory goes
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_memory}; NP=(); fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D"
-cleanup() { kill ${NP[@]} 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master .*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
+cleanup() { kill ${NP[@]} 2>/dev/null; sleep 0.3; for p in $(pgrep -f "[s]ynczero master --dir $D.*--child"); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
 mb() { awk -v b=$1 'BEGIN { printf "%.1f", b / 1048576 }'; }
 rss() { awk '/^VmRSS/ {print $2 * 1024}' /proc/$1/status; }; hwm() { awk '/^VmHWM/ {print $2 * 1024}' /proc/$1/status; }

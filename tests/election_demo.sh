@@ -11,7 +11,7 @@ rm -rf "$D"; mkdir -p "$D"; trap cleanup EXIT
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 term() { $T leader 2>/dev/null | sed -n '1s/.* term \([0-9]*\).*/\1/p'; }
 api() { $T leader 2>/dev/null | sed -n '1s/.*API http:\/\/\([^ ]*\).*/\1/p'; }
-masters() { pgrep -f "[s]ynczero master .*--child" | wc -l; }
+masters() { pgrep -f "[s]ynczero master --dir $D.*--child" | wc -l; }
 wait_green() { for i in $(seq 1 ${1:-60}); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; return 1; }
 wait_term_above() { for i in $(seq 1 ${2:-60}); do t=$(term); [ -n "$t" ] && [ "$t" -gt "$1" ] && return 0; sleep 1; done; return 1; }
 ask_at() { curl -s -m 60 "http://$1/v1/messages" -d '{"max_tokens":24,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}' | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["content"][0]["text"])' 2>/dev/null; }
@@ -44,7 +44,7 @@ timeout 30 $T master --dir "$D/master" --port ${SYNCZERO_CTL_PORT:-7000} --http 
 [ $rc = 2 ] && grep -q "already running" "$D/master2.log" && ok "it does not depose the elected leader: $(grep -m1 'already running' "$D/master2.log" | cut -c1-80)..." || bad "restarted master: exit code $rc, $(tail -1 "$D/master2.log")"
 
 echo "== 3) the leader is frozen (SIGSTOP), then wakes up"
-LP=$(pgrep -f "[s]ynczero master .*--child" | head -1); T2=$(term); kill -STOP $LP
+LP=$(pgrep -f "[s]ynczero master --dir $D.*--child" | head -1); T2=$(term); kill -STOP $LP
 if wait_term_above $T2 90; then ok "the others elected a new leader: term $(term)"; else bad "no election while the leader was frozen"; fi
 kill -CONT $LP; sleep 4
 if kill -0 $LP 2>/dev/null; then bad "the old leader is still alive after waking up"; else ok "the old leader stepped down when it woke up (it saw the newer term)"; fi
@@ -52,7 +52,7 @@ if kill -0 $LP 2>/dev/null; then bad "the old leader is still alive after waking
 wait_green 60 && ok "green" || bad "not green"
 
 echo "== 4) a worker is away while the swarm trains; it comes back with outdated shards"
-LPP=$(ps -o ppid= -p $(pgrep -f "[s]ynczero master .*--child" | head -1) | tr -d ' ')
+LPP=$(ps -o ppid= -p $(pgrep -f "[s]ynczero master --dir $D.*--child" | head -1) | tr -d ' ')
 for i in 1 2 3 4; do eval "p=\$WP$i"; [ "$p" != "$LPP" ] && { AWAY=$i; break; }; done
 eval "kill -9 \$WP$AWAY"; sleep 6
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"
