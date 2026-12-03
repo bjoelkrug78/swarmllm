@@ -2,7 +2,7 @@
 # The organism on ONE big machine: a swarm of several nodes on this computer that trains itself on text from the Hugging Face Hub (docs/DESIGN.md, "Where the training text comes from").
 # Every step is a command; each can be repeated, and none uses more than you say:
 #
-#   scripts/organism.sh setup          fetch the text (TinyStories), learn a tokenizer from it
+#   scripts/organism.sh setup          fetch the text (TinyStories), learn a tokenizer from it and from some web text (so that the model can read web text one day without starting over)
 #   scripts/organism.sh start          start the nodes (the first creates the swarm), wait until it is whole
 #   scripts/organism.sh data           put the text into the swarm (once)
 #   scripts/organism.sh train [ARGS]   switch the swarm's own training on (ARGS: ctl train on's: --batch 384 --lr 1e-3 --dp 6 ...)
@@ -19,13 +19,15 @@
 #   ORG_DIR=/scratch/$USER/organism   where everything lives (NOT /tmp: it is cleaned)       ORG_NODES=4      nodes on this machine = data-parallel groups
 #   ORG_THREADS=2                     CPU threads per node                                  ORG_RAM=16G      RAM quota per node          ORG_DISK=100G  disk quota per node
 #   ORG_BEACON=47100                  the private announcement port (so that no other swarm on this network is joined)
-#   ORG_DATASET=roneneldan/TinyStories   ORG_TEXT_MB=0 (all of it; or e.g. 300)   ORG_VOCAB=4096
+#   ORG_DATASET=roneneldan/TinyStories   ORG_TEXT_MB=0 (all of it; or e.g. 300)   ORG_VOCAB=8192   (the vocabulary is fixed when the swarm is created)
+#   ORG_TOK_WEB=HuggingFaceFW/fineweb-edu  ORG_TOK_WEB_FILE=sample/10BT/000_00000.parquet  ORG_TOK_WEB_MB=64  ORG_TOK_STORY_MB=150: what the tokenizer learns from (the web text is NOT added to the swarm);  ORG_TOK_WEB= (empty): stories only
 #   ORG_SHAPE="--d 384 --layers 8 --heads 6 --ff 1536 --ctx 256"                     the model at the start (it grows by itself when more training no longer helps)
 #   ORG_BACKUP=/fpga_linux_home/$USER/organism-backup
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 ORG_DIR=${ORG_DIR:-/scratch/sjo-sv-cad17/$(id -un)/organism}; ORG_NODES=${ORG_NODES:-4}; ORG_THREADS=${ORG_THREADS:-2}; ORG_RAM=${ORG_RAM:-16G}; ORG_DISK=${ORG_DISK:-100G}
-ORG_BEACON=${ORG_BEACON:-47100}; ORG_DATASET=${ORG_DATASET:-roneneldan/TinyStories}; ORG_TEXT_MB=${ORG_TEXT_MB:-0}; ORG_VOCAB=${ORG_VOCAB:-4096}
+ORG_BEACON=${ORG_BEACON:-47100}; ORG_DATASET=${ORG_DATASET:-roneneldan/TinyStories}; ORG_TEXT_MB=${ORG_TEXT_MB:-0}; ORG_VOCAB=${ORG_VOCAB:-8192}
+ORG_TOK_WEB=${ORG_TOK_WEB-HuggingFaceFW/fineweb-edu}; ORG_TOK_WEB_FILE=${ORG_TOK_WEB_FILE:-sample/10BT/000_00000.parquet}; ORG_TOK_WEB_MB=${ORG_TOK_WEB_MB:-64}; ORG_TOK_STORY_MB=${ORG_TOK_STORY_MB:-150}
 ORG_SHAPE=${ORG_SHAPE:---d 384 --layers 8 --heads 6 --ff 1536 --ctx 256}; ORG_BACKUP=${ORG_BACKUP:-/fpga_linux_home/$(id -un)/organism-backup}
 export SWARMLLM_BEACON_PORT=$ORG_BEACON
 # the program the organism runs: its own copy (scripts/organism.sh install), else the project's build
@@ -35,6 +37,7 @@ mkdir -p "$ORG_DIR/logs"; [ -f "$ORG_DIR/n1/owner.key" ] && export SWARMLLM_OWNE
 say() { echo "[organism] $*"; }
 alive_pids() { for i in $(seq 1 "$ORG_NODES"); do p=$(cat "$ORG_DIR/n$i.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && echo "$p"; done; }
 health() { $T ctl health 2>/dev/null; }
+port_busy() { ss -ltn 2>/dev/null | awk 'NR > 1 {print $4}' | grep -qE "[:.]$1\$"; }
 api1() { echo "127.0.0.1:$(cat "$ORG_DIR/n1/api.port" 2>/dev/null)"; }
 trainline() { $T ctl status 2>/dev/null | grep -E '^TRAINING' | head -1; }
 
@@ -51,10 +54,20 @@ setup)
   if [ ! -f "$ORG_DIR/text/valid/.source.json" ]; then say "fetching the validation text (never added to the swarm: it is for measuring) ..."
     python3 "$HERE/scripts/hf_fetch.py" "$ORG_DATASET" --file "$(python3 "$HERE/scripts/hf_fetch.py" "$ORG_DATASET" --list 2>/dev/null | awk '/valid.*\.txt$/ {print $NF; exit}')" --out "$ORG_DIR/text/valid" || say "(no validation file found: eval will need --data)"; fi
   if [ -f "$ORG_DIR/tokenizer.bpe" ]; then say "the tokenizer exists: $($T tokenizer stats "$ORG_DIR/tokenizer.bpe" "$ORG_DIR/text/valid" 2>/dev/null | head -1 | cut -c1-120)"; else
-    say "learning a tokenizer with $ORG_VOCAB symbols from the first 200 MB of the text ..."; $T tokenizer train "$ORG_DIR/text/train" --vocab "$ORG_VOCAB" --out "$ORG_DIR/tokenizer.bpe" --max-bytes 200M 2>&1 | tail -1; fi
+    if [ -n "$ORG_TOK_WEB" ]; then
+      web="$ORG_DIR/tokenizer-text/web"; mix="$ORG_DIR/tokenizer-text/mix"; mkdir -p "$mix"
+      say "learning a tokenizer with $ORG_VOCAB symbols from ${ORG_TOK_STORY_MB} MB of the stories and ${ORG_TOK_WEB_MB} MB of web text ($ORG_TOK_WEB): the web text only teaches the tokenizer the words of the web, it is not added to the swarm"
+      if [ ! -f "$web/.source.json" ]; then python3 "$HERE/scripts/hf_fetch.py" "$ORG_TOK_WEB" --file "$ORG_TOK_WEB_FILE" --max-bytes "${ORG_TOK_WEB_MB}M" --out "$web" > "$ORG_DIR/logs/fetch-web.log" 2>&1 || { cat "$ORG_DIR/logs/fetch-web.log"; exit 1; }; grep '^done' "$ORG_DIR/logs/fetch-web.log"; fi
+      python3 "$HERE/scripts/mix_text.py" --out "$mix/mix.txt" "$ORG_DIR/text/train:${ORG_TOK_STORY_MB}M" "$web:${ORG_TOK_WEB_MB}M" || exit 1
+      $T tokenizer train "$mix" --vocab "$ORG_VOCAB" --out "$ORG_DIR/tokenizer.bpe" --max-bytes 400M 2>&1 | tail -1
+    else
+      say "learning a tokenizer with $ORG_VOCAB symbols from the first 200 MB of the stories ..."; $T tokenizer train "$ORG_DIR/text/train" --vocab "$ORG_VOCAB" --out "$ORG_DIR/tokenizer.bpe" --max-bytes 200M 2>&1 | tail -1
+    fi; fi
   say "done. Next: scripts/organism.sh start";;
 start)
   [ -f "$ORG_DIR/tokenizer.bpe" ] || { say "run setup first"; exit 1; }
+  if [ -z "$(alive_pids)" ]; then for pt in 7000 7080; do   # (the leader of a swarm listens on 7000 and 7080: a test swarm or another organism that still runs there would break this one)
+    port_busy $pt && { say "port $pt is already in use on this machine - by a test swarm, or another organism? The swarm's leader needs 7000 and 7080. See what: ss -ltnp | grep :$pt"; exit 1; }; done; fi
   have=0; [ -f "$ORG_DIR/n1/master-state/master.txt" ] && have=1
   for i in $(seq 1 "$ORG_NODES"); do
     p=$(cat "$ORG_DIR/n$i.pid" 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then say "node $i runs (pid $p)"; continue; fi
@@ -110,5 +123,5 @@ stop)
   say "stopping the nodes (SIGTERM: the trainer ends with a final snapshot and every node finishes cleanly; the swarm's intent to train stays on, so start wakes it training) ..."
   for i in $(seq 1 "$ORG_NODES"); do p=$(cat "$ORG_DIR/n$i.pid" 2>/dev/null) && kill "$p" 2>/dev/null; done
   for k in $(seq 1 120); do [ -z "$(alive_pids)" ] && break; sleep 1; done; [ -z "$(alive_pids)" ] && say "all stopped" || say "still running: $(alive_pids | tr '\n' ' ')";;
-*) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//';;
+*) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//';;
 esac
