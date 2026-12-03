@@ -846,6 +846,7 @@ int main(int argc, char** argv) {
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.swarmllm/worker"); wo.nice = (int)optd("--nice", 10);
       wo.eligible = !nomaster; wo.always_on = has_flag("--always-on");
+      wo.relay = opt("--relay", ""); wo.no_inbound = has_flag("--no-inbound"); if (!wo.relay.empty()) wo.eligible = false;   // reached through a relay (src/relay.hpp): it dials out only and cannot lead
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
       // is none; a swarm that already announces itself makes it an error, because there is only one. Every other node only says what it offers and finds the swarm by

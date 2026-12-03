@@ -54,6 +54,7 @@
 #include "bpe.hpp"
 #include "numerics.hpp"
 #include "ramtier.hpp"
+#include "relay.hpp"
 #include "shards.hpp"
 
 namespace swarm {
@@ -63,10 +64,13 @@ struct WorkerOpts {
   // name empty: the worker's identity is a random 128-bit ID, generated on the first start and kept in <dir>/worker.id.
   // host empty: detected (the address this machine uses to reach the master); advertise: what to tell the master instead (NAT, containers).
   // port 0: the OS picks a free one. nice: scheduling priority (higher = politer to whatever else runs on the machine).
-  std::string name, dir, host, advertise, master_host = "127.0.0.1";
+  // relay: HOST:PORT of a node with a public address that carries this node's traffic (src/relay.hpp): the node is then known by r!HOST!PORT!<its key>, dials out only, and is never a leader.
+  // no_inbound: refuse every direct connection (what a firewall or a NAT does; for tests - and for a node that wants to be reached through its relay only).
+  std::string name, dir, host, advertise, relay, master_host = "127.0.0.1";
   int port = 0, master_port = 7000, threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
+  bool no_inbound = false;
   bool eligible = true;   // may this node be elected master? (--no-master turns it off, e.g. for a laptop)
   bool lead_now = false; std::string http_hint;   // this node has just CREATED the swarm (worker --new): it starts the master role at once, as the first leader (http_hint: the API port to try)
   std::string ram_dir;    // where the working state of shards being trained lives; empty = /dev/shm/swarmllm-<hash of the data directory> (must be RAM)
@@ -102,6 +106,12 @@ class Worker {
       listen_host = mine.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0"; o_.host = mine;
     }
     if (!o_.advertise.empty()) o_.host = o_.advertise;
+    std::string relay_host; int relay_port = 0;
+    if (!o_.relay.empty()) {   // reached through a relay: the address is the relay's and this node's key
+      const size_t cp = o_.relay.rfind(':'); relay_host = cp == std::string::npos ? "" : o_.relay.substr(0, cp); relay_port = cp == std::string::npos ? 0 : atoi(o_.relay.c_str() + cp + 1);
+      if (relay_host.empty() || relay_port <= 0 || relay_port > 65535 || relay_host.find('!') != std::string::npos) { fprintf(stderr, "--relay: expected HOST:PORT, got '%s'\n", o_.relay.c_str()); exit(2); }
+      o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
+    }
     int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
     o_.port = net::bound_port(ls);
@@ -125,12 +135,17 @@ class Worker {
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
     std::thread([this] { for (;;) { hello(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
-    for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
+    if (!o_.relay.empty()) {
+      agent_ = std::make_unique<relay::Agent>(relay_host, relay_port, [this](int fd) { handle(fd); }); agent_->start();
+      printf("[worker %s] reached through the relay %s:%d, as %s\n", net::disp(o_.name).c_str(), relay_host.c_str(), relay_port, o_.host.c_str()); fflush(stdout);
+    }
+    for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0 && o_.no_inbound) { ::close(c); continue; } if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
 
  private:
   struct Sess { std::mutex m; std::vector<KVLayer> layers; double last = 0; size_t bytes = 0; long epoch = -1; };   // epoch: the model version its KV caches belong to (-1: the live model)
   WorkerOpts o_; size_t reserve_, kv_max_; ShardCache cache_;
+  relay::Hub hub_; std::unique_ptr<relay::Agent> agent_;   // hub_: this node as a relay for others (any node can be one); agent_: this node's own registration with its relay
   std::mutex mu_;   // disk operations
   std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
 
@@ -1204,7 +1219,9 @@ class Worker {
   }
 
   void handle(int fd) {
-    net::Conn c(fd); net::set_timeout(fd, 30000); if (!net::accept_secure(c)) return;   // (a caller from another machine must come through the secure channel)
+    net::Conn c(fd); net::set_timeout(fd, 30000);
+    const int kind = net::accept_kind(c); if (kind == 0) return;   // (a caller from another machine must come through the secure channel)
+    if (kind == 3) { hub_.serve_request(c); return; }               // a request to this node as a relay: CONNECT <key> or ACCEPT <token> (src/relay.hpp)
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
     unsigned long req_term = 0; std::string req_lease;   // the leader term and the owner's lease the command carried (a chained training step passes both on to the next worker)
     if (!line.empty() && line[0] == '@') {   // a command from a master: "@<term> <command ...>". A deposed leader's commands are refused.
@@ -1221,6 +1238,11 @@ class Worker {
     auto reply = [&](const std::string& l, const std::string& p = {}) { net::send_msg(c, l, p); };
     auto status = [&](const std::string& err, const std::string& ok) { reply(err.empty() ? "OK " + ok : "ERR " + err); };
     if (cmd == "PING") return reply("OK " + o_.name);
+    if (cmd == "RELAY") {   // this node as a relay: a node registers (and stays), or somebody asks how busy it is
+      if (shard == "REGISTER") { hub_.serve_registration(c); return; }
+      if (shard == "STATS") return reply("OK " + hub_.stats());
+      return reply("ERR relay: unknown command");
+    }
     if (cmd == "PUT" || (cmd.size() > 1 && cmd[0] == 'T')) {   // training and push change the model: only the owner may. (A swarm without an owner key is open.)
       std::string pk, why; unsigned long seq; std::set<std::string> tr; { std::lock_guard<std::mutex> lk(lmu_); pk = owner_pk_; seq = seq_; tr = trainers_; }
       bool trainer_only = false;

@@ -31,7 +31,7 @@ inline void set_timeout(int fd, int ms) {
   timeval tv{ms / 1000, (ms % 1000) * 1000};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
-inline int dial(const std::string& host, int port, int timeout_ms) {
+inline int dial_tcp(const std::string& host, int port, int timeout_ms) {
   addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
   if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return -1;
   int fd = socket(res->ai_family, res->ai_socktype, 0);
@@ -94,6 +94,28 @@ inline bool is_loopback(const std::string& host) { return host == "localhost" ||
 inline const char* secure_mode() { static const char* m = [] { const char* e = getenv("SWARMLLM_SECURE"); return e && *e ? e : "auto"; }(); return m; }
 inline bool want_secure(const std::string& host) { const std::string m = secure_mode(); return m == "always" || (m != "never" && !is_loopback(host)); }
 inline bool peer_is_loopback(int fd) { sockaddr_in a{}; socklen_t l = sizeof a; return getpeername(fd, (sockaddr*)&a, &l) == 0 && a.sin_family == AF_INET && (ntohl(a.sin_addr.s_addr) >> 24) == 127; }
+// ---- nodes that cannot be reached directly (behind a NAT or a firewall): docs/DESIGN.md, "Over the internet"; src/relay.hpp holds the other end ----------------------------------------------------
+// Such a node keeps a connection OUT to a relay (any node with a public address) and tells everybody its address as r!<relay host>!<relay port>!<its public key, hex>. Everything that dials an address - every
+// rpc, whoever makes it - goes through dial(): for an address like that it asks the relay for a connection to the key, and the relay splices it to one the node opens outwards. The bytes of that connection
+// belong to the two ends: the secure channel runs through it, and the caller checks that the key at the other end is the one in the address (so the relay can neither read nor impersonate).
+inline constexpr char kRelayMagic[] = "SWRMRLY1";   // what a request to a relay starts with (a plain-text line follows: CONNECT <key> or ACCEPT <token>)
+inline std::string relay_address(const std::string& rhost, int rport, const std::string& pk) { return "r!" + rhost + "!" + std::to_string(rport) + "!" + pk; }
+inline bool relayed(const std::string& host) { return host.size() > 2 && host[0] == 'r' && host[1] == '!'; }
+inline bool relay_parts(const std::string& host, std::string& rhost, int& rport, std::string& pk) {
+  if (!relayed(host)) return false; const size_t a = host.find('!', 2), b = a == std::string::npos ? a : host.find('!', a + 1); if (b == std::string::npos) return false;
+  rhost = host.substr(2, a - 2); rport = atoi(host.substr(a + 1, b - a - 1).c_str()); pk = host.substr(b + 1);
+  if (rhost.empty() || rport <= 0 || rport > 65535 || pk.size() != 64) return false; for (char ch : pk) if (!isxdigit((unsigned char)ch)) return false; return true;
+}
+inline bool read_line_fd(int fd, std::string& out, size_t max = 200) { out.clear(); char ch; while (out.size() < max) { if (recv(fd, &ch, 1, 0) != 1) return false; if (ch == '\n') return true; out += ch; } return false; }   // (one byte at a time: nothing after the line is consumed)
+inline int dial(const std::string& host, int port, int timeout_ms) {
+  if (!relayed(host)) return dial_tcp(host, port, timeout_ms);
+  std::string rh, pk; int rp = 0; if (!relay_parts(host, rh, rp, pk)) return -1;
+  int fd = dial_tcp(rh, rp, timeout_ms); if (fd < 0) return -1;
+  set_timeout(fd, 3 * timeout_ms + 2000);   // the relay asks the node to open its side first: a few round trips more than a direct connection
+  const std::string req = std::string(kRelayMagic) + " CONNECT " + pk + "\n"; std::string ln;
+  if (!send_fd(fd, req.data(), req.size()) || !read_line_fd(fd, ln) || ln != "OK") { ::close(fd); return -1; }
+  set_timeout(fd, 10000); return fd;
+}
 inline std::atomic<unsigned long long> secure_conns{0}, plain_conns{0};   // connections this process has accepted / opened, by kind (for tests and diagnostics)
 
 struct Conn {  // owns the fd
@@ -123,21 +145,24 @@ struct Conn {  // owns the fd
 inline bool frame_send(int fd, const std::string& m, bool magic = false) { std::string f = magic ? "SWRMSEC1" : ""; f += (char)(m.size() >> 8); f += (char)(m.size() & 255); f += m; return send_fd(fd, f.data(), f.size()); }
 inline bool frame_recv(int fd, std::string& m) { uint8_t l[2]; if (!recv_fd(fd, l, 2)) return false; const size_t n = ((size_t)l[0] << 8) | l[1]; if (n > 1024) return false; m.assign(n, '\0'); return n == 0 || recv_fd(fd, &m[0], n); }
 // The caller of a connection runs the handshake first: "SWRMSEC1" + message 1, <- message 2, message 3 ->; then every byte is a record. false: no handshake (the peer is not a node, or not who it should be).
-inline bool secure_connect(Conn& c, const Identity* id = nullptr) {
+inline bool secure_connect(Conn& c, const Identity* id = nullptr, const std::string& expect_peer = std::string()) {   // expect_peer: the identity key (hex) the other end must have, if the caller knows it
   const Identity& i = id ? *id : identity(); secure::Handshake H(true, i);
   if (!frame_send(c.fd, H.write1(), true)) return false;
   std::string m2; if (!frame_recv(c.fd, m2) || !H.read2(m2)) return false;
+  if (!expect_peer.empty() && crypto::hex(H.peer_pk(), 32) != expect_peer) return false;   // not the node the address names: nothing more is said
   if (!frame_send(c.fd, H.write3())) return false;
   c.sec = std::make_unique<secure::Transport>(H.finish()); c.peer = crypto::hex(H.peer_pk(), 32); secure_conns++; return true;
 }
-// The one that accepts looks at the first bytes: the magic means a secure handshake; anything else is plain text (a command line), which is allowed only if allow_plain (from this machine). 0: refused or failed, 1: plain text, 2: secure.
+// The one that accepts looks at the first bytes: the magic means a secure handshake; the relay magic a request to a relay (plain text, from anywhere); anything else is plain text (a command line), which is allowed only
+// if allow_plain (from this machine). 0: refused or failed, 1: plain text, 2: secure, 3: a request to a relay (the magic is consumed, the rest of the line is next).
 inline int secure_accept(Conn& c, bool allow_plain, const Identity* id = nullptr) {
   static const char magic[] = "SWRMSEC1"; char pk[8]; size_t have = 0;
   for (int tries = 0; tries < 100; tries++) {   // peek until it is clear which it is (the receive timeout bounds a wait for the first byte)
     const ssize_t r = recv(c.fd, pk, sizeof pk, MSG_PEEK); if (r <= 0) return 0; have = (size_t)r;
-    if (memcmp(pk, magic, have) != 0 || have == 8) break;   // not the beginning of the magic, or all of it
-    usleep(2000);                                           // a few bytes of it: the rest is on its way
+    if ((memcmp(pk, magic, have) != 0 && memcmp(pk, kRelayMagic, have) != 0) || have == 8) break;   // not the beginning of either magic, or all of one
+    usleep(2000);                                                                                       // a few bytes of it: the rest is on its way
   }
+  if (have == 8 && memcmp(pk, kRelayMagic, 8) == 0) { char eat[8]; if (!recv_fd(c.fd, eat, 8)) return 0; return 3; }
   if (have == 8 && memcmp(pk, magic, 8) == 0) {
     char eat[8]; if (!recv_fd(c.fd, eat, 8)) return 0;
     const Identity& i = id ? *id : identity(); secure::Handshake H(false, i); std::string m1, m3;
@@ -147,7 +172,8 @@ inline int secure_accept(Conn& c, bool allow_plain, const Identity* id = nullptr
   if (!allow_plain) { c.write("ERR secure: this node talks only over the secure channel (SWRMSEC1) to anyone who is not on this machine\n"); return 0; }
   plain_conns++; return 1;
 }
-inline bool accept_secure(Conn& c) { return secure_accept(c, peer_is_loopback(c.fd) && std::string(secure_mode()) != "always") != 0; }
+inline int accept_kind(Conn& c) { return secure_accept(c, peer_is_loopback(c.fd) && std::string(secure_mode()) != "always"); }
+inline bool accept_secure(Conn& c) { const int k = accept_kind(c); if (k == 3) { c.write("ERR relay: this port is not a relay\n"); return false; } return k != 0; }   // (the master's control port: not a relay)
 inline bool send_msg(Conn& c, const std::string& line, const std::string& payload = {}) {
   std::string m = line; if (!payload.empty()) m += " #" + std::to_string(payload.size());
   m += '\n'; m += payload;  // one write: header and payload in the same segment(s)
@@ -164,7 +190,7 @@ inline std::atomic<unsigned long long> rpc_tx{0}, rpc_rx{0};   // bytes this pro
 inline Reply rpc(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
   int fd = dial(host, port, connect_ms); if (fd < 0) return {false, "connect failed", ""};
   Conn c(fd); set_timeout(fd, io_ms);
-  if (want_secure(host)) { if (!secure_connect(c)) return {false, "secure handshake failed", ""}; } else plain_conns++;
+  if (want_secure(host)) { std::string rh, pk; int rp = 0; relay_parts(host, rh, rp, pk); if (!secure_connect(c, nullptr, pk)) return {false, "secure handshake failed", ""}; } else plain_conns++;   // (a relayed address names the key that must answer)
   if (!send_msg(c, line, payload ? *payload : std::string())) return {false, "send failed", ""};
   rpc_tx += line.size() + (payload ? payload->size() : 0);
   Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed"; return r; }
