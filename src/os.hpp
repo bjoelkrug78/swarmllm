@@ -183,6 +183,7 @@ inline HeapInfo heap_info() { return {}; }
 inline void heap_trim() {}
 inline void limit_malloc_arenas() {}
 #endif
+inline bool lazy_flush() { return false; }
 inline void flush_later(const std::string&) {}   // (Linux flushes before the rename, in the caller)
 inline void flush_pending() {}
 inline void sync_range(uint8_t* p, size_t n, bool wait) { msync(p, n, wait ? MS_SYNC : MS_ASYNC); }
