@@ -890,7 +890,7 @@ int main(int argc, char** argv) {
       const bool holds_state = std::filesystem::exists(wo.dir + "/master-state/master.txt");
       if (mh.empty()) {   // no master given: the leader announces itself on the local network
         std::string want_id; { std::ifstream f(wo.dir + "/swarm.id"); f >> want_id; }   // a directory that belongs to the swarm only follows it
-        const bool after_update = getenv("SWARMLLM_AFTER_UPDATE") != nullptr; unsetenv("SWARMLLM_AFTER_UPDATE"); const auto t_start = std::chrono::steady_clock::now();
+        const bool after_update = getenv("SWARMLLM_AFTER_UPDATE") != nullptr; os::unset_env("SWARMLLM_AFTER_UPDATE"); const auto t_start = std::chrono::steady_clock::now();
         for (;;) {
           std::vector<beacon::Info> m; for (auto& i : beacon::discover(4.0, false)) if (want_id.empty() || i.swarm_id == want_id) m.push_back(i);   // (the whole window: a swarm announces every 2 s, and a second one must be heard before this node decides)
           if (m.size() == 1) {
