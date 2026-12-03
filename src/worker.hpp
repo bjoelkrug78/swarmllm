@@ -51,6 +51,7 @@
 #include "json.hpp"
 #include "signals.hpp"
 #include "net.hpp"
+#include "bpe.hpp"
 #include "numerics.hpp"
 #include "ramtier.hpp"
 #include "shards.hpp"
@@ -147,6 +148,22 @@ class Worker {
     if (tr != trainers_) leases_.clear();   // (a permission was given or taken back: no lease that was checked before may stand)
     owner_pk_ = own; trainers_ = tr;
   }
+  // The swarm's tokenizer (src/bpe.hpp): the leader advertises its hash with every heartbeat reply; a node that does not have it fetches it (GET /tokenizer), keeps it as a file next to the
+  // replicated state - so that a node that becomes leader has it - and uses it to turn the byte windows of the corpus into tokens. "-": a byte-level swarm. (Guarded by lmu_.)
+  std::shared_ptr<const bpe::Tokenizer> tok_; std::string tok_hash_ = "-", adv_tok_ = "-"; double tok_try_ = 0;
+  void load_tokenizer_file() {
+    std::ifstream f(state_dir() + "/tokenizer.bpe", std::ios::binary); std::string txt((std::istreambuf_iterator<char>(f)), {}); auto t = std::make_shared<bpe::Tokenizer>();
+    if (f && bpe::Tokenizer::parse(txt, *t)) { std::lock_guard<std::mutex> lk(lmu_); tok_ = t; tok_hash_ = t->hash().substr(0, 16); }
+  }
+  void sync_tokenizer() {
+    std::string want, http; { std::lock_guard<std::mutex> lk(lmu_); if (adv_tok_ == "-" || adv_tok_ == tok_hash_ || now_s() - tok_try_ < 3.0) return; want = adv_tok_; http = leader_http_; tok_try_ = now_s(); }
+    try {
+      const std::string txt = net::http_call(http, "GET", "/tokenizer"); auto t = std::make_shared<bpe::Tokenizer>();
+      if (!bpe::Tokenizer::parse(txt, *t) || t->hash().compare(0, 16, want) != 0) return;
+      fs::create_directories(state_dir()); { std::ofstream f(state_dir() + "/tokenizer.bpe.tmp", std::ios::binary); f << txt; } fs::rename(state_dir() + "/tokenizer.bpe.tmp", state_dir() + "/tokenizer.bpe");
+      std::lock_guard<std::mutex> lk(lmu_); tok_ = t; tok_hash_ = want; fprintf(stderr, "[worker %s] got the swarm's tokenizer (%d symbols)\n", net::disp(o_.name).c_str(), t->vocab());
+    } catch (std::exception&) {}
+  }
   unsigned long cur_term_ = 0, leader_term_ = 0, seq_ = 0;   // highest term I took part in / term of the leader I follow / version of my copy of the state
   double last_ok_ = 0, elect_wait_ = 0, last_look_ = 0;
   struct Peer { std::string id, host; int port = 0; bool elig = true, alive = true; };
@@ -162,9 +179,10 @@ class Worker {
     leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
   }
   void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
-    std::istringstream is(r.line); std::string ok, ctl, http, sw; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw;
+    std::istringstream is(r.line); std::string ok, ctl, http, sw, tkh; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw >> tkh;
     std::lock_guard<std::mutex> lk(lmu_);
     if (term < leader_term_) return;   // an old leader that still answers
+    adv_tok_ = tkh.empty() ? "-" : tkh;
     leader_term_ = term; if (term > cur_term_) { cur_term_ = term; voted_for_.clear(); persist_election(); }
     last_ok_ = now_s();
     const size_t cp = ctl.rfind(':'); if (cp != std::string::npos) { leader_host_ = ctl.substr(0, cp); leader_port_ = atoi(ctl.c_str() + cp + 1); }
@@ -208,6 +226,7 @@ class Worker {
     double wait;
     { std::lock_guard<std::mutex> lk(lmu_);
       if (child_ > 0 || last_ok_ <= 0) return;
+      if (adv_tok_ != "-" && adv_tok_ != tok_hash_) return;   // the swarm has a tokenizer and I do not have it yet: I could not lead it
       const double silent = now_s() - last_ok_; if (silent < 3.0) return;
       if (silent >= 3.0 && now_s() - last_look_ > 3.0) { last_look_ = now_s(); lmu_.unlock(); rediscover(); lmu_.lock(); if (now_s() - last_ok_ < 3.0) return; }
       if (seq_ == 0) return;   // nothing to lead with: I never received the master's state
@@ -694,7 +713,10 @@ class Worker {
   // The windows of a chained step, as the trainer described them (one line per sequence, src/data.hpp): fetched from the nodes that hold the data shards - this node's
   // own disk first - and turned into what the first hop takes: int32 tokens, then int32 targets.
   std::string windows_input(int S, int T, const std::string& desc, std::string& in) {
-    std::vector<std::string> lines; { std::istringstream ls(desc); std::string l; while (std::getline(ls, l)) if (!l.empty()) lines.push_back(l); }
+    // A first line "@tok <hash>" says the model has a tokenizer: the windows then describe SPANS of bytes (bpe::span_bytes) and what the first hop takes are the tokens found in them (bpe::window_tokens).
+    std::vector<std::string> lines; std::string tokhash; { std::istringstream ls(desc); std::string l; while (std::getline(ls, l)) { if (l.empty()) continue; if (l.rfind("@tok ", 0) == 0) tokhash = l.substr(5); else lines.push_back(l); } }
+    std::shared_ptr<const bpe::Tokenizer> tk;
+    if (!tokhash.empty()) { std::lock_guard<std::mutex> lk(lmu_); if (!tok_ || tok_hash_ != tokhash) return "this node does not have the tokenizer the trainer uses (" + tokhash + "; it has " + tok_hash_ + ")"; tk = tok_; }
     if ((int)lines.size() != S) return "the data description has " + std::to_string(lines.size()) + " windows, expected " + std::to_string(S);
     std::vector<std::string> win(S), errs(S); std::vector<std::thread> th; std::vector<char> ok(S, 0);
     const data::LocalRead local = [this](const std::string& sh, size_t off, size_t len, std::string& out) { return read_data(sh, off, len, out); };
@@ -702,7 +724,13 @@ class Worker {
     for (auto& t : th) t.join();
     const size_t rows = (size_t)S * T; in.assign(rows * 8, '\0');
     for (int b = 0; b < S; b++) {
-      if (!ok[b]) return errs[b]; if (win[b].size() != (size_t)T + 1) return "a data window has " + std::to_string(win[b].size()) + " bytes, expected " + std::to_string(T + 1);
+      if (!ok[b]) return errs[b];
+      if (tk) {
+        std::vector<int> w; bpe::window_tokens(*tk, win[b], true, (size_t)T + 1, w);
+        for (int t = 0; t < T; t++) { const int32_t x = w[t], y = w[t + 1]; memcpy(&in[((size_t)b * T + t) * 4], &x, 4); memcpy(&in[rows * 4 + ((size_t)b * T + t) * 4], &y, 4); }
+        continue;
+      }
+      if (win[b].size() != (size_t)T + 1) return "a data window has " + std::to_string(win[b].size()) + " bytes, expected " + std::to_string(T + 1);
       for (int t = 0; t < T; t++) { const int32_t x = (unsigned char)win[b][t], y = (unsigned char)win[b][t + 1]; memcpy(&in[((size_t)b * T + t) * 4], &x, 4); memcpy(&in[rows * 4 + ((size_t)b * T + t) * 4], &y, 4); }
     }
     return "";
@@ -891,7 +919,7 @@ class Worker {
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
     l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class();   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
-    if (r.ok) on_leader_reply(r);
+    if (r.ok) { on_leader_reply(r); sync_tokenizer(); }
     static double last_warn = 0; double t = now_s();
     if (!r.ok && (r.line.rfind("ERR name", 0) == 0 || r.line.rfind("ERR identity", 0) == 0 || r.line.rfind("ERR numerics", 0) == 0) && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
   }

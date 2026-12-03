@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "bpe.hpp"
 #include "fmath.hpp"
 
 namespace swarm {
@@ -49,10 +50,21 @@ inline std::string corpus_signature(const std::string& path) {
 // (seed, step): a run can be resumed at any step, and a failed step can be redone, with exactly the same data.
 // Where the B windows of a step start (offsets into the corpus). Split from the reading so that a corpus that is not in this process's memory - the swarm's data shards -
 // is sampled in exactly the same places.
-inline std::vector<size_t> sample_starts(size_t ntr, int T, int B, uint64_t seed, int step) {
+// `span` is how many bytes of the corpus a window needs (T+1 for a byte-level model; bpe::span_bytes(T) for a model with a tokenizer): the starts are drawn so that the whole span lies inside ntr.
+// `first` is the smallest start (1 for a model with a tokenizer: the byte before a window's start is part of its span).
+inline std::vector<size_t> sample_starts_span(size_t ntr, size_t span, int B, uint64_t seed, int step, size_t first = 0) {
   std::mt19937_64 rng(seed * 1000003ull + (uint64_t)step);
-  std::vector<size_t> st(B); for (int b = 0; b < B; b++) st[b] = rng() % (ntr - T - 1);
+  const size_t room = ntr > span + first + 1 ? ntr - span - first - 1 : 1;
+  std::vector<size_t> st(B); for (int b = 0; b < B; b++) st[b] = first + rng() % room;
   return st;
+}
+inline std::vector<size_t> sample_starts(size_t ntr, int T, int B, uint64_t seed, int step) { return sample_starts_span(ntr, (size_t)T + 1, B, seed, step); }
+// The same for a model with a tokenizer: each window is T+1 tokens of the text from that offset on (bpe::window_tokens: found from the bytes [start-1, start-1+span), the same wherever it is computed).
+inline std::vector<std::vector<int>> sample_batch_tokens(const bpe::Tokenizer& tk, const std::string& data, size_t ntr, int T, int B, uint64_t seed, int step) {
+  const size_t S = (size_t)bpe::span_bytes(T); const auto st = sample_starts_span(ntr, S, B, seed, step, 1);   // (a start is at least 1: the span begins one byte earlier)
+  std::vector<std::vector<int>> batch(B);
+  for (int b = 0; b < B; b++) bpe::window_tokens(tk, std::string_view(data).substr(st[b] - 1, S), true, (size_t)T + 1, batch[b]);
+  return batch;
 }
 inline std::vector<std::vector<int>> sample_batch(const std::string& data, size_t ntr, int T, int B, uint64_t seed, int step) {
   const auto st = sample_starts(ntr, T, B, seed, step);

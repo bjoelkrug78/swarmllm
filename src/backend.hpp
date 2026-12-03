@@ -1,6 +1,7 @@
 // What the HTTP API server needs from "something that can generate text".
 // LocalBackend: whole model in this process. DistBackend (master.hpp): pipeline over workers.
 #pragma once
+#include "bpe.hpp"
 #include <functional>
 #include <map>
 #include <random>
@@ -34,6 +35,8 @@ struct Backend {
   virtual Json status() = 0;
   virtual std::string describe() = 0;
   virtual std::string ui() { return ""; }   // optional HTML page served at /ui
+  // The swarm's tokenizer, if the model has one (src/bpe.hpp): the server turns text into token ids and token ids back into bytes with it. nullptr: a byte-level model (an id is a byte).
+  virtual const bpe::Tokenizer* tokenizer() { return nullptr; }
   // Optional admin routes (e.g. POST /admin/replication). Return true if handled.
   virtual bool admin(const std::string& /*method*/, const std::string& /*path*/, const std::string& /*body*/, const Headers& /*headers*/, std::string& /*out*/, int& /*code*/) { return false; }
 };

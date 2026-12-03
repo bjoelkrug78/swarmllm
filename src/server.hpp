@@ -48,14 +48,15 @@ inline size_t utf8_safe_end(const std::string& s, size_t from, size_t to) {
 
 class LocalBackend : public Backend {  // whole model in this process (weights from a local cluster dir)
  public:
-  LocalBackend(Model& m, Cluster& cl) : m_(m), cl_(cl) {}
+  LocalBackend(Model& m, Cluster& cl, const bpe::Tokenizer* tk = nullptr) : m_(m), cl_(cl), tk_(tk) {}
+  const bpe::Tokenizer* tokenizer() override { return tk_; }
   void generate(std::vector<int> toks, int max_new, float temp, int top_k, std::mt19937_64& rng, const std::function<bool(int)>& emit) override {
     std::lock_guard<std::mutex> lk(mu_); m_.generate(std::move(toks), max_new, temp, top_k, rng, emit);
   }
   Json status() override { return cl_.status(); }
   std::string describe() override { char b[160]; snprintf(b, sizeof b, "(local, %zu params, %zu node dirs)", count_params(m_.c), cl_.nodes.size()); return b; }
  private:
-  Model& m_; Cluster& cl_; std::mutex mu_;
+  Model& m_; Cluster& cl_; const bpe::Tokenizer* tk_; std::mutex mu_;
 };
 
 class Server {
@@ -140,15 +141,18 @@ class Server {
   }
 
   // Runs generation; streams safe text through emit(). Returns {output_tokens, hit_stop}.
+  int count_tokens(const std::string& prompt) { const bpe::Tokenizer* tk = be_.tokenizer(); return tk ? (int)tk->encode(prompt).size() : (int)prompt.size(); }
   std::pair<int, bool> generate(const std::string& prompt, const Gen& g, const std::function<void(const std::string&)>& emit) {
-    std::vector<int> toks; for (unsigned char ch : prompt) toks.push_back(ch);
+    const bpe::Tokenizer* tk = be_.tokenizer();   // a model with a tokenizer is given token ids and gives them back; a byte-level model, bytes
+    std::vector<int> toks; if (tk) toks = tk->encode(prompt); else for (unsigned char ch : prompt) toks.push_back(ch);
     g_served = Served{};
     std::mt19937_64 rng(std::chrono::steady_clock::now().time_since_epoch().count());
     size_t hold = 0; for (auto& s : g.stops) hold = std::max(hold, s.size());
     std::string out; size_t emitted = 0; int n = 0; bool stopped = false;
     be_.generate(toks, g.max_tokens, g.temp, g.top_k, rng, [&](int b) {
-      out += (char)b; n++;
-      for (auto& s : g.stops) if (!s.empty() && out.size() >= s.size() && out.compare(out.size() - s.size(), s.size(), s) == 0) { out.resize(out.size() - s.size()); stopped = true; return false; }
+      if (tk && b == tk->end_of_text()) { n++; stopped = true; return false; }   // the end of a document: the story is over
+      const size_t before = out.size(); if (tk) out += tk->token_bytes(b); else out += (char)b; n++;
+      for (auto& s : g.stops) if (!s.empty() && out.size() >= s.size()) { const size_t from = before >= s.size() - 1 ? before - (s.size() - 1) : 0; const size_t p = out.find(s, from); if (p != std::string::npos) { out.resize(p); stopped = true; return false; } }   // (a token can hold the end of a stop sequence in the middle)
       if (out.size() > hold) {
         size_t end = utf8_safe_end(out, emitted, out.size() - hold);
         if (end > emitted) { emit(sanitize_utf8(out.substr(emitted, end - emitted))); emitted = end; }
@@ -207,7 +211,7 @@ class Server {
 
     if (path == "/v1/messages") {  // Anthropic Messages API
       std::string prompt = build_prompt(req); Gen g = gen_params(req);
-      Admission ad = be_.admit(hdr, (int)prompt.size(), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, (int)prompt.size()};
+      Admission ad = be_.admit(hdr, count_tokens(prompt), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, count_tokens(prompt)};
       if (!stream) {
         std::string text; auto [n, stopped] = generate(prompt, g, [&](const std::string& s) { text += s; }); tk.used = n;
         Json c = Json::array(); c.push(Json::object().set("type", "text").set("text", text));
@@ -240,7 +244,7 @@ class Server {
 
     if (path == "/v1/chat/completions") {  // OpenAI-compatible
       std::string prompt = build_prompt(req); Gen g = gen_params(req);
-      Admission ad = be_.admit(hdr, (int)prompt.size(), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, (int)prompt.size()};
+      Admission ad = be_.admit(hdr, count_tokens(prompt), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, count_tokens(prompt)};
       long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
       auto chunk = [&](const Json& delta, const Json& fin) {
         Json ch = Json::array(); ch.push(Json::object().set("index", 0).set("delta", delta).set("finish_reason", fin));
@@ -263,7 +267,7 @@ class Server {
     }
     if (path == "/v1/completions") {   // OpenAI-style raw completion: the prompt is continued exactly as given (this is what a BASE model is for; /v1/messages wraps the text as "User: ... Assistant:")
       const std::string prompt = req.get("prompt").str(); Gen g = gen_params(req); g.stops.erase(g.stops.begin());   // no chat framing: only the stops the client asked for
-      Admission ad = be_.admit(hdr, (int)prompt.size(), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, (int)prompt.size()};
+      Admission ad = be_.admit(hdr, count_tokens(prompt), g.max_tokens); if (!ad.ok) return refuse(fd, ad); Ticket tk{be_, ad, count_tokens(prompt)};
       long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
       auto chunk = [&](const std::string& text, const Json& fin) {
         Json ch = Json::array(); ch.push(Json::object().set("text", text).set("index", 0).set("finish_reason", fin));

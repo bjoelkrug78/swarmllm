@@ -44,6 +44,38 @@ int main() {
   // ---- the file
   bpe::Tokenizer c; CHECK(bpe::Tokenizer::parse(a.serialize(), c)); CHECK(c.serialize() == a.serialize() && c.hash() == a.hash() && c.encode(text) == ids);
   CHECK(!bpe::Tokenizer::parse("nonsense", c)); CHECK(!bpe::Tokenizer::parse("swarmllm-bpe 1\n2\n0 1\n300 0\n", c));   // a merge may only use tokens that exist
+  // ---- training windows: from a span of bytes, exactly the tokens of the whole corpus from where the window begins
+  {
+    std::mt19937_64 gw(11); std::vector<std::string> words; for (int i = 0; i < 400; i++) { std::string w; for (int k = 1 + gw() % 7; k > 0; k--) w += (char)('a' + gw() % 26); words.push_back(w); }
+    std::string corpus;
+    for (int doc = 0; doc < 300; doc++) {
+      for (int k = 20 + gw() % 80; k > 0; k--) {
+        const int kind = (int)(gw() % 20); corpus += kind < 12 ? words[gw() % words.size()] : kind < 14 ? std::to_string(gw() % 100000) : kind < 16 ? std::string(1, ".,;:!?\"'()-"[gw() % 11]) : kind < 17 ? "\n" : kind < 18 ? "  " : kind < 19 ? "caf\xc3\xa9" : "<|";
+        corpus += (gw() % 9 == 0) ? "" : " ";
+      }
+      corpus += "\n<|endoftext|>\n";
+    }
+    bpe::Tokenizer tk = bpe::train(corpus, 700); const std::vector<int> gt = tk.encode(corpus); CHECK(tk.decode(gt) == corpus);
+    std::vector<size_t> off(gt.size() + 1, 0); for (size_t k = 0; k < gt.size(); k++) off[k + 1] = off[k] + tk.bytes_of[gt[k]].size();
+    std::unordered_map<size_t, size_t> at; for (size_t k = 0; k < gt.size(); k++) at[off[k]] = k;   // byte offset -> index of the token that begins there
+    for (int T : {8, 16, 33}) {
+      const size_t S = (size_t)bpe::span_bytes(T); int checked = 0, from_start = 0;
+      for (int r = 0; r < 4000; r++) {
+        const size_t start = r == 0 ? 0 : 1 + gw() % (corpus.size() - S - 2); std::vector<int> w;
+        const size_t cov = bpe::window_tokens(tk, std::string_view(corpus).substr(start ? start - 1 : 0, S), start > 0, (size_t)T + 1, w); CHECK(w.size() == (size_t)T + 1);
+        size_t i = start; if (start > 0) { i = start; while (!bpe::sure_boundary((unsigned char)corpus[i - 1], (unsigned char)corpus[i])) i++; }
+        if (start > 0 && i - start >= 64) continue;                      // (no boundary within 64 bytes: the rule falls back, not tested here)
+        auto it = at.find(i); CHECK(it != at.end());                       // a piece boundary: a token begins there in the whole corpus
+        if (it == at.end()) break;
+        bool same = true; size_t exp_bytes = 0; for (int k = 0; k <= T; k++) { if (w[k] != gt[it->second + k]) same = false; exp_bytes += tk.bytes_of[gt[it->second + k]].size(); }
+        CHECK(same); CHECK(cov == exp_bytes); checked++; if (start == 0) from_start++;
+      }
+      CHECK(checked > 3500 && from_start == 1);
+    }
+    // a corpus too short for the span: the window is padded with end-of-text tokens, and it is still the same function of the same bytes
+    std::vector<int> w; bpe::window_tokens(tk, "ab", false, 8, w); CHECK(w.size() == 8 && w.back() == tk.end_of_text());
+    std::vector<int> w2; bpe::window_tokens(tk, "", false, 5, w2); CHECK(w2.size() == 5 && w2[0] == tk.end_of_text());
+  }
   // ---- limits: no merges possible, tiny vocab
   bpe::Tokenizer z = bpe::train("abc", 257); CHECK(z.merges.empty() && z.vocab() == 257 && z.decode(z.encode("hello")) == "hello");
   bpe::Tokenizer y = bpe::train("", 1000); CHECK(y.merges.empty());

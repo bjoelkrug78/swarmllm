@@ -65,6 +65,8 @@ class DistTrainer {
     std::string data, corpus_sig; if (!swarm_data_) { data = load_corpus(o_.data); corpus_sig = corpus_signature(o_.data); }
     Json st; try { st = status(); } catch (LeaderLost& e) { fprintf(stderr, "cannot reach the master: %s\n", e.what()); return 1; }
     read_config(st);
+    if (!load_tokenizer(st)) { fprintf(stderr, "cannot get the swarm's tokenizer from the leader (or it does not fit the model's vocabulary)\n"); return 1; }
+    if (tok_) printf("the model reads and writes tokens: %d symbols (tokenizer %s)\n", tok_->vocab(), tok_hash_.c_str());
     { const std::string owner = st.get("master").get("owner").s;   // training changes the model: if the swarm has an owner, only the owner's key may do it
       if (!owner.empty()) {
         const crypto::KeyPair* k = auth::owner_key();
@@ -256,6 +258,13 @@ class DistTrainer {
   }
   // ---- the corpus in the swarm ----
   bool swarm_data_ = false; data::Layout layout_;
+  // A swarm with a tokenizer is trained on TOKENS: a window is a span of the corpus's text that whoever fetches it turns into T+1 tokens (src/bpe.hpp, bpe::window_tokens). The leader names the
+  // tokenizer in its status; its file is fetched and checked against that hash, and the hash goes to the first hop with every step.
+  std::shared_ptr<bpe::Tokenizer> tok_; std::string tok_hash_;
+  bool load_tokenizer(const Json& st) {
+    tok_.reset(); tok_hash_.clear(); const Json& tj = st.get("master").get("tokenizer"); if (tj.is_null()) return true;
+    try { const std::string txt = net::http_call(o_.master, "GET", "/tokenizer"); auto t = std::make_shared<bpe::Tokenizer>(); if (!bpe::Tokenizer::parse(txt, *t) || t->hash() != tj.get("hash").s || t->vocab() != cfg_.vocab) return false; tok_ = t; tok_hash_ = t->hash().substr(0, 16); return true; } catch (std::exception&) { return false; }
+  }
   bool load_layout(std::string& err) {   // the manifest from the leader: the chunks in corpus order
     try {
       Json j = Json::parse(net::http_call(o_.master, "GET", "/data/manifest")); std::vector<data::Shard> v;
@@ -598,16 +607,18 @@ class DistTrainer {
     // who holds the chunk) and the first hop fetches the bytes itself (TCHAIND); without chaining (--no-chain) this process fetches them.
     std::vector<std::vector<int>> batch; std::vector<std::string> windows;
     if (swarm_data_) {
-      const auto starts = sample_starts(ntr, T, B, o_.seed, step); std::vector<std::vector<data::Segment>> segs(B); std::set<std::string> names;
-      for (int b = 0; b < B; b++) { segs[b] = layout_.cut(starts[b], (size_t)T + 1); if (segs[b].empty()) throw std::runtime_error("a training window lies outside the corpus"); for (auto& sg : segs[b]) names.insert(sg.shard); }
+      const size_t span = tok_ ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;   // the bytes of the corpus a window needs: for tokens, a span the first hop tokenizes (it starts one byte early)
+      const auto starts = tok_ ? sample_starts_span(ntr, span, B, o_.seed, step, 1) : sample_starts(ntr, T, B, o_.seed, step); std::vector<std::vector<data::Segment>> segs(B); std::set<std::string> names;
+      for (int b = 0; b < B; b++) { segs[b] = layout_.cut(tok_ ? starts[b] - 1 : starts[b], span); if (segs[b].empty()) throw std::runtime_error("a training window lies outside the corpus"); for (auto& sg : segs[b]) names.insert(sg.shard); }
       const auto holders = holders_of(names);
       for (int b = 0; b < B; b++) for (auto& sg : segs[b]) { auto it = holders.find(sg.shard); if (it != holders.end()) sg.holders = it->second; }
       if (o_.chain) for (int b = 0; b < B; b++) windows.push_back(data::encode_window(segs[b]));
       else {
         batch.assign(B, std::vector<int>(T + 1));
-        for (int b = 0; b < B; b++) { std::string w, e; for (auto& sg : segs[b]) { std::string part; if (!data::fetch_segment(sg, nullptr, part, e)) throw std::runtime_error(e); w += part; } for (int i = 0; i <= T; i++) batch[b][i] = (unsigned char)w[i]; }
+        for (int b = 0; b < B; b++) { std::string w, e; for (auto& sg : segs[b]) { std::string part; if (!data::fetch_segment(sg, nullptr, part, e)) throw std::runtime_error(e); w += part; }
+          if (tok_) bpe::window_tokens(*tok_, w, true, (size_t)T + 1, batch[b]); else for (int i = 0; i <= T; i++) batch[b][i] = (unsigned char)w[i]; }
       }
-    } else batch = sample_batch(data, ntr, T, B, o_.seed, step);
+    } else batch = tok_ ? sample_batch_tokens(*tok_, data, ntr, T, B, o_.seed, step) : sample_batch(data, ntr, T, B, o_.seed, step);
     std::string tokens, targets;
     if (!(swarm_data_ && o_.chain)) {
       tokens.assign(rows * 4, '\0'); targets.assign(rows * 4, '\0');
@@ -657,7 +668,7 @@ class DistTrainer {
           const int Bm = lo_[m + 1] - lo_[m]; const auto& hs = *routes[g];
           std::string rest; for (size_t h = 1; h < Hg; h++) rest += (rest.empty() ? "" : ";") + hs[h].a.node + "|" + hs[h].a.host + "|" + std::to_string(hs[h].a.port) + "|" + specs(hs[h]);
           if (rest.empty()) rest = "-";
-          std::string pl; if (swarm_data_) { for (int i = lo_[m]; i < lo_[m + 1]; i++) pl += windows[i] + "\n"; } else pl = tokens.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4) + targets.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
+          std::string pl; if (swarm_data_) { if (tok_) pl += "@tok " + tok_hash_ + "\n"; for (int i = lo_[m]; i < lo_[m + 1]; i++) pl += windows[i] + "\n"; } else pl = tokens.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4) + targets.substr((size_t)lo_[m] * T * 4, (size_t)Bm * T * 4);
           auto r = call(hs[0].a, std::string(swarm_data_ ? "TCHAIND " : "TCHAIN ") + cfgs() + " " + std::to_string(rid) + " " + std::to_string(g) + " 0 " + std::to_string(m) + " " + std::to_string(Bm) + " " + std::to_string(T) + " " + std::to_string(bits(scale)) + " " + specs(hs[0]) + " " + rest, &pl);
           if (r.payload.size() != (size_t)Bm * 4) throw std::runtime_error("bad reply from the first hop");
           for (int i = 0; i < Bm; i++) memcpy(&seq_loss[lo_[m] + i], &r.payload[(size_t)i * 4], 4);

@@ -44,15 +44,22 @@ class Master {
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
   struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
-  explicit Master(const std::string& dir) : dir_(dir) { load(); started_ = now(); }
+  explicit Master(const std::string& dir) : dir_(dir) { load(); load_tokenizer(); started_ = now(); }
   // owner_pk_hex: the public key of the swarm's owner (see auth.hpp); "" = an open swarm that has no owner (anyone who can reach it may train, push, administer).
-  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& owner_pk_hex = "") {
+  static void create(const std::string& dir, const Config& c, int R, uint64_t seed, const std::string& owner_pk_hex = "", const std::string& tokenizer_text = "") {
     std::filesystem::create_directories(dir);
     Master m; m.dir_ = dir; m.cfg = c; m.R = R; m.seed = seed; m.swarm_id_ = net::random_id(); m.owner_pk_ = owner_pk_hex;
+    if (!tokenizer_text.empty()) { std::ofstream(dir + "/tokenizer.bpe.tmp", std::ios::binary) << tokenizer_text; std::filesystem::rename(dir + "/tokenizer.bpe.tmp", dir + "/tokenizer.bpe"); }   // (not part of master.txt: that is sent to every node whenever it changes)
     for (auto& s : shard_names(c)) m.sh[s];
     m.save();
   }
   Config cfg;
+  // The swarm's tokenizer (src/bpe.hpp), or none: then the model is byte-level. A file next to master.txt (every node keeps a copy, fetched from the leader: a node that becomes leader has it);
+  // fixed for the life of the swarm - the model's vocabulary is its size.
+  void load_tokenizer() { tok_.reset(); std::ifstream f(dir_ + "/tokenizer.bpe", std::ios::binary); std::string txt((std::istreambuf_iterator<char>(f)), {}); auto t = std::make_shared<bpe::Tokenizer>(); if (f && bpe::Tokenizer::parse(txt, *t)) tok_ = t; }
+  const bpe::Tokenizer* tokenizer() const { return tok_.get(); }
+  std::string tokenizer_file() const { return tok_ ? tok_->serialize() : std::string(); }
+  Json tokenizer_json() const { return tok_ ? Json::object().set("hash", tok_->hash()).set("vocab", tok_->vocab()) : Json(); }
 
   void set_info(const std::string& host, int http_port) { host_ = host; http_port_ = http_port; }
   // Leadership: a master is the leader of one TERM. Every command it sends carries the term; workers refuse commands of an older term, and a
@@ -93,6 +100,7 @@ class Master {
   std::string swarm_id_, ctl_adv_, http_adv_, announce_file_, state_blob_; unsigned long term_ = 0, seq_ = 0; bool quorum_ = true;
   std::map<std::string, Node> nodes; std::map<std::string, Sh> sh; std::mutex mu_; bool dirty_ = false;
   // ---- the corpus: data shards (src/data.hpp, docs/DESIGN.md "The corpus lives in the swarm") ----
+  std::shared_ptr<bpe::Tokenizer> tok_;
   std::vector<std::string> sources_;   // where the corpus came from: one JSON line per source (dataset, revision, license, which bytes of the corpus), see data_source()
   std::vector<data::Shard> data_; std::unordered_map<std::string, size_t> data_size_; long next_data_ = 0; std::map<std::string, double> orphan_seen_;   // data_: the manifest, in corpus order (part of the replicated state); orphan_seen_: chunks nobody asked for, and since when
   struct DataStats { size_t shards = 0, bytes = 0, under = 0, lost = 0, orphans = 0; int min_copies = 0; } dstats_;
@@ -226,7 +234,7 @@ class Master {
       } }
     std::string pl, head;
     { std::lock_guard<std::mutex> lk(mu_);   // the reply tells the worker who leads, who else is in the swarm (for elections) and, if it is behind, the durable state
-      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_;
+      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_ + " " + (tok_ ? tok_->hash().substr(0, 16) : "-");   // (the last word: the tokenizer's hash, "-" for a byte-level model)
       std::ostringstream o; std::vector<const Node*> v; for (auto& [id, n] : nodes) if (now() - n.last < 600) v.push_back(&n);
       o << "R " << v.size() << "\n"; for (auto* n : v) o << n->name << ' ' << n->host << ' ' << n->port << ' ' << (n->elig ? 1 : 0) << ' ' << (alive(*n) ? 1 : 0) << "\n";
       if (wseq < seq_) o << "S\n" << state_blob_;
@@ -888,7 +896,7 @@ class Master {
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
     Json mj = Json::object(); { std::ifstream sm("/proc/self/statm"); size_t a = 0, b = 0; sm >> a >> b; double la[1] = {0}; getloadavg(la, 1); struct statvfs vf{}; statvfs(dir_.c_str(), &vf);
-      mj.set("role", "master").set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
+      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", b * (size_t)sysconf(_SC_PAGESIZE))
         .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", la[0]).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)vf.f_bavail * vf.f_frsize); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();
@@ -950,6 +958,7 @@ class DistBackend : public Backend {
     g_served.version = ses.version; g_served.moved = ses.moves;
   }
   Json status() override { return m_.status(); }
+  const bpe::Tokenizer* tokenizer() override { return m_.tokenizer(); }
   Admission admit(const Headers& h, int prompt_tokens, int max_tokens) override { return m_.admit_request(h, prompt_tokens, max_tokens); }
   void settle(const Admission& a, int prompt_tokens, int new_tokens) override { m_.settle_request(a, prompt_tokens, new_tokens); }
   std::string ui() override { return dashboard_html(m_.status().dump()); }
@@ -968,6 +977,7 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
     if (method == "POST" && path == "/admin/data/source") { try { int cd = 200; out = m_.data_source(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
+    if (method == "GET" && path == "/tokenizer") { out = m_.tokenizer_file(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"this swarm has no tokenizer: its model is byte-level\"}"; return true; }
     if (method == "POST" && path == "/data/holders") { try { out = m_.data_holders(Json::parse(body)); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/maintenance") {

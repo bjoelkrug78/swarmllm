@@ -38,6 +38,22 @@ static size_t parse_size(const std::string& t) {
 static std::string hs(double b) { const char* u[] = {"B", "KB", "MB", "GB", "TB"}; int i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } char buf[32]; snprintf(buf, 32, i ? "%.1f %s" : "%.0f %s", b, u[i]); return buf; }
 using net::http_call;
 
+// ---- a model with a tokenizer (src/bpe.hpp): its file, tokenizer.bpe, lives in the model directory; without one the model is byte-level ----
+static std::string tokenizer_file(const std::string& dir) { return dir + "/tokenizer.bpe"; }
+// `--tokenizer FILE` for a new swarm: the model's vocabulary is the tokenizer's; returns the file's text (kept next to the swarm's state), or "" for a byte-level model.
+static std::string tokenizer_option(Config& c) {
+  const std::string f = opt("--tokenizer", ""); if (f.empty()) return "";
+  std::ifstream in(f, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); bpe::Tokenizer tk;
+  if (!in || !bpe::Tokenizer::parse(txt, tk)) throw std::runtime_error(f + " is not a tokenizer file (swarmllm tokenizer train ... makes one)");
+  c.vocab = tk.vocab(); return txt;
+}
+static std::unique_ptr<bpe::Tokenizer> load_tokenizer(const std::string& path, bool must = false) {
+  std::ifstream in(path, std::ios::binary); std::string txt((std::istreambuf_iterator<char>(in)), {}); auto tk = std::make_unique<bpe::Tokenizer>();
+  if (in && bpe::Tokenizer::parse(txt, *tk)) return tk;
+  if (must) throw std::runtime_error(path + " is not a tokenizer file (swarmllm tokenizer train ... makes one)");
+  return nullptr;
+}
+
 
 // ---- pausing the swarm's own training while the model is copied or replaced ---------------------------------------------------------------------------------------------------
 // A swarm with an owner trains by itself (docs/DESIGN.md, "A living model that hibernates"). A copy of the model must be taken - and a model pushed or restored must be put - while the weights
@@ -134,6 +150,7 @@ static int cmd_backup() {
     if (!weights_only && !oimg.empty()) { if (!w.put("shard", shard + ".opt", oimg, err)) throw std::runtime_error(err); if (oimg.size() >= 16 && memcmp(oimg.data(), "SWOPT001", 8) == 0) { uint64_t sv = 0; memcpy(&sv, oimg.data() + 8, 8); step = std::max<long>(step, (long)sv); } }
     shard_bytes += wimg.size() + (weights_only ? 0 : oimg.size()); nshards++; fprintf(stderr, "  %-5s %9s\n", shard.c_str(), hs((double)(wimg.size() + (weights_only ? 0 : oimg.size()))).c_str());
   }
+  if (!st.get("master").get("tokenizer").is_null()) { const std::string txt = http_call(http, "GET", "/tokenizer"); if (!w.put("meta", "tokenizer.bpe", txt, err)) throw std::runtime_error(err); }   // (a model that reads tokens is useless without it)
   size_t chunks = 0, chunk_bytes = 0;
   if (corpus) {
     Json m = Json::parse(http_call(http, "GET", "/data/manifest")); const auto& sh = m.get("shards").a;
@@ -172,6 +189,12 @@ static int cmd_restore() {
   if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
   if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff) {
     fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: swarmllm node --new --d %d --layers %d --heads %d --ctx %d --ff %d ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff); return 1; }
+  { std::string bt; for (auto& m : c.manifest) if (m.kind == "meta" && m.name == "tokenizer.bpe") { auto f = c.files.find("meta/tokenizer.bpe"); if (f != c.files.end()) backup::read_file(f->second, bt); }
+    bpe::Tokenizer btk; const std::string have = !bt.empty() && bpe::Tokenizer::parse(bt, btk) ? btk.hash() : "", want = st.get("master").get("tokenizer").is_null() ? "" : st.get("master").get("tokenizer").get("hash").s;
+    if (have != want) {
+      std::string msg = std::string("the backup ") + (have.empty() ? std::string("has no tokenizer") : "has the tokenizer " + have.substr(0, 16)) + " and the swarm " + (want.empty() ? std::string("has none") : "has " + want.substr(0, 16)) + ": a model reads the tokens it was trained on.";
+      if (!have.empty()) msg += "\nA swarm with the backup's tokenizer: swarmllm node --new ... --tokenizer FILE, where FILE is meta/tokenizer.bpe inside the backup's directory (" + volume_dir(drives[0], name) + ").";
+      fprintf(stderr, "%s\n", msg.c_str()); return 1; } }
   std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   std::map<std::string, std::pair<std::string, int>> addr; for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; const auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
   long newv = 0; for (auto& s : st.get("shards").a) newv = std::max<long>(newv, (long)s.get("version").num()); newv++;
@@ -217,6 +240,8 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
   if ((int)cj.get("vocab").num() != c.vocab || (int)cj.get("d").num() != c.d || (int)cj.get("layers").num() != c.layers || (int)cj.get("heads").num() != c.heads || (int)cj.get("ctx").num() != c.ctx || (int)cj.get("ff").num() != c.ff)
     throw std::runtime_error("model config mismatch: cluster " + cj.dump() + " vs local vocab=" + std::to_string(c.vocab) + " d=" + std::to_string(c.d) + " layers=" + std::to_string(c.layers) + " heads=" + std::to_string(c.heads) + " ctx=" + std::to_string(c.ctx) + " ff=" + std::to_string(c.ff));
+  { auto ltk = load_tokenizer(tokenizer_file(local_dir)); const Json& tj = st.get("master").get("tokenizer"); const std::string have = ltk ? ltk->hash() : "", want = tj.is_null() ? "" : tj.get("hash").s;   // a model and a swarm read the same tokens, or not at all
+    if (have != want) throw std::runtime_error(want.empty() ? "this model has a tokenizer, the swarm's model is byte-level" : have.empty() ? "the swarm's model reads tokens (tokenizer " + want.substr(0, 16) + ") and " + local_dir + " has no tokenizer.bpe: it would not mean the same" : "this model's tokenizer (" + have.substr(0, 16) + ") is not the swarm's (" + want.substr(0, 16) + ")"); }
   std::map<std::string, std::pair<std::string, int>> addr;   // alive nodes
   for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string a = n.get("address").s; auto p = a.rfind(':'); addr[n.get("name").s] = {a.substr(0, p), atoi(a.c_str() + p + 1)}; }
   long newv = 0; for (auto& s : st.get("shards").a) newv = std::max<long>(newv, (long)s.get("version").num()); newv++;
@@ -376,6 +401,7 @@ static int cmd_pull(const std::string& local_dir, const std::string& master_http
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
   Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num();
   if (!std::filesystem::exists(local_dir + "/cluster.txt")) Cluster::create(local_dir, c, 1);
+  if (!st.get("master").get("tokenizer").is_null()) { const std::string txt = http_call(master_http, "GET", "/tokenizer"); std::ofstream(tokenizer_file(local_dir), std::ios::binary) << txt; }   // a model that reads tokens comes with its tokenizer
   Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver());
   if (cl.cfg.d != c.d || cl.cfg.layers != c.layers || cl.cfg.heads != c.heads || cl.cfg.ctx != c.ctx || cl.cfg.ff != c.ff) throw std::runtime_error("local model dimensions differ from the cluster's");
   std::map<std::string, std::pair<std::string, int>> addr;
@@ -481,6 +507,7 @@ static void print_cluster(const Json& s) {
       const int rep = (int)s.get("replication").num(2), mn = (int)d.get("copies_min").num(); const long under = (long)d.get("under_replicated").num(), lost = (long)d.get("lost").num(), orph = (long)d.get("orphans").num();
       printf("DATA    corpus in the swarm: %s in %ld chunks | every chunk on at least %d node(s) (replication %d)%s%s%s\n", hs(d.get("bytes").num()).c_str(), (long)d.get("shards").num(), mn, rep,
              under ? (" | " + std::to_string(under) + " being copied").c_str() : "", lost ? (" | " + std::to_string(lost) + " LOST (no live copy)").c_str() : "", orph ? (" | " + std::to_string(orph) + " unlisted chunks, to be dropped").c_str() : ""); } }
+  { auto& t = s.get("master").get("tokenizer"); if (!t.is_null()) printf("TOKENS  the model reads and writes tokens: %d symbols (tokenizer %.16s)\n", (int)t.get("vocab").num(), t.get("hash").s.c_str()); }
   { auto& d = s.get("data"); if (!d.is_null() && !d.get("sources").a.empty()) { std::string l; for (auto& x : d.get("sources").a) { if (!l.empty()) l += ", "; l += x.get("dataset").s + " (" + (x.get("license").s.empty() ? "license unknown" : x.get("license").s) + ", " + hs(x.get("bytes").num()) + ")"; }
       printf("SOURCES %s   (swarmllm data sources)\n", l.substr(0, 400).c_str()); } }
   { auto& b = s.get("budget"); if (!b.is_null() && b.get("capacity").num() > 0) {   // fair use: what the swarm can serve and what each node may use of it
@@ -765,7 +792,8 @@ int main(int argc, char** argv) {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
       std::string owner_pk; std::filesystem::create_directories(opt("--dir", ""));
       if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", opt("--dir", "") + "/owner.key"));
-      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), owner_pk);
+      const std::string tokt = tokenizer_option(c);
+      Master::create(opt("--dir", ""), c, (int)optd("--replication", 2), (uint64_t)optd("--seed", 1), owner_pk, tokt);
       printf("master state created in %s: %zu params, %zu shards, R=%d%s\n", opt("--dir", "").c_str(), count_params(c), shard_names(c).size(), (int)optd("--replication", 2), owner_pk.empty() ? " (no owner key: anyone who can reach the swarm may train, push and administer it)" : ""); return 0;
     }
     if (A[0] == "grow") return cmd_grow(A.size() > 1 ? A[1] : "", A.size() > 2 ? A[2] : "");
@@ -843,7 +871,8 @@ int main(int argc, char** argv) {
             const int R = (int)optd("--replication", 2);
             std::string owner_pk; std::filesystem::create_directories(wo.dir);
             if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", wo.dir + "/owner.key"));
-            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), owner_pk);
+            const std::string tokt = tokenizer_option(c);   // (the model's vocabulary is the tokenizer's)
+            Master::create(wo.dir + "/master-state", c, R, (uint64_t)optd("--seed", 1), owner_pk, tokt);
             wo.lead_now = true; wo.http_hint = opt("--http-port", "7080"); wo.master_host = "127.0.0.1"; wo.master_port = 7000;
             fprintf(stderr, "no swarm found: creating it (%zu parameters, %zu shards, replication %d); this node leads it and is a worker like any other\n", count_params(c), shard_names(c).size(), R);
             break; }
@@ -945,6 +974,8 @@ int main(int argc, char** argv) {
     if (cmd == "init") {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4);
       c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+      std::unique_ptr<bpe::Tokenizer> tk; const std::string tkf = opt("--tokenizer", "");   // a model with a tokenizer has its vocabulary: the tokenizer's symbols
+      if (!tkf.empty()) { tk = load_tokenizer(tkf, true); c.vocab = tk->vocab(); }
       int nodes = (int)optd("--nodes", 1);
       std::vector<size_t> quotas;  // --quota 500G,200G,...  (one value = same for all nodes)
       { std::string q = opt("--quota", ""); size_t pos = 0;
@@ -953,12 +984,15 @@ int main(int argc, char** argv) {
           quotas.push_back((size_t)(v * (u == 'T' ? 1e12 : u == 'G' ? 1e9 : u == 'M' ? 1e6 : u == 'K' ? 1e3 : 1))); pos = e + 1; }
         if (quotas.size() == 1) quotas.assign(nodes, quotas[0]); }
       Cluster::create(dir, c, nodes, quotas);
+      if (tk) std::filesystem::copy_file(tkf, tokenizer_file(dir), std::filesystem::copy_options::overwrite_existing);
       Cluster cl; cl.open(dir); Model m(cl.cfg, cl.resolver()); m.init_random((uint64_t)optd("--seed", 1));
-      print_status(cl); return 0;
+      print_status(cl); if (tk) printf("tokenizer: %d symbols (hash %.16s) - the model reads and writes tokens\n", tk->vocab(), tk->hash().c_str()); return 0;
     }
     const bool mmap_weights = [] { for (auto& a : A) if (a == "--mmap-weights") return true; return false; }();
     Cluster cl; cl.open(dir, cmd == "train" && !mmap_weights);   // training keeps its weights in RAM (see Cluster::open)
-    if (cmd == "status") { print_status(cl); return 0; }
+    std::unique_ptr<bpe::Tokenizer> tk = load_tokenizer(tokenizer_file(dir));   // null: a byte-level model
+    if (tk && tk->vocab() != cl.cfg.vocab) { fprintf(stderr, "error: %s has %d symbols but the model's vocabulary is %d\n", tokenizer_file(dir).c_str(), tk->vocab(), cl.cfg.vocab); return 1; }
+    if (cmd == "status") { print_status(cl); if (tk) printf("tokenizer: %d symbols (hash %.16s)\n", tk->vocab(), tk->hash().c_str()); return 0; }
     Model m(cl.cfg, cl.resolver());
     if (cmd == "diff") {   // swarmllm diff DIR_A DIR_B : per tensor, how many weights differ (bitwise) and by how much
       Cluster cb; cb.open(A.size() > 2 ? A[2] : ""); Model mb(cb.cfg, cb.resolver()); size_t nd_total = 0;
@@ -979,21 +1013,26 @@ int main(int argc, char** argv) {
       std::string data = load_corpus(opt("--data", ""));   // a file, or a directory of files
       const bool const_lr = opt("--lr-schedule", "cosine") == "constant";   // a warm-up and then a constant rate: what a standing dtrain run (--steps 0) uses
       int T = cl.cfg.ctx, B = (int)optd("--batch", 8), steps = (int)optd("--steps", 500); float lr0 = (float)optd("--lr", 3e-3);
-      if ((int)data.size() < 4 * (T + 1)) { fprintf(stderr, "need --data with at least %d bytes\n", 4 * (T + 1)); return 1; }
+      const size_t span = tk ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;   // the bytes of the corpus one window needs
+      if (data.size() < 4 * span) { fprintf(stderr, "need --data with at least %zu bytes\n", 4 * span); return 1; }
       size_t nval = data.size() / 20, ntr = data.size() - nval;
       const uint64_t seed = (uint64_t)optd("--seed", 42); const int log_every = (int)optd("--log-every", 25);
       const std::string ckdir = opt("--ckpt", ""), prompt = opt("--prompt", "The ");   // resumable: weights + Adam state every --ckpt-every steps
       const int ckpt_every = (int)optd("--ckpt-every", 200), val_every = (int)optd("--val-every", 0), val_windows = (int)optd("--val-windows", 64);
       std::mt19937_64 rng(42); m.zero_grads();   // rng: validation windows only; training batches are a function of (seed, step)
-      auto window = [&](size_t lo, size_t hi, std::vector<int>& s) { size_t st = lo + rng() % (hi - lo - T - 1); for (int i = 0; i <= T; i++) s[i] = (unsigned char)data[st + i]; };
+      auto window = [&](size_t lo, size_t hi, std::vector<int>& s) { size_t st = lo + rng() % (hi - lo - span - 1);
+        if (tk) bpe::window_tokens(*tk, std::string_view(data).substr(st ? st - 1 : 0, span), st > 0, (size_t)T + 1, s); else for (int i = 0; i <= T; i++) s[i] = (unsigned char)data[st + i]; };
       auto val = [&] { std::vector<int> s(T + 1); double l = 0; for (int i = 0; i < 20; i++) { window(ntr, data.size(), s); l += m.fwd_bwd(s.data(), T, 0.f); } return l / 20; };
       // Held-out bits per byte: the SAME evenly spaced windows of the held-out tail every time, so evaluations are comparable.
-      auto heldout_bpb = [&](int nwin) {
-        std::vector<int> s(T + 1); double l = 0; const size_t span = nval - (size_t)T - 1;
-        for (int i = 0; i < nwin; i++) { size_t st = ntr + (nwin > 1 ? span * i / (nwin - 1) : 0); for (int k = 0; k <= T; k++) s[k] = (unsigned char)data[st + k]; l += m.fwd_bwd(s.data(), T, 0.f); }
-        return l / nwin / std::log(2.0); };
+      auto heldout_bpb = [&](int nwin) {   // (for a model with a tokenizer too: the nats of the T predicted tokens over the bytes they stand for)
+        std::vector<int> s(T + 1); double nats = 0, bytes = 0; const size_t room = nval - span - 1;
+        for (int i = 0; i < nwin; i++) { size_t st = ntr + (nwin > 1 ? room * i / (nwin - 1) : 0);
+          if (tk) { const size_t cov = bpe::window_tokens(*tk, std::string_view(data).substr(st ? st - 1 : 0, span), st > 0, (size_t)T + 1, s); bytes += (double)(cov - tk->bytes_of[s[0]].size()); }
+          else { for (int k = 0; k <= T; k++) s[k] = (unsigned char)data[st + k]; bytes += T; }
+          nats += m.fwd_bwd(s.data(), T, 0.f) * T; }
+        return nats / bytes / std::log(2.0); };
       auto hms = [](double sec) { char b[32]; long x = (long)sec; snprintf(b, sizeof b, "%ldh%02ldm", x / 3600, x % 3600 / 60); return std::string(b); };
-      printf("training on %zu bytes (%zu held-out), %zu params, batch %d x ctx %d\n", data.size(), nval, count_params(cl.cfg), B, T);
+      printf("training on %zu bytes (%zu held-out), %zu params, batch %d x ctx %d%s\n", data.size(), nval, count_params(cl.cfg), B, T, tk ? (", tokens: " + std::to_string(tk->vocab()) + " symbols").c_str() : "");
       int start = 1;
       if (!ckdir.empty()) {
         std::filesystem::create_directories(ckdir);
@@ -1008,7 +1047,7 @@ int main(int argc, char** argv) {
         if (stop_after > 0 && step > stop_after) break;
         float lr = lr_at(step, const_lr ? 0 : steps, lr0);
         m.zero_grads(); double loss = 0;
-        auto batch = sample_batch(data, ntr, T, B, seed, step);
+        auto batch = tk ? sample_batch_tokens(*tk, data, ntr, T, B, seed, step) : sample_batch(data, ntr, T, B, seed, step);
         loss = m.fwd_bwd_groups(batch, T, dp_groups);
         float gn = m.adam_step(lr);
         const bool last = step == steps;
@@ -1021,13 +1060,13 @@ int main(int argc, char** argv) {
           cl.save();   // the model directory then holds the weights of this step; the checkpoint also holds the Adam state
           std::string err = ckpt_save(ckdir + "/ckpt.bin", m, step);
           if (!err.empty()) { fprintf(stderr, "error: checkpoint failed: %s\n", err.c_str()); return 1; }
-          std::vector<int> t; for (unsigned char ch : prompt) t.push_back(ch);
-          std::mt19937_64 sr(7); std::string out; m.generate(t, 160, 0.8f, 40, sr, [&](int b) { out += (b >= 32 && b < 127) ? (char)b : (b == 10 ? '|' : '.'); return true; });
+          std::vector<int> t; if (tk) t = tk->encode(prompt); else for (unsigned char ch : prompt) t.push_back(ch);
+          std::mt19937_64 sr(7); std::string out; m.generate(t, tk ? 60 : 160, 0.8f, 40, sr, [&](int b) { if (tk) { if (b == tk->end_of_text()) return false; for (unsigned char ch : tk->token_bytes(b)) out += (ch >= 32 && ch < 127) ? (char)ch : (ch == 10 ? '|' : '.'); return true; } out += (b >= 32 && b < 127) ? (char)b : (b == 10 ? '|' : '.'); return true; });
           printf("checkpoint at step %d (this process has written %.1f GB to disk so far)  sample: %s%s\n", step, disk_written_gb(), prompt.c_str(), out.c_str()); fflush(stdout);
         }
       }
       prof::report();   // only prints when built with -DSWARM_PROF
-      printf("val loss %.3f (uniform baseline %.3f)\n", val(), std::log(256.0));
+      printf("val loss %.3f (uniform baseline %.3f)\n", val(), std::log((double)cl.cfg.vocab));
       printf("held-out %d windows: %.4f bits/byte\n", val_windows, heldout_bpb(val_windows));
       cl.save();
       printf("this process wrote %.2f GB to disk in total\n", disk_written_gb());
@@ -1036,12 +1075,23 @@ int main(int argc, char** argv) {
     const double seed_arg = optd("--seed", -1);   // (sample: --seed S makes the text repeatable)
     std::mt19937_64 rng(seed_arg >= 0 ? (uint64_t)seed_arg : (uint64_t)std::random_device{}());
     if (cmd == "sample") {
-      std::string pr = opt("--prompt", "The "); std::vector<int> t; for (unsigned char ch : pr) t.push_back(ch);
-      fputs(pr.c_str(), stdout);
-      m.generate(t, (int)optd("--n", 200), (float)optd("--temp", 0.8), 40, rng, [](int b) { putchar(b); return true; }); puts("");
+      std::string pr = opt("--prompt", "The "); std::vector<int> t; if (tk) t = tk->encode(pr); else for (unsigned char ch : pr) t.push_back(ch);
+      fwrite(pr.data(), 1, pr.size(), stdout);
+      m.generate(t, (int)optd("--n", 200), (float)optd("--temp", 0.8), 40, rng, [&](int b) { if (!tk) { putchar(b); return true; } if (b == tk->end_of_text()) return false; const std::string s = tk->token_bytes(b); fwrite(s.data(), 1, s.size(), stdout); return true; }); puts("");
       return 0;
     }
-    if (cmd == "serve") { LocalBackend be(m, cl); Server(be, opt("--name", "swarmllm-0")).run(opt("--host", "127.0.0.1"), (int)optd("--port", 8080)); return 0; }
+    if (cmd == "eval") {   // swarmllm eval MODEL_DIR --data FILE_OR_DIR [--windows 200]: how well does the model predict text it has not seen? Evenly spaced windows over all of it; bits per byte, whatever the tokenizer
+      std::string data = load_corpus(opt("--data", "")); const int T = cl.cfg.ctx, nwin = std::max(1, (int)optd("--windows", 200)); const size_t span = tk ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;
+      if (data.size() < 2 * span) { fprintf(stderr, "need --data with at least %zu bytes\n", 2 * span); return 1; }
+      std::vector<int> s(T + 1); double nats = 0, bytes = 0, toks = 0; const size_t room = data.size() - span - 1;
+      for (int i = 0; i < nwin; i++) { const size_t st = nwin > 1 ? room * i / (nwin - 1) : 0;
+        if (tk) { const size_t cov = bpe::window_tokens(*tk, std::string_view(data).substr(st ? st - 1 : 0, span), st > 0, (size_t)T + 1, s); bytes += (double)(cov - tk->bytes_of[s[0]].size()); }
+        else { for (int k = 0; k <= T; k++) s[k] = (unsigned char)data[st + k]; bytes += T; }
+        nats += m.fwd_bwd(s.data(), T, 0.f) * T; toks += T; }
+      printf("%d windows of %d tokens (%.0f bytes of text, %.2f bytes per token): loss %.4f nats per token = %.4f bits per byte (perplexity %.2f per token)\n", nwin, T, bytes, bytes / toks, nats / toks, nats / bytes / std::log(2.0), std::exp(nats / toks));
+      return 0;
+    }
+    if (cmd == "serve") { LocalBackend be(m, cl, tk.get()); Server(be, opt("--name", "swarmllm-0")).run(opt("--host", "127.0.0.1"), (int)optd("--port", 8080)); return 0; }
   } catch (std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }
   fprintf(stderr, "unknown command %s\n", cmd.c_str()); return 1;
 }

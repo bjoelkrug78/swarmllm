@@ -45,21 +45,21 @@ struct Tokenizer {
   std::vector<std::pair<int, int>> merges;          // merge i: token 256+i = (first, second)
   std::vector<std::string> bytes_of;                // token id -> the bytes it stands for (the special token: its name)
   std::unordered_map<uint64_t, int> rank;           // (first << 32 | second) -> i
-  std::unordered_map<std::string, std::vector<int>> cache;
 
   static uint64_t key(int a, int b) { return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b; }
   int vocab() const { return 256 + (int)merges.size() + 1; }
   int end_of_text() const { return 256 + (int)merges.size(); }
 
   void rebuild() {
-    bytes_of.assign(vocab(), ""); rank.clear(); cache.clear();
+    bytes_of.assign(vocab(), ""); rank.clear();
     for (int b = 0; b < 256; b++) bytes_of[b] = std::string(1, (char)b);
     for (size_t i = 0; i < merges.size(); i++) { bytes_of[256 + i] = bytes_of[merges[i].first] + bytes_of[merges[i].second]; rank[key(merges[i].first, merges[i].second)] = (int)i; }
     bytes_of[end_of_text()] = kEndOfText;
   }
 
   // One piece -> tokens: merge the adjacent pair of lowest rank (the earliest learned) until none is left.
-  void encode_piece(std::string_view piece, std::vector<int>& out) {
+  using Cache = std::unordered_map<std::string, std::vector<int>>;
+  void encode_piece(std::string_view piece, std::vector<int>& out, Cache& cache) const {
     const std::string k(piece); auto c = cache.find(k); if (c != cache.end()) { out.insert(out.end(), c->second.begin(), c->second.end()); return; }
     std::vector<int> t; t.reserve(piece.size()); for (unsigned char ch : piece) t.push_back(ch);
     while (t.size() > 1) {
@@ -75,12 +75,12 @@ struct Tokenizer {
   }
 
   // Text -> tokens. The document separator "<|endoftext|>" becomes its own token (when special is true).
-  std::vector<int> encode(std::string_view text, bool special = true) {
-    std::vector<int> out; out.reserve(text.size() / 3 + 8); const std::string_view eot(kEndOfText);
+  std::vector<int> encode(std::string_view text, bool special = true) const {
+    std::vector<int> out; out.reserve(text.size() / 3 + 8); const std::string_view eot(kEndOfText); Cache cache;
     size_t i = 0;
     while (i < text.size()) {
       size_t j = special ? text.find(eot, i) : std::string_view::npos; const size_t stop = j == std::string_view::npos ? text.size() : j;
-      for_pieces(text.substr(i, stop - i), [&](std::string_view p) { encode_piece(p, out); });
+      for_pieces(text.substr(i, stop - i), [&](std::string_view p) { encode_piece(p, out, cache); });
       if (j == std::string_view::npos) break;
       out.push_back(end_of_text()); i = j + eot.size();
     }
@@ -97,7 +97,47 @@ struct Tokenizer {
     t.rebuild(); return true;
   }
   std::string hash() const { return data::content_hash(serialize()); }   // what a model records about its tokenizer
+  // The same thing on one line without spaces ("<merges>:<a>,<b>;<a>,<b>;..."): how the swarm's replicated state carries it.
+  std::string to_line() const { std::string s = std::to_string(merges.size()) + ":"; for (auto& m : merges) { s += std::to_string(m.first); s += ','; s += std::to_string(m.second); s += ';'; } return s; }
+  static bool from_line(const std::string& s, Tokenizer& t) {
+    const size_t c = s.find(':'); if (c == std::string::npos || c == 0 || c > 8) return false; const size_t n = strtoul(s.c_str(), nullptr, 10); if (n > (1u << 20)) return false;
+    t = Tokenizer(); const char* p = s.c_str() + c + 1;
+    for (size_t i = 0; i < n; i++) { char* e = nullptr; const long a = strtol(p, &e, 10); if (e == p || *e != ',') return false; p = e + 1; const long b = strtol(p, &e, 10); if (e == p || *e != ';') return false; p = e + 1;
+      if (a < 0 || b < 0 || a >= 256 + (long)i || b >= 256 + (long)i) return false; t.merges.push_back({(int)a, (int)b}); }
+    t.rebuild(); return true;
+  }
 };
+
+// ---- training windows over tokens (docs/DESIGN.md, "How tokens would reach the model") ------------------------------------------------------------------------------------------------
+// A training window is T+1 consecutive tokens. The corpus is stored as TEXT (the tokenizer can change without touching it), so a window is found from a byte offset and tokenized on the spot -
+// by whoever fetches it: the single-process trainer from its memory, the first hop of a pipeline from the chunks. Both must get the same tokens, so the rule is written down once:
+//   * the span is the bytes [start-1, start-1+S) of the corpus (the byte before the start is part of it: whether a piece begins at `start` depends on it), S = span_bytes(T)
+//   * the window begins at the first byte of the span, from the second on, where a piece SURELY begins (a boundary that the byte before and the byte itself decide: see sure_boundary);
+//     at corpus start (start = 0) it begins at byte 0
+//   * the end of the span may cut a piece or the end-of-text marker in two: everything from the last complete piece on is dropped before tokenizing
+//   * the first T+1 tokens are the window; a span too poor in tokens is filled up with end-of-text tokens (it never happens in text with fewer than 16 bytes per token)
+// What is left is exactly the tokenization of the whole corpus, from that piece on (tests/test_bpe.cpp checks it against random corpora).
+inline int span_bytes(int T) { return 16 * (T + 1) + 64; }
+inline int char_class(unsigned char c) { return is_letter(c) ? 1 : is_digit(c) ? 2 : is_space(c) ? 0 : 3; }
+// Does a piece surely begin at `cur`, given the byte before it? (Always, when the byte before is not white space and is of another class; the two boundaries INSIDE the end-of-text marker are left out:
+// a window must not begin in the middle of "<|endoftext|>".)
+inline bool sure_boundary(unsigned char prev, unsigned char cur) {
+  if (is_space(prev) || char_class(prev) == char_class(cur)) return false;
+  if ((prev == '|' && cur == 'e') || (prev == 't' && cur == '|')) return false;
+  return true;
+}
+// span[0..n): the bytes of the corpus from start-1 (has_prev) or from 0 (start = 0). Writes the window's tokens (need of them) to out and returns the number of corpus bytes they cover (for bits per byte).
+inline size_t window_tokens(const Tokenizer& tk, std::string_view span, bool has_prev, size_t need, std::vector<int>& out) {
+  out.clear(); size_t i = 0;
+  if (has_prev) { i = 1; while (i < span.size() && i < 65 && !sure_boundary((unsigned char)span[i - 1], (unsigned char)span[i])) i++; if (i >= span.size() || i >= 65) i = std::min<size_t>(1, span.size()); }
+  size_t end = span.size();
+  { const std::string_view eot(kEndOfText); for (size_t k = std::min<size_t>(eot.size() - 1, end - std::min(end, i)); k >= 1; k--) if (span.substr(end - k) == eot.substr(0, k)) { end -= k; break; } }   // a marker cut in two
+  if (end > i) { size_t last = i; for_pieces(span.substr(i, end - i), [&](std::string_view p) { last = (size_t)(p.data() - span.data()); }); end = last; }                      // the last piece may be cut
+  std::vector<int> toks = tk.encode(span.substr(std::min(i, end), end - std::min(i, end)));
+  size_t bytes = 0; for (size_t k = 0; k < toks.size() && k < need; k++) { out.push_back(toks[k]); bytes += tk.bytes_of[toks[k]].size(); }
+  while (out.size() < need) out.push_back(tk.end_of_text());
+  return bytes;
+}
 
 // Learn `vocab_size - 257` merges from `text` (the vocabulary is 256 bytes + merges + the end-of-text token; vocab_size is that total, at least 257). Deterministic: the most frequent pair
 // first, ties by the smaller pair of ids. A pair must occur at least min_count times to be merged.
