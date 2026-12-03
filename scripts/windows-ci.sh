@@ -34,6 +34,7 @@ taskkill //F //IM swarmllm.exe > /dev/null 2>&1
 fi
 
 echo "=== two nodes: data, training, kill, wake"
+export SWARMLLM_SKIP_FSYNC=1   # experiment: no disk flushes
 EXE=./out/swarmllm.exe; export SWARMLLM_BEACON_PORT=47778; rm -rf out/t1 out/t2
 node() { $EXE node --dir out/t$1 --disk 1G --ram 256M --threads 2 "${@:2}" > out/t$1.log 2>&1 & }
 node 1 --new --d 64 --heads 4 --layers 3 --ctx 32 --ff 256 --replication 2; sleep 6; node 2

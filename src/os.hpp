@@ -56,7 +56,8 @@ inline const int initialized = init_once();   // (an inline variable: initialize
 inline bool random_bytes(void* p, size_t n) { return BCryptGenRandom(nullptr, (PUCHAR)p, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0; }
 inline uint64_t file_size(int fd) { return (uint64_t)_filelengthi64(fd); }
 inline bool resize_file(int fd, uint64_t n) { return _chsize_s(fd, (__int64)n) == 0; }
-inline int sync_fd(int fd) { return _commit(fd); }
+inline bool skip_flush() { static const bool v = getenv("SWARMLLM_SKIP_FSYNC") != nullptr; return v; }   // (an experiment: are the disk flushes what stalls training on Windows?)
+inline int sync_fd(int fd) { return skip_flush() ? 0 : _commit(fd); }
 inline long pread_n(int fd, void* b, size_t n, uint64_t off) {   // like pread(2): at an offset, not moving the file position, safe from several threads
   OVERLAPPED o{}; o.Offset = (DWORD)(off & 0xffffffffu); o.OffsetHigh = (DWORD)(off >> 32); DWORD got = 0;
   if (!ReadFile((HANDLE)_get_osfhandle(fd), b, (DWORD)n, &got, &o)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1; return (long)got;
@@ -72,7 +73,7 @@ inline uint8_t* map_file(int fd, size_t size, bool writable, void** handle) {
   (void)size; HANDLE m = CreateFileMappingA((HANDLE)_get_osfhandle(fd), nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr); if (!m) return nullptr;
   void* p = MapViewOfFile(m, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0); if (!p) { CloseHandle(m); return nullptr; } *handle = m; return (uint8_t*)p;
 }
-inline int sync_data(int fd) { return _commit(fd); }
+inline int sync_data(int fd) { return skip_flush() ? 0 : _commit(fd); }
 inline bool local_time(time_t t, struct tm* out) { return localtime_s(out, &t) == 0; }
 inline int hard_link(const std::string& from, const std::string& to) { std::error_code ec; std::filesystem::create_hard_link(from, to, ec); return ec ? -1 : 0; }
 struct HeapInfo { size_t uordblks = 0, fordblks = 0, hblkhd = 0; };   // (what glibc's mallinfo says; nothing on other systems)
