@@ -174,7 +174,7 @@ class Server {
   void handle_inner(int fd, bool& streaming) {
     net::set_timeout(fd, 15000);   // a client that dribbles its request in too slowly is cut off (slowloris); the generation itself may take long
     std::string buf; char tmp[8192]; size_t hend;
-    while ((hend = buf.find("\r\n\r\n")) == std::string::npos) { ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; buf.append(tmp, n); if (buf.size() > (1 << 20)) return; }
+    while ((hend = buf.find("\r\n\r\n")) == std::string::npos) { ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) { static std::atomic<int> logged{0}; if (logged++ < 20) fprintf(stderr, "[http] a connection ended before a request came (recv returned %ld, socket error %d, %zu bytes so far)\n", (long)n, sock::last_error(), buf.size()); return; } buf.append(tmp, n); if (buf.size() > (1 << 20)) return; }
     std::string head = buf.substr(0, hend), body = buf.substr(hend + 4);
     size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
     std::string method = head.substr(0, sp1), path = head.substr(sp1 + 1, sp2 - sp1 - 1);
