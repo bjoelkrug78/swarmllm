@@ -6,10 +6,7 @@
 // File layout: [Header][Entry * n_entries][pad to 4096][tensor data, 4096-aligned]
 // Later: this is the unit that gets sharded across machines (tensor == shard key).
 #pragma once
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "os.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -31,18 +28,17 @@ class WeightStore {
   struct Entry {
     char name[kNameLen]; uint32_t ndim, shape[kMaxDims]; uint64_t offset, nbytes;  // fp32 for now
   };
-  int fd_ = -1; uint8_t* base_ = nullptr; size_t size_ = 0; bool owned_ = false;  // owned_: heap copy (RAM tier) instead of mmap
+  int fd_ = -1; uint8_t* base_ = nullptr; void* maph_ = nullptr; size_t size_ = 0; bool owned_ = false;  // owned_: heap copy (RAM tier) instead of mmap
   std::unordered_map<std::string, const Entry*> idx_;
 
   static size_t align(size_t x) { return (x + kPage - 1) & ~(kPage - 1); }
   static void check(bool ok, const char* msg) { if (!ok) throw std::runtime_error(msg); }
 
-  void map(int flags_prot) {
-    struct stat st; check(fstat(fd_, &st) == 0, "fstat");
-    size_ = st.st_size;
-    void* p = mmap(nullptr, size_, flags_prot, MAP_SHARED, fd_, 0);
-    check(p != MAP_FAILED, "mmap");
-    base_ = (uint8_t*)p; index();
+  void map(bool writable) {
+    size_ = os::file_size(fd_);
+    base_ = os::map_file(fd_, size_, writable, &maph_);
+    check(base_ != nullptr, "mmap");
+    index();
   }
   void index() {
     auto* h = (Header*)base_;
@@ -78,9 +74,9 @@ class WeightStore {
     Layout L = layout(specs);
     int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "open");
-    check(ftruncate(fd, L.h.file_size) == 0, "ftruncate");  // sparse: disk allocated on first write
-    check(pwrite(fd, &L.h, sizeof L.h, 0) == (ssize_t)sizeof L.h, "write header");
-    check(pwrite(fd, L.es.data(), L.es.size() * sizeof(Entry), sizeof L.h) == (ssize_t)(L.es.size() * sizeof(Entry)), "write table");
+    check(os::resize_file(fd, L.h.file_size), "ftruncate");  // sparse: disk allocated on first write
+    check(os::pwrite_n(fd, &L.h, sizeof L.h, 0) == (long)sizeof L.h, "write header");
+    check(os::pwrite_n(fd, L.es.data(), L.es.size() * sizeof(Entry), sizeof L.h) == (long)(L.es.size() * sizeof(Entry)), "write table");
     ::close(fd);
   }
 
@@ -96,17 +92,16 @@ class WeightStore {
   void open(const std::string& path, bool writable = true) {
     fd_ = ::open(path.c_str(), writable ? O_RDWR : O_RDONLY);
     check(fd_ >= 0, "open");
-    map(writable ? PROT_READ | PROT_WRITE : PROT_READ);
+    map(writable);
   }
   // Read the whole file into owned heap memory (the RAM tier). The kernel page cache copy is dropped
   // afterwards, so RAM held = exactly resident_bytes() and the next load really hits the disk.
   void load(const std::string& path) {
     int fd = ::open(path.c_str(), O_RDONLY); check(fd >= 0, "open");
-    struct stat st; check(fstat(fd, &st) == 0, "fstat");
-    size_ = st.st_size; size_t cap = align(size_);
-    void* p = nullptr; check(posix_memalign(&p, kPage, cap) == 0, "alloc");
-    for (size_t o = 0; o < size_;) { ssize_t n = pread(fd, (char*)p + o, size_ - o, o); if (n <= 0) { free(p); ::close(fd); throw std::runtime_error("read"); } o += n; }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd);
+    size_ = os::file_size(fd); size_t cap = align(size_);
+    void* p = os::alloc_aligned(kPage, cap); check(p != nullptr, "alloc");
+    for (size_t o = 0; o < size_;) { long n = os::pread_n(fd, (char*)p + o, size_ - o, o); if (n <= 0) { os::free_aligned(p); ::close(fd); throw std::runtime_error("read"); } o += n; }
+    os::drop_file_cache(fd); ::close(fd);
     base_ = (uint8_t*)p; owned_ = true; index();
   }
   size_t resident_bytes() const { return owned_ ? align(size_) : 0; }
@@ -115,25 +110,25 @@ class WeightStore {
   size_t image_size() const { return size_; }
   // Take a file image that is already in memory (e.g. received from another node) instead of reading a file.
   void adopt(const std::string& img) {
-    size_ = img.size(); void* p = nullptr; check(posix_memalign(&p, kPage, align(size_)) == 0, "alloc");
+    size_ = img.size(); void* p = os::alloc_aligned(kPage, align(size_)); check(p != nullptr, "alloc");
     memcpy(p, img.data(), size_); base_ = (uint8_t*)p; owned_ = true; index();
   }
   void close() {
-    if (base_ && owned_) { free(base_); base_ = nullptr; owned_ = false; }
-    else if (base_) { msync(base_, size_, MS_SYNC); munmap(base_, size_); base_ = nullptr; }
+    if (base_ && owned_) { os::free_aligned(base_); base_ = nullptr; owned_ = false; }
+    else if (base_) { os::unmap(base_, size_, maph_); base_ = nullptr; maph_ = nullptr; }
     if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     idx_.clear();
   }
 
   float* data(const std::string& name) { return (float*)(base_ + at(name).offset); }
   size_t numel(const std::string& name) { return at(name).nbytes / 4; }
-  void prefetch(const std::string& name) { auto& e = at(name); madvise(base_ + e.offset, e.nbytes, MADV_WILLNEED); }
+  void prefetch(const std::string& name) { auto& e = at(name); os::advise_willneed(base_ + e.offset, e.nbytes); }
   void evict(const std::string& name) {
     auto& e = at(name);
-    msync(base_ + e.offset, e.nbytes, MS_SYNC);
-    madvise(base_ + e.offset, e.nbytes, MADV_DONTNEED);
+    os::sync_range(base_ + e.offset, e.nbytes, true);
+    os::advise_dontneed(base_ + e.offset, e.nbytes);
   }
-  void flush() { if (!owned_) msync(base_, size_, MS_ASYNC); }   // a heap-resident store is only written by an explicit save
+  void flush() { if (!owned_) os::sync_range(base_, size_, false); }   // a heap-resident store is only written by an explicit save
 
  private:
   const Entry& at(const std::string& n) {

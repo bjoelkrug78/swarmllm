@@ -9,6 +9,7 @@
 //   and on the LAST volume, in volume.txt:  `last 1`, `volumes N` and `m VOLUME KIND NAME SIZE HASH` for every file of the backup.
 // Nothing here talks to a swarm: this is the archive format (the writer rolls over to the next volume, the reader checks hashes and completeness).
 #pragma once
+#include "os.hpp"
 #include <fcntl.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -35,7 +36,7 @@ inline std::string file_of(const std::string& vdir, const Item& it) { return vdi
 inline bool write_durable(const std::string& path, const std::string& bytes, std::string& err) {
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) { err = "cannot create " + path + ": " + strerror(errno); return false; }
   size_t o = 0; while (o < bytes.size()) { const ssize_t n = ::write(fd, bytes.data() + o, bytes.size() - o); if (n <= 0) { err = "cannot write " + path + ": " + strerror(errno); ::close(fd); return false; } o += (size_t)n; }
-  const bool synced = ::fsync(fd) == 0; ::close(fd);
+  const bool synced = os::sync_fd(fd) == 0; ::close(fd);
   if (!synced) { err = "cannot flush " + path + " to the drive: " + strerror(errno); return false; }
   return true;
 }

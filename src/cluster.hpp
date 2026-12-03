@@ -6,6 +6,7 @@
 // Everything that touches weights goes through resolve(name) -> pointer, so swapping a
 // directory for a remote process later does not change the model code.
 #pragma once
+#include "os.hpp"
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <filesystem>
@@ -84,7 +85,7 @@ class Cluster {
       int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) throw std::runtime_error("cannot write " + tmp);
       const char* p = (const char*)n->ws.image(); size_t left = n->ws.image_size();
       while (left) { ssize_t w = ::write(fd, p, left); if (w <= 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("write failed for " + tmp + " (disk full?)"); } p += w; left -= (size_t)w; }
-      if (fsync(fd) != 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("fsync failed for " + tmp); }
+      if (os::sync_fd(fd) != 0) { ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("fsync failed for " + tmp); }
       ::close(fd); std::filesystem::rename(tmp, path);
     }
   }

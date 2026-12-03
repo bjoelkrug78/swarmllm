@@ -4,6 +4,7 @@
 // Batches are a pure function of (seed, step), so a resumed run continues exactly like an uninterrupted one (tests/resume_demo.sh).
 // Layout: "SWCKPT01" | u32 step | u32 adam_t | u32 n_tensors | per tensor: u32 name_len, name, u64 n, w[n], m[n], v[n] | u64 FNV-1a of all before.
 #pragma once
+#include "os.hpp"
 #include <unistd.h>
 
 #include <cstdint>
@@ -33,7 +34,7 @@ inline std::string ckpt_save(const std::string& path, Model& m, int step) {
     else { std::vector<float> z(n, 0.f); put(z.data(), n * 4); put(z.data(), n * 4); }   // before the first optimizer step
   }
   ok = ok && fwrite(&h, 1, 8, f) == 8;
-  ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;
+  ok = ok && fflush(f) == 0 && os::sync_fd(fileno(f)) == 0;
   ok = (fclose(f) == 0) && ok;
   if (!ok) { remove(tmp.c_str()); return "write failed (disk full?) for " + tmp; }
   if (rename(tmp.c_str(), path.c_str()) != 0) return "cannot rename " + tmp;

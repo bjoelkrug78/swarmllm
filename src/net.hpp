@@ -57,7 +57,7 @@ inline int listen_on(const std::string& host, int port) {
 
 // 128 random bits as 32 hex characters (/dev/urandom, falling back to std::random_device): node identities, swarm identities.
 inline std::string random_id() {
-  unsigned char b[16]; FILE* u = fopen("/dev/urandom", "rb"); size_t got = u ? fread(b, 1, 16, u) : 0; if (u) fclose(u);
+  unsigned char b[16]; size_t got = os::random_bytes(b, 16) ? 16 : 0;
   if (got != 16) { std::random_device rd; for (auto& x : b) x = (unsigned char)rd(); }
   char h[33]; for (int i = 0; i < 16; i++) snprintf(h + 2 * i, 3, "%02x", b[i]); return h;
 }

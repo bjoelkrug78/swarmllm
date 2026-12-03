@@ -8,12 +8,12 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "os.hpp"
 
 namespace swarm::crypto {
 
 inline void random_bytes(uint8_t* p, size_t n) {
-  FILE* f = fopen("/dev/urandom", "rb"); size_t got = f ? fread(p, 1, n, f) : 0; if (f) fclose(f);
-  if (got != n) { fprintf(stderr, "cannot read /dev/urandom\n"); abort(); }
+  if (!os::random_bytes(p, n)) { fprintf(stderr, "cannot read random bytes from the operating system\n"); abort(); }
 }
 inline std::string hex(const uint8_t* p, size_t n) { static const char* d = "0123456789abcdef"; std::string s(2 * n, '0'); for (size_t i = 0; i < n; i++) { s[2 * i] = d[p[i] >> 4]; s[2 * i + 1] = d[p[i] & 15]; } return s; }
 inline bool unhex(const std::string& s, uint8_t* out, size_t n) {   // exactly n bytes of hex (either case)
