@@ -611,7 +611,7 @@ class Worker {
     for (auto& s : mine) {
       const std::string w = read_nocache(path(s, ".bin")), o = fs::exists(path(s, ".opt")) ? read_nocache(path(s, ".opt")) : ""; const long v = version(s);
       if (w.empty() || v < 0 || !write_atomic(dpath(s, ".bin"), w).empty() || (!o.empty() && !write_atomic(dpath(s, ".opt"), o).empty())) { fprintf(stderr, "[worker] settling the RAM state of %s failed; it stays in RAM\n", s.c_str()); last_train_ = now_s(); return; }
-      if (o.empty()) fs::remove(dpath(s, ".opt"));
+      if (o.empty()) remove_file(dpath(s, ".opt"));
       { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } os::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));
     }
     ram_drop_all(); clear_staged(); last_train_ = now_s();
@@ -714,7 +714,7 @@ class Worker {
         else { fs::remove(ob + ".bin", ec); fs::remove(ob + ".opt", ec); }
       }
     }
-    if (hasopt) { if (!(err = link_replace(base + ".opt", dpath(s, ".opt"))).empty()) return err; } else fs::remove(dpath(s, ".opt"));
+    if (hasopt) { if (!(err = link_replace(base + ".opt", dpath(s, ".opt"))).empty()) return err; } else remove_file(dpath(s, ".opt"));
     if (!(err = link_replace(base + ".bin", dpath(s, ".bin"))).empty()) return err;
     { std::ofstream f(dpath(s, ".ver.tmp")); f << v << "\n"; } os::rename(dpath(s, ".ver.tmp"), dpath(s, ".ver"));   // the version file last: it is what makes the copy visible as that version
     cache_.invalidate(s); return "";
@@ -808,6 +808,7 @@ class Worker {
     (void)p;
 #endif
   }
+  void remove_file(const std::string& p) { std::error_code ec; for (int i = 0; i < 100; i++) { release_mappings_for(p); fs::remove(p, ec); if (!ec) return; std::this_thread::sleep_for(std::chrono::milliseconds(5)); } }   // (on Linux the first attempt always works)
   void replace_file(const std::string& from, const std::string& to) { std::error_code ec; os::rename_with(from, to, ec, [&] { release_mappings_for(to); }); if (ec) throw fs::filesystem_error("rename", from, to, ec); }
   std::string write_atomic(const std::string& p, const std::string& data) {
     { std::ofstream f(p + ".tmp", std::ios::binary); f.write(data.data(), data.size()); if (!f) return "disk write failed"; }
@@ -1007,7 +1008,7 @@ class Worker {
     if (o_.disk_quota && used(s) + data.size() > o_.disk_quota) return "quota exceeded";
     std::string err = write_atomic(path(s, ".bin"), w); if (!err.empty()) return err;
     if (bundled && !o.empty()) { err = write_atomic(path(s, ".opt"), o); if (!err.empty()) return err; }
-    else fs::remove(path(s, ".opt"));   // new weights without optimizer state (push): the old moments no longer apply
+    else remove_file(path(s, ".opt"));   // new weights without optimizer state (push): the old moments no longer apply
     write_ver(s, ver); invalidate_state(s); return "";
   }
   std::string init(const std::string& s, uint64_t seed, const Config& cf, long ver = 0, bool zero = false, long ostep = -1) {
@@ -1063,7 +1064,7 @@ class Worker {
     if (!(f >> nv >> resize) || nv != newver) return "nothing is staged for version " + std::to_string(newver);
     f.close();
     if (resize) { replace_file(path(shard, ".bin.grow"), path(shard, ".bin")); if (fs::exists(path(shard, ".opt.grow"))) os::rename(path(shard, ".opt.grow"), path(shard, ".opt")); }
-    write_ver(shard, newver); fs::remove(path(shard, ".stg.grow")); invalidate_state(shard); return "";
+    write_ver(shard, newver); remove_file(path(shard, ".stg.grow")); invalidate_state(shard); return "";
   }
   // A replica of another model shape (not repaired yet after growth) must never compute: refuse instead of reading out of bounds.
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
@@ -1268,7 +1269,7 @@ class Worker {
       std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0; if (!(mf >> base >> st) || st != step) continue;
       mf.close(); if (version(sh_) != base) { for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
       replace_file(path(sh_, ".opt.next"), path(sh_, ".opt")); replace_file(path(sh_, ".bin.next"), path(sh_, ".bin"));
-      write_ver(sh_, base + 1); fs::remove(path(sh_, ".stg.next")); invalidate_state(sh_);
+      write_ver(sh_, base + 1); remove_file(path(sh_, ".stg.next")); invalidate_state(sh_);
       for (auto it = tgrad_.begin(); it != tgrad_.end();) it = (shard_of(it->first) == sh_) ? tgrad_.erase(it) : std::next(it);
       done += (done.empty() ? "" : " ") + sh_;
     }
