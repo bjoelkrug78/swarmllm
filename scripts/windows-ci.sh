@@ -6,7 +6,7 @@ FLAGS="-std=c++20 -O2 -fno-fast-math -ffp-contract=off -I src"
 LIBS="-lbcrypt -lws2_32 -lpsapi"
 DRIVE=$(pwd -W | cut -c1-1 | tr A-Z a-z); mkdir -p /$DRIVE/tmp   # (the tests write to /tmp: for a native Windows program that is the root of the current drive)
 for t in test_fmath test_basic test_model test_kernels test_growth test_crypto test_secure test_backup test_data test_budget test_bpe test_netsec; do
-  echo "=== $t"; clang++ $FLAGS tests/$t.cpp -o out/$t.exe $LIBS 2>&1 | grep -E 'error|fatal' | head -6; [ -f out/$t.exe ] && ./out/$t.exe 2>&1 | tail -3
+  echo "=== $t"; clang++ $FLAGS tests/$t.cpp -o out/$t.exe $LIBS 2>&1 | grep -E 'error|fatal' | head -6; if [ -f out/$t.exe ]; then ./out/$t.exe > out/$t.out 2>&1; echo "$t rc=$?"; tail -3 out/$t.out; else echo "$t: did not compile"; fi
 done
 
 echo "=== the whole program: tools/main.cpp"
