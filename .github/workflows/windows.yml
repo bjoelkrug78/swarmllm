@@ -1,0 +1,35 @@
+# The Windows port (docs/DESIGN.md, "Windows"): built with clang in MSYS2 (clang64) on a GitHub runner, statically linked, so that the result is ONE swarmllm.exe.
+# Stage by stage; the log's tail is published as an annotation (a job's log can only be downloaded with a login, annotations are public).
+name: windows
+on:
+  push:
+    branches: [windows-port]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+      - name: build and run
+        run: |
+          mkdir -p out; : > out/log.txt
+          bash scripts/windows-ci.sh >> out/log.txt 2>&1; echo "exit $?" >> out/log.txt
+      - name: the log, as an annotation
+        if: always()
+        run: |
+          python3 - <<'PY' || true
+          import re
+          t = open("out/log.txt", errors="replace").read()[-5000:]
+          print("::error title=windows log::" + t.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+          PY
