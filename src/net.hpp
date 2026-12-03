@@ -30,9 +30,9 @@ inline int dial(const std::string& host, int port, int timeout_ms) {
   sock::set_nonblocking(fd, true);
   int r = connect(fd, res->ai_addr, res->ai_addrlen), err = 0;
   if (r < 0 && sock::connect_pending()) {
-    pollfd p{fd, POLLOUT, 0};
+    pollfd p{}; p.fd = fd; p.events = POLLOUT;
     if (sock::poll(&p, 1, timeout_ms) <= 0) err = 1;
-    else { socklen_t l = sizeof err; getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l); }
+    else err = sock::pending_error(fd);
   } else if (r < 0) err = 1;
   freeaddrinfo(res);
   if (err) { sock::close(fd); return -1; }

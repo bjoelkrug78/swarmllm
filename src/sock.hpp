@@ -38,6 +38,7 @@ inline int setopt(int fd, int level, int opt, const void* v, int len) { return :
 inline void set_nonblocking(int fd, bool on) { u_long m = on ? 1 : 0; ioctlsocket((SOCKET)fd, FIONBIO, &m); }
 inline int poll(pollfd* p, int n, int ms) { return WSAPoll(p, (ULONG)n, ms); }
 inline bool connect_pending() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+inline int pending_error(int fd) { int e = 0; int l = sizeof e; getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char*)&e, &l); return e; }   // the result of a connect that was started without waiting
 inline void set_timeout_ms(int fd, int ms) { DWORD d = (DWORD)ms; setopt(fd, SOL_SOCKET, SO_RCVTIMEO, &d, sizeof d); setopt(fd, SOL_SOCKET, SO_SNDTIMEO, &d, sizeof d); }
 inline void reuse_addr(int) {}   // (on Windows SO_REUSEADDR lets another program take the port: a listener must not ask for it)
 inline void reuse_port(int) {}
@@ -51,6 +52,7 @@ inline int setopt(int fd, int level, int opt, const void* v, int len) { return :
 inline void set_nonblocking(int fd, bool on) { fcntl(fd, F_SETFL, on ? O_NONBLOCK : 0); }
 inline int poll(pollfd* p, int n, int ms) { return ::poll(p, (nfds_t)n, ms); }
 inline bool connect_pending() { return errno == EINPROGRESS; }
+inline int pending_error(int fd) { int e = 0; socklen_t l = sizeof e; getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l); return e; }
 inline void set_timeout_ms(int fd, int ms) { timeval tv{ms / 1000, (ms % 1000) * 1000}; setopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); }
 inline void reuse_addr(int fd) { int one = 1; setopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); }
 inline void reuse_port(int fd) { int one = 1; setopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one); }

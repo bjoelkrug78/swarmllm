@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
+#include <process.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #else
@@ -28,6 +29,9 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+#define getpid _getpid   // (the tests and a few messages use the POSIX name)
+#endif
 namespace swarm::os {
 
 #ifdef _WIN32
