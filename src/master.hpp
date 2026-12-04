@@ -356,9 +356,10 @@ class Master {
       if (shard.empty()) return; audit_t_ = t; }
     if (hs.size() > 6) {   // a shard on 600 nodes is not asked of 600: a sample of six, the trusted ones first (the rest of the shards and the next audits come round to the others)
       std::mt19937 rng((unsigned)(t * 1000)); std::shuffle(hs.begin(), hs.end(), rng); std::stable_partition(hs.begin(), hs.end(), [](const H& h) { return h.trusted; }); hs.resize(6); }
-    const int n = 4; std::string payload;   // the input: tokens for the embedding, else n x d floats from a fixed formula
-    if (shard == "emb") { for (int i = 0; i < n; i++) { int32_t tok = (int32_t)(((long)i * 37 + 11) % std::max(1, c.vocab)); payload.append((const char*)&tok, 4); } }
-    else { const int cnt = n * c.d; for (int i = 0; i < cnt; i++) { float f = (float)(((uint32_t)i * 2654435761u >> 8) & 0xffff) / 65536.0f - 0.5f; payload.append((const char*)&f, 4); } }
+    const int n = 4; std::string payload;   // the input: tokens for the embedding, else n x d floats - FRESH RANDOM numbers for every audit (a fixed formula could be recognised and answered by a node that behaves only when audited)
+    { std::mt19937_64 rng(std::random_device{}() ^ (uint64_t)(t * 1e6)); std::uniform_real_distribution<float> U(-0.5f, 0.5f);
+      if (shard == "emb") { for (int i = 0; i < n; i++) { int32_t tok = (int32_t)(rng() % (uint64_t)std::max(1, c.vocab)); payload.append((const char*)&tok, 4); } }
+      else { const int cnt = n * c.d; for (int i = 0; i < cnt; i++) { float f = U(rng); payload.append((const char*)&f, 4); } } }
     std::map<std::string, std::string> hash_of; std::map<std::string, std::vector<std::string>> by_hash; std::vector<std::string> hres(hs.size()); std::vector<size_t> hidx(hs.size()); for (size_t i = 0; i < hidx.size(); i++) hidx[i] = i;
     par_each(hidx, [&](size_t i) {   // (all at once: a holder that does not answer must not hold up the others)
       const H& h = hs[i];
