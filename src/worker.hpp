@@ -56,6 +56,7 @@
 #include "ramtier.hpp"
 #include "formats.hpp"
 #include "logrotate.hpp"
+#include "upnp.hpp"
 #include "relay.hpp"
 #include "shards.hpp"
 #include "places.hpp"
@@ -74,6 +75,8 @@ struct WorkerOpts {
   int port = 0, master_port = net::default_ctl_port(), threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool no_inbound = false;
+  bool upnp_force = false;   // --upnp: ask even when nothing says the node is meant to be reached from outside
+  bool upnp = false;   // ask the router to forward this node's port (UPnP / NAT-PMP, src/upnp.hpp)
   std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
   bool autoupdate = true;   // install the owner's newer releases by itself (--no-autoupdate; SYNCZERO_AUTOUPDATE=off)
@@ -115,15 +118,18 @@ class Worker {
       listen_host = mine.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0"; o_.host = mine;
     }
     if (!o_.advertise.empty()) o_.host = o_.advertise;
+    int ls = net::listen_on(listen_host, o_.port);
+    if (ls < 0) { perror("worker listen"); exit(1); }
+    o_.port = net::bound_port(ls);
+    // THE ROUTER FIRST (src/upnp.hpp): a node that is meant to be reached from outside (--advertise, --relay / --join, or --upnp) first asks the router to forward its port. If that works, it is reached directly at the
+    // router's address and does not need the relay; if not, it goes on as before (through the relay it was given, or at the address the owner gave). On by default; --no-upnp / SYNCZERO_NO_UPNP turn it off.
+    if (o_.upnp && !o_.no_inbound) try_forwarding();
     std::string relay_host; int relay_port = 0;
     if (!o_.relay.empty()) {   // reached through a relay: the address is the relay's and this node's key
       const size_t cp = o_.relay.rfind(':'); relay_host = cp == std::string::npos ? "" : o_.relay.substr(0, cp); relay_port = cp == std::string::npos ? 0 : atoi(o_.relay.c_str() + cp + 1);
       if (relay_host.empty() || relay_port <= 0 || relay_port > 65535 || relay_host.find('!') != std::string::npos) { fprintf(stderr, "--relay: expected HOST:PORT, got '%s'\n", o_.relay.c_str()); exit(2); }
       o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
     }
-    int ls = net::listen_on(listen_host, o_.port);
-    if (ls < 0) { perror("worker listen"); exit(1); }
-    o_.port = net::bound_port(ls);
     init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_backups();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
@@ -154,6 +160,24 @@ class Worker {
  private:
   struct Sess { std::mutex m; std::vector<KVLayer> layers; double last = 0; size_t bytes = 0; long epoch = -1; };   // epoch: the model version its KV caches belong to (-1: the live model)
   WorkerOpts o_; size_t reserve_, kv_max_; ShardCache cache_;
+  std::unique_ptr<upnp::Forwarder> fwd_; bool forwarded_ = false;
+  static upnp::Options upnp_options() {   // (tests: SYNCZERO_UPNP_SSDP=HOST:PORT and SYNCZERO_UPNP_NATPMP=HOST:PORT point at fake gateways)
+    upnp::Options o; if (const char* e = getenv("SYNCZERO_UPNP_SSDP")) { const std::string v = e; const size_t c = v.rfind(':'); if (c != std::string::npos) { o.ssdp_host = v.substr(0, c); o.ssdp_port = atoi(v.c_str() + c + 1); } }
+    if (const char* e = getenv("SYNCZERO_UPNP_NATPMP")) { const std::string v = e; const size_t c = v.rfind(':'); if (c != std::string::npos) { o.natpmp_gateway = v.substr(0, c); o.natpmp_port = atoi(v.c_str() + c + 1); } }
+    if (const char* e = getenv("SYNCZERO_UPNP_LOCAL_IP")) o.local_ip = e; return o; }
+  void try_forwarding() {
+    auto loop = [](const std::string& h) { return h.rfind("127.", 0) == 0 || h == "localhost"; };
+    const bool hooked = getenv("SYNCZERO_UPNP_SSDP") || getenv("SYNCZERO_UPNP_NATPMP");
+    const std::string target = !o_.advertise.empty() ? o_.advertise : (o_.relay.empty() ? std::string() : o_.relay.substr(0, o_.relay.rfind(':')));
+    if (!hooked && ((target.empty() && !o_.upnp_force) || (!target.empty() && loop(target)))) return;   // (not meant to be reached from outside, or a test swarm on this machine: the router is left alone)
+    const upnp::Result r = upnp::map_port(o_.port, o_.port, 3600, upnp_options());
+    if (!r.ok) { fprintf(stderr, "[worker %s] the router was not asked to forward port %d (%s)\n", net::disp(o_.name).c_str(), o_.port, r.why.c_str()); fflush(stderr); return; }
+    forwarded_ = true; fprintf(stderr, "[worker %s] the router forwards port %d (%s): this node is reachable at %s:%d%s\n", net::disp(o_.name).c_str(), o_.port, r.method.c_str(), r.external_ip.c_str(), r.external_port, o_.relay.empty() ? "" : " - no relay needed"); fflush(stderr);
+    if (o_.advertise.empty() && !r.external_ip.empty()) { o_.advertise = r.external_ip; o_.host = r.external_ip; }
+    o_.relay.clear();   // reached directly now
+    std::vector<int> ports = {o_.port}; if (o_.ctl_port > 0) ports.push_back(o_.ctl_port);
+    const std::string me = net::disp(o_.name); fwd_ = std::make_unique<upnp::Forwarder>(upnp_options()); fwd_->start(ports, [me](const std::string& m) { fprintf(stderr, "[worker %s] %s\n", me.c_str(), m.c_str()); fflush(stderr); });
+  }
   relay::Hub hub_; std::unique_ptr<relay::Agent> agent_;   // hub_: this node as a relay for others (any node can be one); agent_: this node's own registration with its relay
   std::mutex mu_;   // disk operations
   std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
@@ -561,7 +585,7 @@ class Worker {
     os::kill_hard(child);
   }
   void install_stop_handler() {   // SIGTERM / SIGINT end a node cleanly: first the trainer it runs (with its final snapshot), then the node. One thread takes the signal (src/signals.hpp): no worker thread is interrupted.
-    sig::on_stop([this] { stop_trainer_for_shutdown(180); os::flush_pending(); fflush(stdout); fflush(stderr); _exit(0); });
+    sig::on_stop([this] { if (fwd_) fwd_->stop(); stop_trainer_for_shutdown(180); os::flush_pending(); fflush(stdout); fflush(stderr); _exit(0); });
   }
   std::string node_assertion(const std::string& conn) { return auth::make_assertion(node_key_, o_.name, conn); }   // X-Swarm-Node value for a request from this machine
   void lock_dir() {   // one worker per data directory: two would corrupt each other's shards. The open descriptor holds the lock for the life of the process.

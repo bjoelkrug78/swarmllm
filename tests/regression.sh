@@ -4,6 +4,7 @@
 #   tests/regression.sh            all of it           CXX=/path/to/clang++  the compiler (default: clang++)   REG=/tmp/dir  where it works      ONLY="growth_demo dtrain_demo"  only these demos
 SRC=$(cd "$(dirname "$0")/.." && pwd); REG=${REG:-/tmp/synczero_regression}; R=$REG/src
 rm -rf "$REG"; mkdir -p "$R" "$REG/logs"; git -C "$SRC" archive HEAD | tar -x -C "$R" || exit 1; git -C "$SRC" rev-parse HEAD > "$REG/commit"
+export SYNCZERO_NO_UPNP=1   # (no demo ever asks a real router to forward a port; tests/upnp_demo.sh uses a fake gateway and unsets it)
 res() { echo "$1" | tee -a "$REG/results.txt"; }
 cd "$R" && mkdir build && cd build && (cmake .. -DCMAKE_CXX_COMPILER="${CXX:-$(command -v clang++ || command -v g++)}" > "$REG/logs/cmake.log" 2>&1 && make -j8 > "$REG/logs/make.log" 2>&1) || { res "FAIL build"; echo done >> "$REG/results.txt"; exit 1; }
 res "build ok ($(cat "$REG/commit" | cut -c1-8))"

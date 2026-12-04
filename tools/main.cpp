@@ -1018,7 +1018,7 @@ int main(int argc, char** argv) {
       wo.ram_dir = opt("--ram-dir", ""); wo.api_port = A.end() != std::find(A.begin(), A.end(), "--no-api") ? -1 : (int)optd("--api-port", 0); wo.api_host = opt("--api-host", "");
       for (auto& a : A) if (a == "--api-admin") wo.api_admin = true; wo.ram_idle_s = (int)optd("--ram-idle", 600);
       wo.dir = opt("--dir", std::string(home && *home ? home : ".") + "/.synczero/worker"); wo.nice = (int)optd("--nice", 10);
-      wo.eligible = !nomaster; wo.relay = opt("--relay", ""); wo.no_inbound = has_flag("--no-inbound"); if (!wo.relay.empty()) wo.eligible = false;   // reached through a relay (src/relay.hpp): it dials out only and cannot lead
+      wo.eligible = !nomaster; wo.relay = opt("--relay", ""); wo.no_inbound = has_flag("--no-inbound"); wo.upnp = !has_flag("--no-upnp") && !getenv("SYNCZERO_NO_UPNP"); wo.upnp_force = has_flag("--upnp"); if (!wo.relay.empty()) wo.eligible = false;   // reached through a relay (src/relay.hpp): it dials out only and cannot lead
       wo.ctl_port = (int)optd("--control-port", 0);
       { const std::string jn = opt("--join", "");   // --join HOST:PORT: the address of any node of the swarm that this computer can reach (its worker port, e.g. a seed on the internet). It says who leads; this node then takes part THROUGH it (a relay), as a computer behind a home router must.
         if (!jn.empty()) {
