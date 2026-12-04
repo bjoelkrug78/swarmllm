@@ -26,7 +26,8 @@ namespace q8 {
 
 // An EPOCH is a model version a node can serve (src/worker.hpp). The int8 copy of version v is epoch v | kEpochBit, so it travels through every place that handles epochs - the heartbeat inventory,
 // route planning, the "noepoch" answer, the cache key - as just another number, and a worker that is asked for it reads the quantized file instead of the float one.
-constexpr long kEpochBit = 1L << 40;
+constexpr long kEpochBit = 1L << 30;   // (bit 30, not higher: `long` is 32 bits on Windows and an epoch travels as text between nodes of every kind. A model version - an optimizer step - must stay below 2^30, about a billion steps; int8 serving stops there)
+inline bool version_ok(long v) { return v >= 0 && v < kEpochBit; }   // a version that can carry the int8 flag
 inline bool is_epoch(long e) { return e >= 0 && (e & kEpochBit) != 0; }
 inline long epoch_version(long e) { return e & (kEpochBit - 1); }
 inline long epoch_of(long version) { return version | kEpochBit; }

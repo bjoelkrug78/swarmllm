@@ -7,6 +7,7 @@
 #   3) the API speaks text: `ask` at temperature 0 gives the same words as `sample` on the pulled model, and a stop at the end-of-text token ends a story
 #   4) a model with another tokenizer is refused by `push`; a backup carries the tokenizer, and a restore into a swarm that has none is refused
 export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47335}   # a private beacon port: never mix with a real swarm on this network
+export SYNCZERO_NO_INT8=1   # (this demo compares the swarm's answers with a float32 local sample of the same model: the int8 serving copies are tested by tests/int8_demo.sh)
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_tokens}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32 --ff 256"; STEPS=40; BATCH=8; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }

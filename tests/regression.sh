@@ -1,9 +1,9 @@
 #!/bin/bash
 # The full regression, on a FROZEN COPY of the committed tree (so that editing the working copy while it runs cannot change what is tested): build, every unit test (ctest), then every demo in tests/ one after
 # the other (they use fixed ports: never two at once, never next to another swarm), plus the variants with the Llama-style blocks. About 80 minutes. Results: $REG/results.txt (one line per run), logs in $REG/logs.
-#   tests/regression.sh            all of it           CXX=/path/to/clang++  the compiler (default: clang++)   REG=/tmp/dir  where it works      ONLY="growth_demo dtrain_demo"  only these demos
-SRC=$(cd "$(dirname "$0")/.." && pwd); REG=${REG:-/tmp/synczero_regression}; R=$REG/src
-rm -rf "$REG"; mkdir -p "$R" "$REG/logs"; git -C "$SRC" archive HEAD | tar -x -C "$R" || exit 1; git -C "$SRC" rev-parse HEAD > "$REG/commit"
+#   tests/regression.sh            all of it           REF=main  the commit or branch to test (default: the checked-out one)           CXX=/path/to/clang++  the compiler (default: clang++)   REG=/tmp/dir  where it works      ONLY="growth_demo dtrain_demo"  only these demos
+SRC=$(cd "$(dirname "$0")/.." && pwd); REG=${REG:-/tmp/synczero_regression}; R=$REG/src; REF=${REF:-HEAD}   # REF: the commit or branch to test (default: the one checked out)
+rm -rf "$REG"; mkdir -p "$R" "$REG/logs"; git -C "$SRC" archive "$REF" | tar -x -C "$R" || exit 1; git -C "$SRC" rev-parse "$REF" > "$REG/commit"
 export SYNCZERO_NO_UPNP=1   # (no demo ever asks a real router to forward a port; tests/upnp_demo.sh uses a fake gateway and unsets it)
 res() { echo "$1" | tee -a "$REG/results.txt"; }
 cd "$R" && mkdir build && cd build && (cmake .. -DCMAKE_CXX_COMPILER="${CXX:-$(command -v clang++ || command -v g++)}" > "$REG/logs/cmake.log" 2>&1 && make -j8 > "$REG/logs/make.log" 2>&1) || { res "FAIL build"; echo done >> "$REG/results.txt"; exit 1; }
@@ -15,7 +15,7 @@ run() {   # run NAME [ENV=VALUE ...]   (script tests/NAME.sh)
   if env "$@" timeout 2400 bash "$R/tests/$name.sh" > "$log" 2>&1; then res "PASS $tag ($(( $(date +%s) - t0 )) s)"; else res "FAIL $tag ($(( $(date +%s) - t0 )) s) see $log"; fi
 }
 for f in "$R"/tests/*_demo.sh; do n=$(basename "$f" .sh); [ -n "$ONLY" ] && ! echo " $ONLY " | grep -q " $n " && continue; run "$n"; done
-if [ -z "$ONLY" ]; then   # the same checks with the Llama-style blocks (RoPE, SwiGLU, grouped-query attention)
+if [ -z "$ONLY" ] || [ -n "$VARIANTS" ]; then   # (VARIANTS=1: also with ONLY) the same checks with the Llama-style blocks (RoPE, SwiGLU, grouped-query attention)
   run growth_demo ARCH=llama; run growth_demo ARCH=llama KVH=2; run dtrain_demo ARCH=llama KVH=2 STEPS=60
 fi
 f=$(grep -c "^FAIL" "$REG/results.txt"); p=$(grep -c "^PASS" "$REG/results.txt"); res "SUMMARY: $p passed, $f failed (commit $(cut -c1-8 "$REG/commit"))"; echo done >> "$REG/results.txt"
