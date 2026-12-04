@@ -805,7 +805,7 @@ A computer at home cannot be reached from outside: nobody can open a connection 
 
 **The first node** (the seed, on a machine with a public address; the router forwards three TCP ports to it):
 ```
-synczero node --new --always-on --threads 8 --advertise seed.example.org --port 7100 --control-port 7000 --http-port 7080 --d 384 --layers 8 --heads 6 --ff 1536 --ctx 256
+synczero node --new --always-on --force-quota --threads 8 --advertise seed.example.org --port 7100 --control-port 7000 --http-port 7080 --d 384 --layers 8 --heads 6 --ff 1536 --ctx 256
 ```
 `--advertise` is the address everybody else is told (a name or a public IP; without it the node tells the address of its network card, which is private). The ports: **7100** the node itself (and the relay), **7000** the leader's control port, **7080** the API and the files nodes fetch (updates, the tokenizer). `--new` creates the swarm, so give it the model's shape.
 
@@ -813,7 +813,7 @@ synczero node --new --always-on --threads 8 --advertise seed.example.org --port 
 
 **Every other node** needs no open port and no router setting:
 ```
-synczero node --join synczero://seed.example.org:7100/<key> --disk 100G --ram 8G --threads 4
+synczero node --join synczero://seed.example.org:7100/<key> --force-quota --disk 100G --ram 8G --threads 4
 ```
 (or just `synczero`: the setup asks for the address and whether it is a node on the internet). `--join` asks the node at that address who leads, then takes part through it. Such a node never becomes the leader and is known by an address `r!HOST!PORT!KEY`; `--direct` joins without a relay (for a computer that can be reached). Everything between nodes is encrypted, only the owner's key can change the swarm, and fair use limits what a node may use.
 

@@ -1,0 +1,55 @@
+# Starting the seed on your own computer
+
+The first node of a swarm: it creates the swarm, holds the whole model, trains while nobody asks, and is the address everybody else joins (and, for computers behind a home router, the relay). One node, using as many threads as you give it. Everything here is also in the README ("Joining over the internet"); this is the order to do it in.
+
+## 1. Download
+
+Release page: https://github.com/bjoelkrug78/synczero/releases - take the file for your system:
+- Linux: `synczero-vX.Y.Z-linux-x86_64.tar.gz` (check it against the `.sha256` next to it: `sha256sum -c`), then `tar xzf` it and `cd` into the folder.
+- Windows: `synczero-vX.Y.Z-windows-x86_64.zip`, unzip it, open a terminal (PowerShell) in the folder.
+
+`./synczero version` says which release you have and which formats it reads.
+
+## 2. Decide what it may use, and the model
+
+The seed never uses more than you say (the defaults are 8 GB of disk and 1 GB of memory; asking for more needs `--force-quota`, as in the command below). Threads: `--threads 16` (say how many of the computer's you give it), memory `--ram 16G`, disk `--disk 1T` (the swarm's corpus and the model live here; a model of 135 million parameters is 0.5 GB, the corpus can be as large as the disk).
+
+The shape of the model is fixed when the swarm is created (its width cannot grow later, its depth can): for a general text model of about 135 million parameters `--d 768 --layers 12 --heads 12 --ff 3072 --ctx 512`, with a tokenizer made for general text (README, "Towards a general model: the recipe", step 1: `--tokenizer general.bpe`). To try the whole thing first on a small scale, leave the tokenizer out and use `--d 128 --layers 4 --heads 4 --ctx 128 --ff 512` (a byte-level model).
+
+## 3. Ports, if others should join over the internet
+
+The router forwards three TCP ports to this computer: **7100** (the node itself, and the relay for computers behind routers), **7000** (the leader's control port) and **7080** (the API and the files nodes fetch). The node must tell the others a name or address they can reach: `--advertise seed.example.org` (or your public IP).
+
+## 4. Start it
+
+```
+./synczero node --new --always-on --force-quota --threads 16 --ram 16G --disk 1T \
+    --advertise seed.example.org --port 7100 --control-port 7000 --http-port 7080 \
+    --d 768 --layers 12 --heads 12 --ff 3072 --ctx 512 --tokenizer general.bpe --replication 2
+```
+Without `--advertise` and the three ports it runs on this computer only (nobody else can join), which is fine for a first try. The owner key is written to `<data dir>/owner.key` (the data dir is `~/.synczero/worker` unless you give `--dir`): **back it up, and give it to nobody** - whoever holds it can change the swarm. To start it again after a restart, and to keep it running as a service, the arguments go into `~/.synczero/node.conf` (one argument per line; the first line is `node`; `./synczero setup` writes such a file from its questions): then `./synczero` with no arguments starts that node, and `./synczero service install` makes it start by itself and come back after a crash.
+
+## 5. The join link for others
+
+```
+./synczero link --host seed.example.org --port 7100
+```
+prints `synczero://seed.example.org:7100/<the seed's key>`. Whoever has it joins with `./synczero node --join <link> --force-quota --threads 4 --ram 8G --disk 100G` (nothing to open on their router). Let in only computers you trust: nothing yet verifies a stranger's node beyond the audits (README, "Audits").
+
+## 6. Text to read, and training
+
+```
+pip install pyarrow
+scripts/corpus_feed.py --dry-run          # what there is, how big, which licenses
+scripts/corpus_feed.py                    # feeds Wikipedia 1 : FineWeb-Edu 3 as long as there is room; Ctrl+C stops it, running it again goes on
+./synczero ctl train on --batch 64 --lr 6e-4 --grow       # a standing run: it goes on for ever and picks up new text by itself
+```
+Look: `./synczero ctl status` (the MODEL, TOTALS, RATES lines: size, tokens trained, speed), the dashboard at `http://127.0.0.1:7080/ui`, `./synczero probe data/probes/general.jsonl` (how far the model has come), `./synczero ask "The capital of France is" --max-tokens 20`. Training takes the computer's idle time: while requests are being answered it slows down to a quarter.
+
+## 7. What happens by itself
+
+- **Updates:** when you put a newer release into the swarm (download its `.tar.gz`, then `./synczero release push synczero-vX.Y.Z-linux-x86_64.tar.gz`, with your owner key; `scripts/release-push.sh vX.Y.Z` does the download too) every node installs it, one at a time; a release that does not work is taken back by the node, and the rollout stops.
+- **Copies:** every shard of the model and every chunk of the text lives on more than one node when there are more nodes (`--replication`), and a node that is away for long has its pieces rebuilt elsewhere.
+- **Backups to a drive you can unplug:** `./synczero backup /path/to/drive` (README, "Backups").
+
+If something looks wrong: `./synczero ctl status` first, then the node's log (the terminal, or `~/.synczero/service.log` when it runs as a service).
