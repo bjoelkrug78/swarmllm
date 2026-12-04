@@ -693,6 +693,7 @@ class Worker {
     return WeightStore::build(specs, [&](const std::string& n) { return tmp.at(n).data(); });
   }
   bool q8_make(const std::string& s, long v) {
+    if (!q8::version_ok(v)) return false;   // (past 2^30 versions the int8 flag would be ambiguous)
     std::string img; try { img = q8_image(dpath(s, ".bin")); } catch (std::exception&) { return false; }
     if (disk_version(s) != v) return false;   // the live copy moved on while we were reading it: next time
     std::error_code ec;
