@@ -49,6 +49,7 @@ function dur(s){s=+s||0;if(s<90)return s.toFixed(0)+'s';if(s<5400)return Math.fl
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 function td(r,x,c){var e=el('td',c,x);r.appendChild(e);return e}
 function bar(parts,total){var b=el('div','bar');parts.forEach(function(p){var s=el('span',p.c);s.style.width=(total?Math.min(100,100*p.v/total):0)+'%';b.appendChild(s)});return b}
+var prevT=null;function hm(x){x=+x||0;var u=['','K','M','B','T'],i=0;while(x>=1000&&i<4){x/=1000;i++}return (i?x.toFixed(x<10?2:1):String(Math.round(x)))+u[i]}
 function card(l,v,sub){var c=el('div','card');c.appendChild(el('b',null,v));c.appendChild(el('span',null,l+(sub?' · '+sub:'')));return c}
 var hist=[],prev=null;
 function safe(f){try{f();$('err').textContent=''}catch(e){$('err').textContent='dashboard error: '+e+(e.stack?' @ '+String(e.stack).split('\n')[0]:'')}}
@@ -89,6 +90,13 @@ function render(s){
   var sv=s.serving||{};if(sv.mode)c.appendChild(card('serving version',sv.version>=0?String(sv.version):'-',sv.mode==='training'?'a published snapshot, training goes on':sv.mode==='maintenance'?'out of service':'the live model'));
   c.appendChild(card('usable capacity',hs(n.usable_model_bytes),((n.model_fill||0)*100).toFixed(2)+'% full'));
   var dd=s.data||{};if(dd.shards>0)c.appendChild(card('corpus in the swarm',hs(dd.bytes),dd.shards+' chunks, '+dd.copies_min+'+ copies each'+(dd.under_replicated?' ('+dd.under_replicated+' being copied)':'')+(dd.lost?' - '+dd.lost+' LOST':'')));
+  var md=s.model||{},tt=s.totals||{},au=s.audit||{},nowT=Date.now(),trRate=0;
+  if(prevT&&tt.trained_tokens>=prevT.v&&nowT>prevT.t)trRate=(tt.trained_tokens-prevT.v)/((nowT-prevT.t)/1000);prevT={t:nowT,v:tt.trained_tokens||0};
+  if(md.params>0)c.appendChild(card('network size',hm(md.params)+' parameters',md.layers+' layers, d='+md.d_model+' · version '+md.version));
+  if(tt.trained_tokens>=0)c.appendChild(card('trained on',hm(tt.trained_tokens)+' tokens',trRate>0?hm(trRate)+' tokens/s now':'idle'));
+  if(tt.requests>=0)c.appendChild(card('answered',hm(tt.served_new_tokens||0)+' tokens',(tt.requests||0)+' requests · '+(tt.serve_tok_s_60s||0).toFixed(1)+' tokens/s over the last minute'));
+  if(au.runs>0||(au.distrusted&&au.distrusted.length))c.appendChild(card('audits',au.runs+' runs',(au.mismatches||0)+' mismatches'+((au.distrusted||[]).length?' · distrusted: '+au.distrusted.join(', '):'')));
+  if(dd.erasure_k)c.appendChild(card('erasure coding',dd.erasure_k+' + '+dd.erasure_m,'stored '+hs(dd.stored_bytes||0)+' for '+hs(dd.bytes||0)+' of text'));
   var steps=(p.prefill_steps||0)+(p.decode_steps||0),now=Date.now();
   if(prev){var dt=(now-prev.t)/1000;if(dt>0){hist.push(Math.max(0,(steps-prev.s)/dt));if(hist.length>60)hist.shift()}}
   prev={t:now,s:steps};if(p.tok_s_history&&p.tok_s_history.length)hist=p.tok_s_history.slice(-60);var cur=hist.length?hist[hist.length-1]:0;$('tps').textContent=cur.toFixed(1);
