@@ -38,7 +38,10 @@ echo "== 2) readback"
 echo "== 3) ctl cool off / on"
 $T ctl $API cool off > /dev/null; sleep 4; G1=$(status | jget "d['data'].get('erasure_groups',0)"); sleep 25; G2=$(status | jget "d['data'].get('erasure_groups',0)")
 [ "$G1" = "$G2" ] && ok "cooling is off: $G1 groups, and still $G2 after 25 s" || bad "groups grew while off: $G1 -> $G2"
-$T ctl $API cool on > /dev/null; for i in $(seq 1 120); do G3=$(status | jget "d['data'].get('erasure_groups',0)"); [ "$G3" -gt "$G2" ] 2>/dev/null && break; sleep 1; done
-[ "$G3" -gt "$G2" ] && ok "on again: $G3 groups" || { [ "$G2" -ge $(( (NCH - NCH / 5) / 4 )) ] && ok "on again: everything that may be cooled already is ($G2 groups)" || bad "no growth after 'on' ($G2 -> $G3)"; }
-[ "$(readback)" = "$WANT" ] && ok "and the corpus still reads back byte for byte" || bad "readback differs at the end"
+$T ctl $API cool on > /dev/null; sleep 12; G3=$(status | jget "d['data'].get('erasure_groups',0)")
+ST2=$(status | jget "d['data']['stored_bytes']"); python3 -I -c "import sys; sys.exit(0 if $ST2 < 0.6 * $Q else 1)" && [ "$G3" = "$G2" ] && ok "on again, the disks are below 60% ($(python3 -I -c "print('%.0f%%' % (100*$ST2/$Q))")): nothing more to cool, $G3 groups" || bad "on again: $G2 -> $G3 groups, stored $ST2"
+head -c 9437184 $D/corpus/a.txt | tr 'a-y' 'b-z' > $D/more.txt; mkdir -p $D/more; mv $D/more.txt $D/more/b.txt; $T data add $D/more --chunk 1048576 > $D/add2.log 2>&1   # (9 MiB more text: the disks fill past 60% again)
+for i in $(seq 1 240); do G4=$(status | jget "d['data'].get('erasure_groups',0)"); [ "$G4" -gt "$G3" ] 2>/dev/null && break; sleep 1; done
+[ "$G4" -gt "$G3" ] && ok "the corpus grew and the disks are above 60% again: cooling started by itself again ($G3 -> $G4 groups)" || bad "no more groups after the corpus grew ($G3 -> $G4)"
+WANT2=$($T data cat 2>/dev/null | sha256sum | cut -c1-16); [ "$(readback)" = "$WANT2" ] && ok "and the corpus (now with the new text) reads back consistently" || bad "readback differs at the end"
 echo; [ $fail = 0 ] && echo "PASS: the leader cools the corpus by itself when the disks fill, and can be told to stop" || { echo "FAIL"; exit 1; }

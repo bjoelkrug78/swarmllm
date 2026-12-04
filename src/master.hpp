@@ -947,8 +947,10 @@ class Master {
   void auto_cool_tick() {
     if (!cool_ || cooling_.load()) return; const double t = now(); static const double every = [] { const char* e = getenv("SYNCZERO_COOL_EVERY_S"); return e ? std::max(1.0, atof(e)) : 60.0; }(); if (t - cool_t_ < every) return; cool_t_ = t;   // (a minute; tests make it shorter)
     int k = 0, m = 0;
-    { std::lock_guard<std::mutex> lk(mu_); if (training_ || maintenance_ || !quorum_ || data_.empty()) return;
+    const bool dbg = getenv("SYNCZERO_COOL_DEBUG") != nullptr;   // (tests and the curious: say why a pass did nothing)
+    { std::lock_guard<std::mutex> lk(mu_); if (maintenance_ || !quorum_ || data_.empty()) { if (dbg) log("cool: not now (maintenance %d quorum %d chunks %zu)", (int)maintenance_, (int)quorum_, data_.size()); return; }   // (training does not matter: cooling moves corpus chunks, not the model's shards)
       int nalive = 0; double stored = 0, quota = 0; bool always = false; for (auto& [x, n] : nodes) if (alive(n)) { nalive++; quota += (double)n.quota; always = always || n.always_on; for (auto& [dn, sz] : n.data) stored += (double)sz; }
+      if (dbg) log("cool: %d alive, stored %.0f of %.0f (%.0f%%), threshold %.0f%%", nalive, stored, quota, quota > 0 ? 100 * stored / quota : 0.0, 100 * cool_above());
       if (!cooling_wanted(stored, quota, cool_above())) return;
       if (always) { if (t - cool_note_t_ > 3600) { cool_note_t_ = t; log("corpus cooling: the disks are %.0f%% full, but an always-on node keeps a copy of every chunk (so that the seed can wake the swarm alone): coding the others would save nothing", 100 * stored / quota); } return; }
       if (!cool_shape(nalive, k, m)) return; }
