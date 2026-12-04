@@ -1480,6 +1480,7 @@ class Worker {
       long epoch = -1; is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> epoch;   // epoch: the version of the model to compute with (absent: the live one)
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
       try { err = run(cf, sid, pos, n, list, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
+      { static const bool fault = [] { const char* e = getenv("SYNCZERO_TEST_FAULT"); return e && std::string(e) == "wrong_compute"; }(); if (fault && out.size() >= 4) out[0] ^= 1; }   // (tests: a node that computes wrongly - the lowest bit of the first float)
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
       return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);   // OK reply carries compute time (us)
     }

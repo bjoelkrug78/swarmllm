@@ -41,7 +41,7 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; std::map<std::string, double> rtt; std::string ver, place;   // rtt: milliseconds from this node to each peer, as this node measured them
-    bool staged = false, rejected = false, has_loc = false; double lat = 0, lon = 0;   // ver: the release this node runs; staged: it holds the owner's newest package; lat, lon, place: where it says it is
+    bool staged = false, rejected = false, distrusted = false, has_loc = false; double lat = 0, lon = 0;   // ver: the release this node runs; staged: it holds the owner's newest package; lat, lon, place: where it says it is
               int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; bool always_on = false; std::string numc, pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; int trainer = 0; };   // trainer: 0 = no owner key on this node, 1 = it can run the swarm's trainer, 2 = it does; data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
@@ -189,7 +189,7 @@ class Master {
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-  static bool alive(const Node& n) { return now() - n.last < 4.0; }
+  static bool alive(const Node& n) { return now() - n.last < 4.0 && !n.distrusted; }   // (a node that an audit caught giving wrong answers does not count: nothing is placed on it, no route uses it)
   static constexpr double kTrainerFreshS = 45;   // a trainer that has not reported (every few seconds, also while a step is running) for this long is gone
   static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SYNCZERO_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
   net::Reply rpcm(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
@@ -206,6 +206,7 @@ class Master {
       f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
+      for (auto& d : distrust_) f << "distrust " << d << "\n";   // nodes an audit caught giving wrong answers
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
@@ -233,6 +234,7 @@ class Master {
       else if (k == "numerics") f >> numerics_;
       else if (k == "trainer") { std::string a, b; f >> a >> b; if (!a.empty() && b.size() == 64) trainers_[a] = b; }
       else if (k == "next_data") f >> next_data_;
+      else if (k == "distrust") { std::string d; f >> d; if (!d.empty()) distrust_.insert(d); }
       else if (k == "parity") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) parity_[d.name] = d; }
       else if (k == "group") { Group g; f >> g.k >> g.m >> g.len; bool good = g.k >= 1 && g.m >= 1 && g.k + g.m <= 255 && g.len > 0; for (int i = 0; good && i < g.k + g.m; i++) { std::string n; f >> n; if (!data::valid_name(n)) good = false; g.names.push_back(n); } if (good) { groups_.push_back(g); index_groups(); } }
       else if (k == "data") { data::Shard d; f >> d.name >> d.size >> d.hash; if (data::valid_name(d.name) && d.size > 0) data_.push_back(d); }
@@ -285,7 +287,7 @@ class Master {
         else if (numerics_ != numc) { static double lw = 0; if (now() - lw > 10) { log("refused a node whose build computes differently (%s, the swarm's is %s)", numc.c_str(), numerics_.c_str()); lw = now(); }
           net::send_msg(c, "ERR numerics: this swarm computes with arithmetic version " + numerics_ + " and this node's build computes " + numc + ": its results would differ in the last bits. Use the same release of synczero as the other nodes (synczero version says which one a build is)"); return; }
       }
-      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
+      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; n.distrusted = distrust_.count(name) > 0; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v;
       while (ps >> s >> v) {
@@ -309,6 +311,49 @@ class Master {
   struct Act { std::string kind, shard, target, source; };
   struct DAct { std::string kind, name, target, source; size_t size = 0; std::string hash; };   // DFETCH (copy a chunk of the corpus from `source` to `target`) / DDROP
 
+  // ---- audits (docs/DESIGN.md, "Fair use, version 2: audits"): does a node compute what the swarm computes? ---------------------------------------------------------------------------------------------
+  // The arithmetic is the same on every machine (portable numerics), so two honest holders of a shard give the SAME BITS for the same input. Every audit_interval_s() seconds the leader takes the next shard that
+  // has two or more holders at the same version, sends all of them one input made from a fixed formula (a RUN on a session of its own), and compares the hashes of the answers. If they differ, the answer of the holders
+  // that a trusted node (an always-on node, or one that holds the owner's key) gave, or else the answer of a strict majority, is right; the others are DISTRUSTED: not alive for the swarm any more (their copies are replaced
+  // elsewhere, no route uses them), kept in the replicated state until the owner forgives them (`ctl forgive NODE`). Without a trusted node or a majority the holders are only reported (a dispute).
+  struct AuditStats { long runs = 0, mismatches = 0, disputes = 0, skipped = 0; std::string last; } audit_; std::set<std::string> distrust_; size_t audit_next_ = 0; double audit_t_ = 0; std::atomic<uint64_t> audit_sid_{0};
+  static double audit_interval_s() { const char* e = getenv("SYNCZERO_AUDIT_S"); return e ? std::max(1.0, atof(e)) : 120.0; }
+  static bool trusted_node(const Node& n) { return n.always_on || n.trainer > 0; }
+  void audit_pass(const Config& c) {
+    const double t = now(); if (t - audit_t_ < audit_interval_s()) return;
+    struct H { std::string name, host; int port; bool trusted; };
+    std::string shard; std::vector<H> hs;
+    { std::lock_guard<std::mutex> lk(mu_);
+      if (training_ || maintenance_ || !quorum_ || epoch_ >= 0) return;   // (the live model is changing: replicas are only comparable at rest)
+      const auto names = shard_names(c); if (names.empty()) return;
+      for (size_t k = 0; k < names.size(); k++) {
+        const std::string& s = names[(audit_next_ + k) % names.size()]; std::vector<H> v; long vv = -1; bool same = true;
+        for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.shards.find(s); if (it == n.shards.end()) continue; if (vv >= 0 && it->second != vv) same = false; vv = it->second; v.push_back({nm, n.host, n.port, trusted_node(n)}); }
+        if (v.size() >= 2 && same && sh[s].created && vv == sh[s].version) { shard = s; hs = v; audit_next_ = (audit_next_ + k + 1) % names.size(); break; } }
+      if (shard.empty()) return; audit_t_ = t; }
+    const int n = 4; std::string payload;   // the input: tokens for the embedding, else n x d floats from a fixed formula
+    if (shard == "emb") { for (int i = 0; i < n; i++) { int32_t tok = (int32_t)(((long)i * 37 + 11) % std::max(1, c.vocab)); payload.append((const char*)&tok, 4); } }
+    else { const int cnt = n * c.d; for (int i = 0; i < cnt; i++) { float f = (float)(((uint32_t)i * 2654435761u >> 8) & 0xffff) / 65536.0f - 0.5f; payload.append((const char*)&f, 4); } }
+    std::map<std::string, std::string> hash_of; std::map<std::string, std::vector<std::string>> by_hash;
+    for (auto& h : hs) {
+      const uint64_t sid = 0x5A0D170000000000ull | (++audit_sid_);
+      const net::Reply r = rpcm(h.host, h.port, "RUN " + std::to_string(sid) + " 0 " + std::to_string(n) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff) + " " + shard, &payload, 1000, 30000);
+      rpcm(h.host, h.port, "END " + std::to_string(sid), nullptr, 500, 2000);
+      if (!r.ok || r.line.rfind("OK", 0) != 0) continue;   // (no answer, or an error: not a wrong answer - nothing is judged)
+      const std::string hh = crypto::sha512_hex(r.payload).substr(0, 32); hash_of[h.name] = hh; by_hash[hh].push_back(h.name); }
+    std::lock_guard<std::mutex> lk(mu_); audit_.runs++;
+    if (by_hash.size() < 2) { if (hash_of.size() < 2) audit_.skipped++; audit_.last = "shard " + shard + ": " + std::to_string(hash_of.size()) + " holders answered, " + (by_hash.size() == 1 ? "all the same" : "too few to compare"); return; }
+    // who is right?
+    std::string ref; int trusted_groups = 0;
+    for (auto& [hh, who] : by_hash) { bool tr = false; for (auto& w : who) for (auto& h : hs) if (h.name == w && h.trusted) tr = true; if (tr) { trusted_groups++; ref = hh; } }
+    if (trusted_groups > 1) ref.clear();
+    else if (trusted_groups == 0) { size_t best = 0, ties = 0; for (auto& [hh, who] : by_hash) { if (who.size() > best) { best = who.size(); ties = 1; ref = hh; } else if (who.size() == best) ties++; } if (ties > 1) ref.clear(); }
+    if (ref.empty()) { audit_.disputes++; audit_.last = "shard " + shard + ": the holders disagree and neither a trusted node nor a majority decides (a dispute)"; log("AUDIT of %s: %zu different answers among %zu holders, and no trusted node or majority to say which is right", shard.c_str(), by_hash.size(), hash_of.size()); return; }
+    for (auto& [hh, who] : by_hash) if (hh != ref) for (auto& w : who) {
+      distrust_.insert(w); auto it = nodes.find(w); if (it != nodes.end()) it->second.distrusted = true; audit_.mismatches++; dirty_ = true;
+      audit_.last = "shard " + shard + ": node " + net::disp(w) + " gave another answer than the others - DISTRUSTED";
+      log("AUDIT of %s: node %s computed a different answer than %s (trusted or majority): it is DISTRUSTED - nothing is placed on it, no route uses it (the owner can forgive: ctl forgive)", shard.c_str(), net::disp(w).c_str(), by_hash[ref].empty() ? "the others" : net::disp(by_hash[ref][0]).c_str()); }
+  }
   void pass() {
     std::vector<Act> acts; std::vector<DAct> dacts; Config c; uint64_t sd;
     if (training_ && now() - training_beat_.load() > trainer_silence_s()) { training_ = false; log("TRAINING mode off: the trainer has been silent for %d s (the disk copies are the served model again)", trainer_silence_s()); }   // a trainer that died must not leave the swarm in training mode
@@ -463,6 +508,7 @@ class Master {
       else if (a.kind == "DREBUILD") { nodes[a.target].data[a.name] = a.size; lost_seen_.erase(a.name); log("DREBUILD %s on %s (from the other blocks of its group)", a.name.c_str(), net::disp(a.target).c_str()); }
       else { nodes[a.target].data[a.name] = a.size; log("DFETCH %s -> %s from %s", a.name.c_str(), net::disp(a.target).c_str(), net::disp(a.source).c_str()); }
     }
+    audit_pass(c);
     std::lock_guard<std::mutex> lk(mu_); update_budget_locked(); if (now() - save_t_ > 120) { save_t_ = now(); dirty_ = true; }   // (the state is also saved every couple of minutes: it carries how long each node has been around)
     if (totals_dirty_.exchange(false)) dirty_ = true;
     if (dirty_) { save(); dirty_ = false; }
@@ -537,6 +583,7 @@ class Master {
   }
  public:
   void set_advertise(const std::string& a) { advertise_ = a; }
+  bool forgive(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); std::string hit; for (auto& d : distrust_) if (d == id || d.rfind(id, 0) == 0) { hit = d; break; } if (hit.empty()) return false; distrust_.erase(hit); auto it = nodes.find(hit); if (it != nodes.end()) it->second.distrusted = false; dirty_ = true; log("node %s is trusted again (the owner forgave it)", net::disp(hit).c_str()); return true; }
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
     training_beat_ = now(); if (j.get("keepalive").b) return;   // (a trainer says that it is alive, also while one step takes long)
@@ -1063,6 +1110,7 @@ class Master {
     Json tot = Json::object();   // totals and rates (the leader's own counts: they start with the swarm and survive a change of leader through the replicated state)
     { std::lock_guard<std::mutex> lt(totmu_); double w60 = 0; long r60 = 0; const double tn = now(); for (auto& e : served_hist_) if (tn - e.first <= 60) { w60 += e.second; r60++; }
       tot.set("trained_tokens", totals_.trained).set("served_prompt_tokens", totals_.served_prompt).set("served_new_tokens", totals_.served_new).set("requests", totals_.requests).set("serve_tok_s_60s", w60 / 60.0).set("requests_60s", r60); }
+    Json aud = Json::object(); { Json dl = Json::array(); for (auto& d : distrust_) dl.push(net::disp(d)); aud.set("runs", audit_.runs).set("mismatches", audit_.mismatches).set("disputes", audit_.disputes).set("skipped", audit_.skipped).set("last", audit_.last).set("distrusted", dl).set("interval_s", audit_interval_s()); }
     Json tr = Json::object(); bool train_act = false;
     { std::lock_guard<std::mutex> lk2(trmu_); bool act = train_.active && now() - train_.updated < 60; train_act = act; Json h = Json::array(); for (double v : train_.hist) h.push(v);
       tr.set("active", act).set("trainer", train_.trainer.empty() ? trainer_id_ : train_.trainer).set("step", train_.step).set("steps", train_.steps).set("loss", train_.loss).set("gnorm", train_.gnorm).set("lr", train_.lr).set("tok_s", train_.tok_s).set("age_s", train_.updated ? now() - train_.updated : -1.0).set("history", h); }
@@ -1086,7 +1134,7 @@ class Master {
       Json seeds = Json::array(); { const auto names = shard_names(cfg); for (auto& [nm, n] : nodes) if (n.always_on) { size_t held = 0; for (auto& sn : names) if (n.shards.count(sn)) held++; seeds.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("alive", alive(n)).set("shards", held).set("of", names.size())); } }
       life.set("state", awake ? "awake" : "waking").set("training", tstate).set("train_intent", intent_on_).set("train_args", intent_args_).set("trainer_nodes", able).set("trainers_running", running).set("note", note).set("repairs_pending", repairs_pending_.load()).set("always_on", seeds); }
     Json out = Json::object();
-    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("audit", aud).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -1151,6 +1199,7 @@ class DistBackend : public Backend {
       try { out = m_.set_budget(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
+    if (method == "POST" && path == "/admin/forgive") { try { const bool had = m_.forgive(Json::parse(body).get("node").s); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/unbind") {   // the owner frees a node ID from the key it is bound to (a node that lost its key file)
       try { const std::string id = Json::parse(body).get("node").s; const bool had = m_.unbind(id); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;

@@ -521,6 +521,9 @@ static void print_cluster(const Json& s) {
   { auto& d = s.get("data"); if (!d.is_null() && d.get("erasure_groups").num() > 0) {   // chunks stored as erasure groups
       const double corpus = std::max(1.0, d.get("bytes").num()), stored = d.get("stored_bytes").num(); const int k = (int)d.get("erasure_k").num(), m = (int)d.get("erasure_m").num(), rep = (int)s.get("replication").num(2); const long rb = (long)d.get("rebuilding").num();
       printf("ERASURE %ld groups of %d data + %d parity blocks, each block stored once: any %d of the %d give the data back, %d nodes may be lost | the corpus takes %s on the disks = %.2fx its size (plain copies at replication %d: %dx)%s\n", (long)d.get("erasure_groups").num(), k, m, k, k + m, m, hs(stored).c_str(), stored / corpus, rep, rep, rb ? (" | " + std::to_string(rb) + " blocks being rebuilt").c_str() : ""); } }
+  { const auto& au = s.get("audit"); if (!au.is_null() && (au.get("runs").num() > 0 || !au.get("distrusted").a.empty())) {   // do the nodes compute what the swarm computes?
+      std::string dl; for (auto& x : au.get("distrusted").a) dl += (dl.empty() ? "" : ", ") + x.s;
+      printf("AUDIT   %ld audits (one every %.0f s: all holders of a shard compute the same input, the answers are compared), %ld wrong answers, %ld disputes%s%s\n", (long)au.get("runs").num(), au.get("interval_s").num(), (long)au.get("mismatches").num(), (long)au.get("disputes").num(), dl.empty() ? "" : (" | DISTRUSTED (the owner may forgive: ctl forgive NODE): " + dl).c_str(), au.get("last").s.empty() ? "" : (" | last: " + au.get("last").s).c_str()); } }
   { const auto& md = s.get("model"); const auto& cf = s.get("config"); const auto& tt = s.get("totals"); const auto& tr = s.get("training"); const auto& nt = s.get("network");   // how big the network is, what it has done in total, how fast it works now
     auto big = [](double v) { char b[32]; if (v >= 1e9) snprintf(b, sizeof b, "%.2f B", v / 1e9); else if (v >= 1e6) snprintf(b, sizeof b, "%.2f M", v / 1e6); else if (v >= 1e3) snprintf(b, sizeof b, "%.1f K", v / 1e3); else snprintf(b, sizeof b, "%.0f", v); return std::string(b); };
     if (!md.is_null() && md.get("params").num() > 0) printf("MODEL   %s parameters (%d layers, d %d, ctx %d, vocab %d), %s per copy | %d of %d nodes alive, %d threads, disk quota %s\n", big(md.get("params").num()).c_str(), (int)md.get("layers").num(), (int)md.get("d_model").num(), (int)cf.get("ctx").num(), (int)cf.get("vocab").num(),
@@ -1085,6 +1088,7 @@ int main(int argc, char** argv) {
         if (!lf.get("note").s.empty()) printf("%s\n", lf.get("note").s.c_str());
         return 0;
       }
+      if (what == "forgive" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/forgive", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }   // the owner trusts a node again that an audit had distrusted
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
         const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
