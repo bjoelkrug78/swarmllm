@@ -21,6 +21,8 @@
 #if defined(__AVX512F__) && !defined(SWARM_FORCE_SCALAR)
 #include <immintrin.h>
 #define SWARM_AVX512 1
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SWARM_FORCE_SCALAR)
+#include <arm_neon.h>
 #endif
 
 namespace swarm {
@@ -169,7 +171,6 @@ template <int MR>
   for (int r = 0; r < MR; r++) for (int j = 0; j < nc; j++) C[r * ldc + j] = c[r][j];
 }
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SWARM_FORCE_SCALAR)
-#include <arm_neon.h>
 // ARM (NEON): the same tile with explicit registers. vfmaq_f32 is a fused multiply-add of the same single rounding as fm::fma, and every output element still gets ONE chain of fmas in ascending k,
 // so the bits are those of the portable tile and of the x86 kernels (tests/test_kernels.cpp compares them). 4 x 16 floats = 16 accumulator registers, 4 for B, 1 for A.
 template <int MR>
