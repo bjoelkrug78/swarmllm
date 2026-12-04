@@ -798,6 +798,8 @@ What happens: the leader keeps the signed manifest (version, platform, arithmeti
 - `tests/update_demo.sh` (three nodes in three release folders: one at a time, the leader's node last, the opted-out node untouched, a release signed by another key refused, another arithmetic class held back) and `build/test_update` (versions, the signed manifest, tampering, install and swap).
 
 ## Updates and the formats on disk
+An update spreads **one node at a time, and the next node only after the last has proved itself**: a node that has installed a release runs it on probation (it must hear the leader steadily), tells the leader so, and the leader waits for its confirmation - or its rollback, which stops the rollout - before the next node's turn.
+
 Programs of different releases meet when nodes update one at a time, so every format carries its version: the leader's state (`format N` as its first line), a node's data directory (a `FORMAT` file) and the heartbeat (`proto N`); `synczero version` lists them. A program that finds a **newer** format than it reads does not touch it: a node stops with a message (exit code 3), a leader does not lead it, and an update to a release that cannot read the data on the machine is refused. An **older** format is migrated by the newer program after the files it changes have been copied; if that release is rolled back, the copies are put back first. See `docs/DESIGN.md`, "Format versions and upgrades".
 
 ## Joining over the internet, also from behind a home router

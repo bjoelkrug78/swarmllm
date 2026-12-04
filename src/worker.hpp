@@ -215,7 +215,7 @@ class Worker {
     leader_host_ = o_.master_host; leader_port_ = o_.master_port; last_ok_ = now_s();
   }
   // ---- software updates (src/update.hpp, docs/DESIGN.md "Updates") -------------------------------------------------------------------------------------------------------------------------------
-  update::Manifest upd_; std::string upd_root_, loc_token_ = "-", adv_upd_ = "-", upd_bad_; std::atomic<bool> upd_rejected_{false}, upd_staged_{false}, upd_go_{false}, upd_busy_{false}, upd_applying_{false}; double upd_try_ = 0, upd_bad_t_ = 0, prob_t0_ = 0, hb_since_ = 0, prob_limit_ = 180; update::Probation prob_;   // prob_: set while the program that an update has just installed has to show that it works
+  update::Manifest upd_; std::string upd_root_, loc_token_ = "-", adv_upd_ = "-", upd_bad_; std::atomic<bool> prob_active_{false}, upd_rejected_{false}, upd_staged_{false}, upd_go_{false}, upd_busy_{false}, upd_applying_{false}; double upd_try_ = 0, upd_bad_t_ = 0, prob_t0_ = 0, hb_since_ = 0, prob_limit_ = 180; update::Probation prob_;   // prob_: set while the program that an update has just installed has to show that it works
   std::string prob_file() const { return o_.dir + "/update/probation"; }
   std::string bad_file() const { return o_.dir + "/update/bad"; }
   std::string stage_file(const update::Manifest& m) const { return o_.dir + "/update/" + m.sha512.substr(0, 32) + ".tar.gz"; }
@@ -238,7 +238,7 @@ class Worker {
     if (!prob_.empty()) {
       if (prob_.version != update::running_version()) { fs::remove(prob_file(), ec); prob_ = update::Probation(); }   // (another program runs: the update was replaced or undone)
       else {
-        prob_.starts++; update::probation_save(prob_file(), prob_); prob_t0_ = now_s();
+        prob_.starts++; update::probation_save(prob_file(), prob_); prob_t0_ = now_s(); prob_active_ = true;   // (told to the leader with the heartbeat: the next node waits until this one is confirmed)
         printf("[worker %s] release %s was installed by an update (start %d): it has to hear the leader steadily (30 s, or half the limit) within %.0f s, otherwise the previous program is put back\n", net::disp(o_.name).c_str(), prob_.version.c_str(), prob_.starts, prob_limit_);
         if (prob_.starts >= 3) rollback_now("it has started " + std::to_string(prob_.starts) + " times without ever being healthy", false);
       }
@@ -248,7 +248,7 @@ class Worker {
     if (prob_.empty()) return; const double t = now_s(); double ok; { std::lock_guard<std::mutex> lk(lmu_); ok = last_ok_; }
     if (t - ok < 5) { if (hb_since_ == 0) hb_since_ = t; } else hb_since_ = 0;
     if (hb_since_ > 0 && t - hb_since_ >= std::min(30.0, prob_limit_ / 2) && !getenv("SYNCZERO_TEST_NEVER_HEALTHY")) {
-      std::error_code ec; fs::remove(prob_file(), ec); fprintf(stderr, "[worker %s] release %s works here (the leader has been heard steadily): kept\n", net::disp(o_.name).c_str(), prob_.version.c_str()); fflush(stderr); prob_ = update::Probation(); return; }
+      std::error_code ec; prob_active_ = false; fs::remove(prob_file(), ec); fprintf(stderr, "[worker %s] release %s works here (the leader has been heard steadily): kept\n", net::disp(o_.name).c_str(), prob_.version.c_str()); fflush(stderr); prob_ = update::Probation(); return; }
     if (t - prob_t0_ > prob_limit_) rollback_now("it was not healthy within " + std::to_string((int)prob_limit_) + " s", true);
   }
   void rollback_now(const std::string& why, bool running) {   // put the previous program back, remember that this release is bad here, start again
@@ -256,7 +256,7 @@ class Worker {
     fprintf(stderr, "[worker %s] release %s does not work here (%s): putting the previous program back\n", net::disp(o_.name).c_str(), p.version.c_str(), why.c_str()); fflush(stderr);
     std::string err; if (!update::rollback(upd_root_, p.sha, p.moves, err)) { fs::remove(prob_file(), ec); prob_ = update::Probation(); upd_applying_ = false; note_once("cannot put the previous program back: " + err + " (the node keeps running release " + p.version + ")"); return; }
     { const int undone = formats::undo_migrations(o_.dir, p.version); if (undone) fprintf(stderr, "[worker %s] the changes release %s made to this node's data were undone (%d migration%s): the previous program can read it again\n", net::disp(o_.name).c_str(), p.version.c_str(), undone, undone == 1 ? "" : "s"); }
-    update::bad_add(bad_file(), p.sha); fs::remove(prob_file(), ec); prob_ = update::Probation();
+    prob_active_ = false; update::bad_add(bad_file(), p.sha); fs::remove(prob_file(), ec); prob_ = update::Probation();
     stop_and_restart("the previous program is back in " + upd_root_ + "; starting it", running);
   }
   void stop_and_restart(const std::string& msg, bool running) {   // end what this node runs (the trainer with its final snapshot, the leader role if it is here), then start again from the program in the install folder
@@ -1084,7 +1084,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la0 * 100) << ' ' << (size_t)(sec ? 0 : sp.available) << ' ' << (size_t)(sec ? 0 : sp.capacity) << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : upd_staged_.load() ? 1 : 0) << ' ' << loc_token_ << ' ' << formats::kProto();   // (the last word: the protocol this program speaks)   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : prob_active_.load() ? 3 : upd_staged_.load() ? 1 : 0) << ' ' << loc_token_ << ' ' << formats::kProto();   // (the last word: the protocol this program speaks)   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) { on_leader_reply(r); sync_tokenizer(); }
     static double last_warn = 0; double t = now_s();

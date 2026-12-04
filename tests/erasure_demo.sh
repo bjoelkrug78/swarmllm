@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tm
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]ynczero.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
-rm -rf "$D"; mkdir -p "$D/corpus"; head -c 100000 "$HERE/README.md" > $D/corpus/a.txt; head -c 100000 "$HERE/docs/DESIGN.md" > $D/corpus/b.txt; head -c 70000 "$HERE/src/master.hpp" > $D/corpus/c.txt
+rm -rf "$D"; mkdir -p "$D/corpus"; head -c 100000 "$HERE/README.md" > $D/corpus/a.txt; head -c 100000 "$HERE/docs/DESIGN.md" > $D/corpus/b.txt; head -c 94900 "$HERE/src/master.hpp" > $D/corpus/c.txt   # (24 chunks of 12K: whole groups of 4, so that no chunk keeps just two plain copies, which two killed nodes could take together)
 jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 status() { curl -s -m 5 http://$API/status; }
 for i in 1 2 3 4 5 6; do $T node --dir $D/n$i --disk 1G --ram 256M --threads 2 $( [ $i = 1 ] && echo "--new --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --replication 2" ) > $D/n$i.log 2>&1 & NP[$i]=$!; [ $i = 1 ] && sleep 5; done
