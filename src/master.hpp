@@ -945,7 +945,7 @@ class Master {
   static bool cooling_wanted(double stored_bytes, double quota_bytes, double above) { return quota_bytes > 0 && stored_bytes / quota_bytes > above; }
   static bool cool_shape(int nalive, int& k, int& m) { if (nalive >= 14) { k = 10; m = 4; return true; } if (nalive >= 8) { k = 6; m = 2; return true; } if (nalive >= 6) { k = 4; m = 2; return true; } k = m = 0; return false; }
   void auto_cool_tick() {
-    if (!cool_ || cooling_.load()) return; const double t = now(); if (t - cool_t_ < 60) return; cool_t_ = t;
+    if (!cool_ || cooling_.load()) return; const double t = now(); static const double every = [] { const char* e = getenv("SYNCZERO_COOL_EVERY_S"); return e ? std::max(1.0, atof(e)) : 60.0; }(); if (t - cool_t_ < every) return; cool_t_ = t;   // (a minute; tests make it shorter)
     int k = 0, m = 0;
     { std::lock_guard<std::mutex> lk(mu_); if (training_ || maintenance_ || !quorum_ || data_.empty()) return;
       int nalive = 0; double stored = 0, quota = 0; bool always = false; for (auto& [x, n] : nodes) if (alive(n)) { nalive++; quota += (double)n.quota; always = always || n.always_on; for (auto& [dn, sz] : n.data) stored += (double)sz; }
