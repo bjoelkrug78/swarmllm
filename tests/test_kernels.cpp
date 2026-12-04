@@ -70,45 +70,45 @@ int main() {
     printf("gemm: %d shape/transpose/accumulate combinations (A^T, B^T, tails, K > 2048) identical to GEMM on explicitly transposed operands, and the portable kernel gives the same bits\n", cases);
   }
   // ---- attention backward
-  struct AC { int T, H, hd; };
-  for (AC ac : {AC{96, 4, 16}, AC{128, 8, 32}, AC{70, 2, 64}, AC{33, 3, 48}, AC{50, 2, 96}, AC{20, 2, 128}, AC{40, 2, 12}}) {
-    const int T = ac.T, H = ac.H, hd = ac.hd, d = H * hd; const float sc = 1.f / std::sqrt((float)hd);
+  struct AC { int T, H, hd, KH; };   // KH: key/value heads (grouped-query attention); 0: one per query head
+  for (AC ac : {AC{96, 4, 16, 0}, AC{128, 8, 32, 0}, AC{70, 2, 64, 0}, AC{33, 3, 48, 0}, AC{50, 2, 96, 0}, AC{20, 2, 128, 0}, AC{40, 2, 12, 0},
+                AC{96, 4, 16, 2}, AC{128, 8, 32, 2}, AC{70, 4, 64, 1}, AC{33, 6, 48, 3}, AC{50, 4, 96, 2}, AC{40, 4, 12, 2}, AC{30, 4, 16, 1}}) {
+    const int T = ac.T, H = ac.H, hd = ac.hd, d = H * hd, KH = ac.KH > 0 ? ac.KH : H, G = H / KH, kvd = KH * hd, rs = d + 2 * kvd; const float sc = 1.f / std::sqrt((float)hd);
     std::normal_distribution<float> N(0.f, 1.f);
-    std::vector<float> qkv((size_t)T * 3 * d), dO((size_t)T * d), pr((size_t)H * T * T, 0.f), o((size_t)T * d, 0.f);
+    std::vector<float> qkv((size_t)T * rs), dO((size_t)T * d), pr((size_t)H * T * T, 0.f), o((size_t)T * d, 0.f);
     for (auto& v : qkv) v = N(g);
     for (auto& v : dO) v = N(g);
     for (int h = 0; h < H; h++) for (int t = 0; t < T; t++)
-      attend_row(&qkv[(size_t)t * 3 * d + h * hd], &qkv[d + h * hd], 3 * (size_t)d, &qkv[2 * d + h * hd], 3 * (size_t)d, t, hd, sc, &pr[((size_t)h * T + t) * T], &o[(size_t)t * d + h * hd]);
+      attend_row(&qkv[(size_t)t * rs + h * hd], &qkv[d + (h / G) * hd], rs, &qkv[d + kvd + (h / G) * hd], rs, t, hd, sc, &pr[((size_t)h * T + t) * T], &o[(size_t)t * d + h * hd]);
     // double-precision reference
-    std::vector<double> rq((size_t)T * d, 0), rk((size_t)T * d, 0), rv((size_t)T * d, 0);
+    std::vector<double> rq((size_t)T * d, 0), rk((size_t)T * kvd, 0), rv((size_t)T * kvd, 0);
     for (int h = 0; h < H; h++) for (int t = 0; t < T; t++) {
       const float* p = &pr[((size_t)h * T + t) * T]; std::vector<double> dp(t + 1); double sdp = 0;
-      for (int u = 0; u <= t; u++) { double s = 0; for (int j = 0; j < hd; j++) s += (double)dO[(size_t)t * d + h * hd + j] * qkv[(size_t)u * 3 * d + 2 * d + h * hd + j]; dp[u] = s; sdp += p[u] * s; }
+      for (int u = 0; u <= t; u++) { double s = 0; for (int j = 0; j < hd; j++) s += (double)dO[(size_t)t * d + h * hd + j] * qkv[(size_t)u * rs + d + kvd + (h / G) * hd + j]; dp[u] = s; sdp += p[u] * s; }
       for (int u = 0; u <= t; u++) {
         double ds = p[u] * (dp[u] - sdp) * sc;
         for (int j = 0; j < hd; j++) {
-          rq[(size_t)t * d + h * hd + j] += ds * qkv[(size_t)u * 3 * d + d + h * hd + j];
-          rk[(size_t)u * d + h * hd + j] += ds * qkv[(size_t)t * 3 * d + h * hd + j];
-          rv[(size_t)u * d + h * hd + j] += (double)p[u] * dO[(size_t)t * d + h * hd + j];
+          rq[(size_t)t * d + h * hd + j] += ds * qkv[(size_t)u * rs + d + (h / G) * hd + j];
+          rk[(size_t)u * kvd + (h / G) * hd + j] += ds * qkv[(size_t)t * rs + h * hd + j];
+          rv[(size_t)u * kvd + (h / G) * hd + j] += (double)p[u] * dO[(size_t)t * d + h * hd + j];
         }
       }
     }
     auto run = [&](bool generic, bool inline_) {
-      std::vector<float> dS((size_t)H * T * T), out((size_t)T * 3 * d, 12345.f);   // output must be fully overwritten
-      att::Args A{qkv.data(), pr.data(), dO.data(), dS.data(), out.data(), T, H, d, hd, sc};
+      std::vector<float> dS((size_t)H * T * T), out((size_t)T * rs, 12345.f);   // output must be fully overwritten
+      att::Args A{qkv.data(), pr.data(), dO.data(), dS.data(), out.data(), T, H, d, hd, sc, ac.KH};
       if (inline_) { SerialScope s; att::backward(A, generic); } else att::backward(A, generic);
       return out;
     };
     auto fast = run(false, false), fast_inl = run(false, true), gen = run(true, false);
     for (int pass = 0; pass < 2; pass++) {
       const auto& out = pass ? gen : fast; double worst = 0, scale = 1e-9;
-      for (size_t i = 0; i < rq.size(); i++) scale = std::max({scale, std::fabs(rq[i]), std::fabs(rk[i]), std::fabs(rv[i])});
-      for (int t = 0; t < T; t++) for (int j = 0; j < d; j++) {
-        worst = std::max(worst, std::fabs(out[(size_t)t * 3 * d + j] - rq[(size_t)t * d + j]));
-        worst = std::max(worst, std::fabs(out[(size_t)t * 3 * d + d + j] - rk[(size_t)t * d + j]));
-        worst = std::max(worst, std::fabs(out[(size_t)t * 3 * d + 2 * d + j] - rv[(size_t)t * d + j]));
+      for (size_t i = 0; i < rq.size(); i++) scale = std::max(scale, std::fabs(rq[i])); for (size_t i = 0; i < rk.size(); i++) scale = std::max({scale, std::fabs(rk[i]), std::fabs(rv[i])});
+      for (int t = 0; t < T; t++) {
+        for (int j = 0; j < d; j++) worst = std::max(worst, std::fabs(out[(size_t)t * rs + j] - rq[(size_t)t * d + j]));
+        for (int j = 0; j < kvd; j++) { worst = std::max(worst, std::fabs(out[(size_t)t * rs + d + j] - rk[(size_t)t * kvd + j])); worst = std::max(worst, std::fabs(out[(size_t)t * rs + d + kvd + j] - rv[(size_t)t * kvd + j])); }
       }
-      CHECK(worst < 2e-5 * scale + 1e-6, "attention backward (%s) T=%d H=%d hd=%d: error %.3g (scale %.3g)", pass ? "portable" : "fast", T, H, hd, worst, scale);
+      CHECK(worst < 2e-5 * scale + 1e-6, "attention backward (%s) T=%d H=%d KH=%d hd=%d: error %.3g (scale %.3g)", pass ? "portable" : "fast", T, H, KH, hd, worst, scale);
     }
     CHECK(same_bits(fast, fast_inl), "attention backward T=%d H=%d hd=%d: pool != inline", T, H, hd);
     CHECK(same_bits(fast, gen), "attention backward T=%d H=%d hd=%d: the vector kernels and the portable kernels differ in the last bits", T, H, hd);

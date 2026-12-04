@@ -18,46 +18,53 @@
 namespace swarm {
 namespace att {
 
+// Grouped-query attention (kvh < H key/value heads, each shared by G = H / kvh query heads): a packed row is [q: d | k: kvd | v: kvd] with kvd = kvh * hd, stride rs = d + 2 kvd. kvh = 0 (or = H):
+// ordinary multi-head attention, rs = 3d - the same bits as before. Phase B runs per KEY head and sums over the group's query heads in ascending order (then over positions): ONE fixed order.
 struct Args {                 // see the file comment for the layouts
   const float* qkv; const float* pr; const float* dO; float* dS; float* dqkv;
-  int T, H, d, hd; float sc;
+  int T, H, d, hd; float sc; int kvh = 0;
   size_t pr_row(int h, int t) const { return ((size_t)h * T + t) * T; }
+  int kv() const { return kvh > 0 ? kvh : H; }
+  int G() const { return H / kv(); }
+  size_t kvd() const { return (size_t)kv() * hd; }
+  size_t rs() const { return (size_t)d + 2 * kvd(); }
 };
 
 // ---- portable kernels (any head size) ----
 inline void rowA_generic(const Args& a, int h, int t) {
   const float* prt = a.pr + a.pr_row(h, t); float* ds = a.dS + a.pr_row(h, t);
   const float* dot = a.dO + (size_t)t * a.d + h * a.hd;
-  float sdp = 0;
+  const size_t rs = a.rs(), g = (size_t)(h / a.G()) * a.hd; float sdp = 0;
   for (int u = 0; u <= t; u++) {
-    const float* v = a.qkv + (size_t)u * 3 * a.d + 2 * a.d + h * a.hd;
+    const float* v = a.qkv + (size_t)u * rs + a.d + a.kvd() + g;
     const float s = fm::dot16(dot, v, a.hd);
     ds[u] = s; sdp += prt[u] * s;
   }
-  float* dq = a.dqkv + (size_t)t * 3 * a.d + h * a.hd;
+  float* dq = a.dqkv + (size_t)t * rs + h * a.hd;
   for (int j = 0; j < a.hd; j++) dq[j] = 0.f;
   for (int u = 0; u <= t; u++) {
     ds[u] = prt[u] * (ds[u] - sdp) * a.sc;
-    const float* k = a.qkv + (size_t)u * 3 * a.d + a.d + h * a.hd;
+    const float* k = a.qkv + (size_t)u * rs + a.d + g;
     for (int j = 0; j < a.hd; j++) dq[j] = fm::fma(ds[u], k[j], dq[j]);
   }
 }
-inline void rowB_generic(const Args& a, int h, int u) {
-  float* dv = a.dqkv + (size_t)u * 3 * a.d + 2 * a.d + h * a.hd; float* dk = a.dqkv + (size_t)u * 3 * a.d + a.d + h * a.hd;
+inline void rowB_generic(const Args& a, int g, int u) {   // g: the KEY head
+  const size_t rs = a.rs(); float* dv = a.dqkv + (size_t)u * rs + a.d + a.kvd() + (size_t)g * a.hd; float* dk = a.dqkv + (size_t)u * rs + a.d + (size_t)g * a.hd;
   for (int j = 0; j < a.hd; j++) { dv[j] = 0.f; dk[j] = 0.f; }
-  for (int t = u; t < a.T; t++) {
-    const float p = a.pr[a.pr_row(h, t) + u], s = a.dS[a.pr_row(h, t) + u];
-    const float* o = a.dO + (size_t)t * a.d + h * a.hd; const float* q = a.qkv + (size_t)t * 3 * a.d + h * a.hd;
-    for (int j = 0; j < a.hd; j++) { dv[j] = fm::fma(p, o[j], dv[j]); dk[j] = fm::fma(s, q[j], dk[j]); }
-  }
+  for (int h = g * a.G(); h < (g + 1) * a.G(); h++)
+    for (int t = u; t < a.T; t++) {
+      const float p = a.pr[a.pr_row(h, t) + u], s = a.dS[a.pr_row(h, t) + u];
+      const float* o = a.dO + (size_t)t * a.d + h * a.hd; const float* q = a.qkv + (size_t)t * rs + h * a.hd;
+      for (int j = 0; j < a.hd; j++) { dv[j] = fm::fma(p, o[j], dv[j]); dk[j] = fm::fma(s, q[j], dk[j]); }
+    }
 }
 
 #ifdef SWARM_ATT_AVX512
 template <int NV> inline void rowA_avx(const Args& a, int h, int t) {   // NV = head size / 16
   const float* prt = a.pr + a.pr_row(h, t); float* ds = a.dS + a.pr_row(h, t);
   const float* dot = a.dO + (size_t)t * a.d + h * a.hd;
-  const size_t rs = 3 * (size_t)a.d;
-  const float* V0 = a.qkv + 2 * (size_t)a.d + h * a.hd; const float* K0 = a.qkv + a.d + h * a.hd;
+  const size_t rs = a.rs(), g = (size_t)(h / a.G()) * a.hd;
+  const float* V0 = a.qkv + a.d + a.kvd() + g; const float* K0 = a.qkv + a.d + g;
   __m512 o[NV]; for (int v = 0; v < NV; v++) o[v] = _mm512_loadu_ps(dot + 16 * v);
   float sdp = 0;
   for (int u = 0; u <= t; u++) {
@@ -76,17 +83,18 @@ template <int NV> inline void rowA_avx(const Args& a, int h, int t) {   // NV = 
   float* dq = a.dqkv + (size_t)t * rs + h * a.hd;
   for (int v = 0; v < NV; v++) _mm512_storeu_ps(dq + 16 * v, q[v]);
 }
-template <int NV> inline void rowB_avx(const Args& a, int h, int u) {
-  const size_t rs = 3 * (size_t)a.d;
+template <int NV> inline void rowB_avx(const Args& a, int g, int u) {   // g: the KEY head
+  const size_t rs = a.rs();
   __m512 dv[NV], dk[NV]; for (int v = 0; v < NV; v++) { dv[v] = _mm512_setzero_ps(); dk[v] = _mm512_setzero_ps(); }
   const float* pc = a.pr + u; const float* sc_ = a.dS + u;     // column u of the probability / score-gradient matrices
-  for (int t = u; t < a.T; t++) {
-    const size_t r = a.pr_row(h, t);
-    __m512 pb = _mm512_set1_ps(pc[r]), sb = _mm512_set1_ps(sc_[r]);
-    const float* ot = a.dO + (size_t)t * a.d + h * a.hd; const float* qt = a.qkv + (size_t)t * rs + h * a.hd;
-    for (int v = 0; v < NV; v++) { dv[v] = _mm512_fmadd_ps(pb, _mm512_loadu_ps(ot + 16 * v), dv[v]); dk[v] = _mm512_fmadd_ps(sb, _mm512_loadu_ps(qt + 16 * v), dk[v]); }
-  }
-  float* dvp = a.dqkv + (size_t)u * rs + 2 * a.d + h * a.hd; float* dkp = a.dqkv + (size_t)u * rs + a.d + h * a.hd;
+  for (int h = g * a.G(); h < (g + 1) * a.G(); h++)
+    for (int t = u; t < a.T; t++) {
+      const size_t r = a.pr_row(h, t);
+      __m512 pb = _mm512_set1_ps(pc[r]), sb = _mm512_set1_ps(sc_[r]);
+      const float* ot = a.dO + (size_t)t * a.d + h * a.hd; const float* qt = a.qkv + (size_t)t * rs + h * a.hd;
+      for (int v = 0; v < NV; v++) { dv[v] = _mm512_fmadd_ps(pb, _mm512_loadu_ps(ot + 16 * v), dv[v]); dk[v] = _mm512_fmadd_ps(sb, _mm512_loadu_ps(qt + 16 * v), dk[v]); }
+    }
+  float* dvp = a.dqkv + (size_t)u * rs + a.d + a.kvd() + (size_t)g * a.hd; float* dkp = a.dqkv + (size_t)u * rs + a.d + (size_t)g * a.hd;
   for (int v = 0; v < NV; v++) { _mm512_storeu_ps(dvp + 16 * v, dv[v]); _mm512_storeu_ps(dkp + 16 * v, dk[v]); }
 }
 #endif
@@ -111,8 +119,9 @@ inline bool pick(int hd, RowFn& A, RowFn& B) {      // choose the kernels for th
 // Gradients of the attention of one layer. `force_generic` is for tests (compare the fast kernels against the portable ones).
 inline void backward(const Args& a, bool force_generic = false) {
   RowFn A, B; bool fast = pick(a.hd, A, B); if (force_generic) { A = rowA_generic; B = rowB_generic; fast = false; } (void)fast;
-  const int RB = 8; const long nrb = (a.T + RB - 1) / RB, tasks = (long)a.H * nrb;
+  const int RB = 8; const long nrb = (a.T + RB - 1) / RB;
   auto run = [&](bool phaseA) {
+    const long tasks = (long)(phaseA ? a.H : a.kv()) * nrb;   // A: per query head; B: per key head
     auto task = [&](long i) {            // heaviest row blocks first: A costs ~t per row, B costs ~(T-t)
       const int h = (int)(i / nrb); long b = i % nrb; if (phaseA) b = nrb - 1 - b;
       const int r0 = (int)b * RB, r1 = std::min(a.T, r0 + RB);

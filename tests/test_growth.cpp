@@ -15,7 +15,7 @@ struct Net {
 };
 
 int main(int argc, char** argv) {
-  Config oc; if (argc > 1 && !strcmp(argv[1], "llama")) { oc.arch = 1; puts("arch 1 (rotary positions, SwiGLU)"); }
+  Config oc; if (argc > 1 && !strcmp(argv[1], "llama")) { oc.arch = 1; puts("arch 1 (rotary positions, SwiGLU)"); if (argc > 2 && !strcmp(argv[2], "gqa")) { oc.kvh = 2; puts("grouped-query attention: 4 query heads, 2 key/value heads"); } }
   oc.vocab = 16; oc.d = 32; oc.layers = 3; oc.heads = 4; oc.ctx = 16; oc.ff = 64;
   TensorMap ow; for (auto& s : model_specs(oc)) ow[s.name].assign(spec_numel(s), 0.f);
   { Model tmp(oc, [&](const std::string& n) { return ow.at(n).data(); }); tmp.init_random(7, 0.3f);

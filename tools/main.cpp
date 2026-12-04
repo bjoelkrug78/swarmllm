@@ -33,6 +33,16 @@ static int arch_opt() {   // --arch classic|llama (0|1): the block architecture 
   fprintf(stderr, "--arch: classic (learned positions, GELU) or llama (rotary positions, SwiGLU), not '%s'\n", a.c_str()); exit(2);
 }
 static double optd(const char* k, double def) { return atof(opt(k, std::to_string(def).c_str()).c_str()); }
+static void apply_arch(Config& c) {   // --arch and --kv-heads of a new swarm (they cannot be changed afterwards)
+  c.arch = arch_opt(); const int kv = (int)optd("--kv-heads", 0);
+  if (c.heads <= 0 || c.d % c.heads) { fprintf(stderr, "--d %d is not a multiple of --heads %d\n", c.d, c.heads); exit(2); }
+  if (c.llama() && (c.d / c.heads) % 2) { fprintf(stderr, "--arch llama needs an even head size (d / heads = %d): rotary positions rotate pairs\n", c.d / c.heads); exit(2); }
+  if (kv > 0) {
+    if (!c.llama()) { fprintf(stderr, "--kv-heads (grouped-query attention) needs --arch llama\n"); exit(2); }
+    if (kv > c.heads || c.heads % kv) { fprintf(stderr, "--kv-heads %d must divide --heads %d (each key/value head serves heads / kv-heads query heads)\n", kv, c.heads); exit(2); }
+    c.kvh = kv == c.heads ? 0 : kv;
+  }
+}
 static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
 static std::string resolve_http(const std::string& given);   // (below: the leader's API address, from any node's, or found on the network)
 
@@ -132,7 +142,7 @@ static int cmd_backup() {
   const std::string http = resolve_http(opt("--master", ""));
   std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config"); if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
-  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0);
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0); c.kvh = (int)cj.get("kv_heads").num(0); if (c.kvh == c.heads) c.kvh = 0;
   if (st.get("health").s == "red") throw std::runtime_error("the model is not complete (health RED): wake the swarm first - start more nodes");
   backup::Header h; h.id = net::random_id().substr(0, 16); h.swarm_id = st.get("master").get("swarm_id").s; h.created = (long)time(nullptr); h.replication = (int)st.get("replication").num(2); h.weights_only = weights_only; h.corpus = corpus;
   h.config = std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + ffs(c);
@@ -407,7 +417,7 @@ static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0f
 static int cmd_pull(const std::string& local_dir, const std::string& master_http) {
   Json st = Json::parse(http_call(master_http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
-  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0);
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0); c.kvh = (int)cj.get("kv_heads").num(0); if (c.kvh == c.heads) c.kvh = 0;
   if (!std::filesystem::exists(local_dir + "/cluster.txt")) Cluster::create(local_dir, c, 1);
   if (!st.get("master").get("tokenizer").is_null()) { const std::string txt = http_call(master_http, "GET", "/tokenizer"); std::ofstream(tokenizer_file(local_dir), std::ios::binary) << txt; }   // a model that reads tokens comes with its tokenizer
   Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver());
@@ -913,7 +923,7 @@ int main(int argc, char** argv) {
     if (A[0] == "probe") return cmd_probe();
     if (A[0] == "chat") return cmd_chat();
     if (A[0] == "cluster-init") {
-      Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); c.arch = arch_opt();
+      Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); apply_arch(c);
       std::string owner_pk; std::filesystem::create_directories(opt("--dir", ""));
       if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", opt("--dir", "") + "/owner.key"));
       const std::string tokt = tokenizer_option(c);
@@ -1046,7 +1056,7 @@ int main(int argc, char** argv) {
           if (is_new) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create the swarm.)
             static std::mt19937 rng{std::random_device{}()}; std::this_thread::sleep_for(std::chrono::milliseconds(std::uniform_int_distribution<int>(0, 2000)(rng)));
             if (!beacon::discover(2.5, false).empty()) continue;   // somebody else created it meanwhile: the loop above now tells this node so
-            Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); c.arch = arch_opt();
+            Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); apply_arch(c);
             const int R = (int)optd("--replication", 2);
             std::string owner_pk; std::filesystem::create_directories(wo.dir);
             if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", wo.dir + "/owner.key"));
@@ -1153,7 +1163,7 @@ int main(int argc, char** argv) {
   try {
     if (cmd == "init") {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4);
-      c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); c.arch = arch_opt();
+      c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); apply_arch(c);
       std::unique_ptr<bpe::Tokenizer> tk; const std::string tkf = opt("--tokenizer", "");   // a model with a tokenizer has its vocabulary: the tokenizer's symbols
       if (!tkf.empty()) { tk = load_tokenizer(tkf, true); c.vocab = tk->vocab(); }
       int nodes = (int)optd("--nodes", 1);

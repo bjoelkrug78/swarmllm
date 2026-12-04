@@ -27,12 +27,18 @@ namespace swarm {
 // so that every place that sends or stores a config carries it without a new field, and a program that does not know arch 1 cannot mistake such a swarm for one of its own (docs/DESIGN.md, "Llama-style blocks").
 struct Config {
   int vocab = 256, d = 64, layers = 4, heads = 4, ctx = 64, ff = 256, arch = 0;
+  int kvh = 0;   // arch 1: the number of key/value heads (grouped-query attention: each serves heads / kvh query heads); 0 = one per query head (ordinary multi-head attention)
   bool llama() const { return arch == 1; }
+  int kv_heads() const { return kvh > 0 ? kvh : heads; }
+  int hd() const { return d / heads; }
+  int kvd() const { return kv_heads() * hd(); }      // width of the keys (and of the values) of a position
+  int qkv_w() const { return d + 2 * kvd(); }        // width of a packed row [q | k | v]
 };
-inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) : ""); }
+inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : ""); }
 struct FfTok { Config& c; };   // `is >> FfTok{cfg}` reads what ffs() wrote
 inline std::istream& operator>>(std::istream& is, FfTok t) {
-  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2); return is;
+  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
+  const size_t k = w.find('k', p == std::string::npos ? 0 : p); if (k != std::string::npos) t.c.kvh = atoi(w.c_str() + k + 1); return is;
 }
 
 inline std::string lname(int l, const char* s) { return "l" + std::to_string(l) + "." + s; }
@@ -44,7 +50,7 @@ inline std::vector<TensorSpec> model_specs(const Config& c) {
   if (!c.llama()) s.push_back({"pos_emb", {u(c.ctx), u(c.d)}});   // (arch 1: positions are rotations inside attention, nothing is stored)
   for (int l = 0; l < c.layers; l++) {
     s.push_back({lname(l, "norm1"), {u(c.d)}});
-    s.push_back({lname(l, "wqkv"), {u(c.d), u(3 * c.d)}});
+    s.push_back({lname(l, "wqkv"), {u(c.d), u(c.qkv_w())}});
     s.push_back({lname(l, "wo"), {u(c.d), u(c.d)}});
     s.push_back({lname(l, "norm2"), {u(c.d)}});
     s.push_back({lname(l, "w1"), {u(c.d), u(c.ff)}});   // arch 1: the gate
@@ -112,9 +118,9 @@ inline const RopeTable& rope_table(int hd, int n) {   // a table for at least n 
   return *t;
 }
 // Rotates q and k (the first 2d floats) of one packed qkv row [q | k | v] (v is not touched) at position pos; inverse = the transposed rotation (backward).
-inline void rope_row(float* row, int H, int hd, int d, const RopeTable& t, int pos, bool inverse) {
+inline void rope_row(float* row, int H, int KH, int hd, int d, const RopeTable& t, int pos, bool inverse) {   // H query heads at 0, KH key heads at d
   const int half = hd / 2; const float* cs = &t.cs[(size_t)pos * half]; const float* sn = &t.sn[(size_t)pos * half];
-  for (int part = 0; part < 2; part++) for (int h = 0; h < H; h++) {
+  for (int part = 0; part < 2; part++) for (int h = 0; h < (part ? KH : H); h++) {
     float* x = row + (size_t)part * d + h * hd;
     for (int j = 0; j < half; j++) { const float c = cs[j], s = inverse ? -sn[j] : sn[j], a = x[j], b = x[j + half]; const float p1 = a * c, p2 = b * s, p3 = b * c, p4 = a * s; x[j] = p1 - p2; x[j + half] = p3 + p4; }
   }
@@ -148,22 +154,22 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
 // local model AND by workers running a layer shard. noinline: keeps one copy of the float
 // reductions so every caller (any process) computes bit-identical results.
 [[gnu::noinline]] inline void layer_forward(const Config& c, const LayerW& w, float* x, int T, LayerAct& a) {
-  const int d = c.d, H = c.heads, hd = d / H, ff = c.ff;
+  const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, KH = c.kv_heads(), G = H / KH, kvd = c.kvd(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   // Per-thread scratch (fresh big allocations page-fault). NEVER name a thread_local inside a lambda the pool runs: other threads would see THEIR copy. Use the pointer.
   prof::Lap lap; thread_local std::vector<float> tmp_buf; tmp_buf.resize((size_t)T * d); float* const tmp = tmp_buf.data();
-  a.xin.assign(x, x + (size_t)T * d); a.xn1.resize((size_t)T * d); a.r1.resize(T); a.qkv.resize((size_t)T * 3 * d);
+  a.xin.assign(x, x + (size_t)T * d); a.xn1.resize((size_t)T * d); a.r1.resize(T); a.qkv.resize((size_t)T * qs);
   a.pr.resize((size_t)H * T * T); a.o.assign((size_t)T * d, 0.f);   // pr: only u <= t of each row is ever written or read
   lap("f.alloc+copy");
   rms_fwd(x, w.norm1, a.xn1.data(), a.r1.data(), T, d); lap("f.rms");
-  sgemm(a.xn1.data(), w.wqkv, a.qkv.data(), T, 3 * d, d); lap("f.gemm qkv");
-  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* q = a.qkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(q + t * 3 * d, H, hd, d, rt, (int)t, false); }); lap("f.rope"); }
+  sgemm(a.xn1.data(), w.wqkv, a.qkv.data(), T, qs, d); lap("f.gemm qkv");
+  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* q = a.qkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(q + t * qs, H, KH, hd, d, rt, (int)t, false); }); lap("f.rope"); }
   // tasks = (head, block of 16 query rows), latest rows first (they cost the most); rows are independent, so the bits do not depend on the split
   const int RB = 16; const long nrb = (T + RB - 1) / RB;
   auto rows = [&](long i) {
     const int h = (int)(i / nrb), r0 = (int)(nrb - 1 - i % nrb) * RB, r1 = std::min(T, r0 + RB);
     for (int t = r0; t < r1; t++)
-      attend_row(&a.qkv[(size_t)t * 3 * d + h * hd], &a.qkv[d + h * hd], 3 * (size_t)d, &a.qkv[2 * d + h * hd], 3 * (size_t)d, t, hd, sc,
+      attend_row(&a.qkv[(size_t)t * qs + h * hd], &a.qkv[d + (h / G) * hd], qs, &a.qkv[d + kvd + (h / G) * hd], qs, t, hd, sc,
                  &a.pr[((size_t)h * T + t) * T], &a.o[(size_t)t * d + h * hd]);
   };
   if ((double)H * T * T * hd >= 5e5) pool().parallel_for(H * nrb, rows); else for (long i = 0; i < H * nrb; i++) rows(i);
@@ -198,24 +204,24 @@ struct SeqRef { int n, pos; KVLayer* kv; };
 // KV cache. Row-wise arithmetic is unchanged, so results are bit-identical to running sequences one by one.
 // Prefill = pos 0, n = prompt; decode = n = 1. Rows of all sequences are stored back to back in x.
 [[gnu::noinline]] inline void layer_forward_kv_multi(const Config& c, const LayerW& w, float* x, const std::vector<SeqRef>& seqs) {
-  const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, S = (int)seqs.size();
+  const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, S = (int)seqs.size(), KH = c.kv_heads(), G = H / KH, kvd = c.kvd(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   std::vector<int> row0(S + 1, 0); for (int i = 0; i < S; i++) row0[i + 1] = row0[i] + seqs[i].n;
   const int R = row0[S];
-  for (auto& sq : seqs) if (sq.kv->k.size() < (size_t)c.ctx * d) { sq.kv->k.resize((size_t)c.ctx * d); sq.kv->v.resize((size_t)c.ctx * d); }
-  std::vector<float> xn1((size_t)R * d), r1(R), qkv((size_t)R * 3 * d), o((size_t)R * d, 0.f), tmp((size_t)R * d), x1((size_t)R * d), xn2((size_t)R * d), r2(R), h1((size_t)R * ff);
+  for (auto& sq : seqs) if (sq.kv->k.size() < (size_t)c.ctx * kvd) { sq.kv->k.resize((size_t)c.ctx * kvd); sq.kv->v.resize((size_t)c.ctx * kvd); }
+  std::vector<float> xn1((size_t)R * d), r1(R), qkv((size_t)R * qs), o((size_t)R * d, 0.f), tmp((size_t)R * d), x1((size_t)R * d), xn2((size_t)R * d), r2(R), h1((size_t)R * ff);
   rms_fwd(x, w.norm1, xn1.data(), r1.data(), R, d);
-  sgemm(xn1.data(), w.wqkv, qkv.data(), R, 3 * d, d);
-  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); for (int i = 0; i < S; i++) for (int t = 0; t < seqs[i].n; t++) rope_row(&qkv[(size_t)(row0[i] + t) * 3 * d], H, hd, d, rt, seqs[i].pos + t, false); }
+  sgemm(xn1.data(), w.wqkv, qkv.data(), R, qs, d);
+  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); for (int i = 0; i < S; i++) for (int t = 0; t < seqs[i].n; t++) rope_row(&qkv[(size_t)(row0[i] + t) * qs], H, KH, hd, d, rt, seqs[i].pos + t, false); }
   for (int i = 0; i < S; i++)
     for (int t = 0; t < seqs[i].n; t++) {
-      memcpy(&seqs[i].kv->k[(size_t)(seqs[i].pos + t) * d], &qkv[(size_t)(row0[i] + t) * 3 * d + d], d * sizeof(float));
-      memcpy(&seqs[i].kv->v[(size_t)(seqs[i].pos + t) * d], &qkv[(size_t)(row0[i] + t) * 3 * d + 2 * d], d * sizeof(float));
+      memcpy(&seqs[i].kv->k[(size_t)(seqs[i].pos + t) * kvd], &qkv[(size_t)(row0[i] + t) * qs + d], kvd * sizeof(float));
+      memcpy(&seqs[i].kv->v[(size_t)(seqs[i].pos + t) * kvd], &qkv[(size_t)(row0[i] + t) * qs + d + kvd], kvd * sizeof(float));
     }
   auto task = [&](long id) {
     const int i = (int)(id / H), h = (int)(id % H); const SeqRef& sq = seqs[i];
     std::vector<float> pr(sq.pos + sq.n);
-    for (int t = 0; t < sq.n; t++) attend_row(&qkv[(size_t)(row0[i] + t) * 3 * d + h * hd], &sq.kv->k[h * hd], d, &sq.kv->v[h * hd], d, sq.pos + t, hd, sc, pr.data(), &o[(size_t)(row0[i] + t) * d + h * hd]);
+    for (int t = 0; t < sq.n; t++) attend_row(&qkv[(size_t)(row0[i] + t) * qs + h * hd], &sq.kv->k[(h / G) * hd], kvd, &sq.kv->v[(h / G) * hd], kvd, sq.pos + t, hd, sc, pr.data(), &o[(size_t)(row0[i] + t) * d + h * hd]);
   };
   double work = 0; for (auto& sq : seqs) work += (double)H * sq.n * (sq.pos + sq.n) * hd;
   if (work >= 5e5) pool().parallel_for((long)S * H, task); else for (long id = 0; id < (long)S * H; id++) task(id);
@@ -275,12 +281,12 @@ template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return
 // gradient wrt the block's OUTPUT on entry and wrt its INPUT on return. Parameter gradients are ACCUMULATED into g.
 // Used by single-process training and by workers - one copy of the code, so both produce the same bits.
 [[gnu::noinline]] inline void layer_backward(const Config& c, const LayerW& w, const LayerG& g, const LayerAct& a, float* dx, int T) {
-  const int d = c.d, H = c.heads, hd = d / H, ff = c.ff;
+  const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, KH = c.kv_heads(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   // Scratch is kept per thread between calls: fresh multi-MB allocations page-fault on first touch, and those faults serialise the pool.
   thread_local std::vector<float> da, dxn2, dO, dqkv, dxn1, dx1, dS, dh3;
   prof::Lap lap;
-  da.resize((size_t)T * ff); dxn2.resize((size_t)T * d); dO.resize((size_t)T * d); dqkv.resize((size_t)T * 3 * d); dxn1.resize((size_t)T * d);
+  da.resize((size_t)T * ff); dxn2.resize((size_t)T * d); dO.resize((size_t)T * d); dqkv.resize((size_t)T * qs); dxn1.resize((size_t)T * d);
   dS.resize((size_t)H * T * T); dx1.assign(dx, dx + (size_t)T * d);
   lap("b.alloc");
   mm_tn(a.a.data(), dx, g.w2, ff, d, T, true); lap("b.dW2");
@@ -298,10 +304,10 @@ template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return
   rms_bwd(a.x1.data(), w.norm2, a.r2.data(), dxn2.data(), dx1.data(), g.norm2, T, d); lap("b.rms");
   mm_tn(a.o.data(), dx1.data(), g.wo, d, d, T, true); lap("b.dWo");
   mm_nt(dx1.data(), w.wo, dO.data(), T, d, d); lap("b.dO");
-  att::backward(att::Args{a.qkv.data(), a.pr.data(), dO.data(), dS.data(), dqkv.data(), T, H, d, hd, sc}); lap("b.attention");
-  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* dq = dqkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(dq + t * 3 * d, H, hd, d, rt, (int)t, true); }); lap("b.rope"); }
-  mm_tn(a.xn1.data(), dqkv.data(), g.wqkv, d, 3 * d, T, true); lap("b.dWqkv");
-  mm_nt(dqkv.data(), w.wqkv, dxn1.data(), T, d, 3 * d); lap("b.dXn1");
+  att::backward(att::Args{a.qkv.data(), a.pr.data(), dO.data(), dS.data(), dqkv.data(), T, H, d, hd, sc, KH}); lap("b.attention");
+  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* dq = dqkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(dq + t * qs, H, KH, hd, d, rt, (int)t, true); }); lap("b.rope"); }
+  mm_tn(a.xn1.data(), dqkv.data(), g.wqkv, d, qs, T, true); lap("b.dWqkv");
+  mm_nt(dqkv.data(), w.wqkv, dxn1.data(), T, d, qs); lap("b.dXn1");
   rms_bwd(a.xin.data(), w.norm1, a.r1.data(), dxn1.data(), dx1.data(), g.norm1, T, d); lap("b.rms");
   memcpy(dx, dx1.data(), (size_t)T * d * sizeof(float)); lap("b.copy");
   if ((size_t)T * ff * sizeof(float) > (64u << 20)) for (auto* v : {&da, &dxn2, &dO, &dqkv, &dxn1, &dx1, &dS, &dh3}) std::vector<float>().swap(*v);   // giant layers: do not hold on to it

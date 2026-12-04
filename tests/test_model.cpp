@@ -6,7 +6,7 @@
 #include "server.hpp"
 
 int main(int argc, char** argv) {
-  swarm::Config c; if (argc > 1 && std::string(argv[1]) == "llama") { c.arch = 1; puts("arch 1 (rotary positions, SwiGLU)"); }
+  swarm::Config c; if (argc > 1 && std::string(argv[1]) == "llama") { c.arch = 1; puts("arch 1 (rotary positions, SwiGLU)"); if (argc > 2 && std::string(argv[2]) == "gqa") { c.kvh = 1; puts("grouped-query attention: 2 query heads share 1 key/value head"); } }
   c.vocab = 16; c.d = 8; c.layers = 2; c.heads = 2; c.ctx = 8; c.ff = 16;
   std::map<std::string, std::vector<float>> store;
   for (auto& s : swarm::model_specs(c)) store[s.name].assign(swarm::spec_numel(s), 0.f);

@@ -941,13 +941,13 @@ class Worker {
   }
   std::string ensure_kv(Sess& s, int l, const Config& cf) {
     if (!s.layers[l].k.empty()) return "";
-    size_t need = 2ull * cf.ctx * cf.d * sizeof(float); std::string err;
+    size_t need = 2ull * cf.ctx * cf.kvd() * sizeof(float); std::string err;
     for (int attempt = 0; attempt < 200; attempt++) {   // space is only short while OTHER sessions are mid-step: wait up to ~1 s (backpressure) before failing
       { std::lock_guard<std::mutex> lk(smu_); err = try_reserve_kv_locked(s, need); if (err.empty()) { s.bytes += need; break; } }
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     if (!err.empty()) return err;
-    s.layers[l].k.resize((size_t)cf.ctx * cf.d); s.layers[l].v.resize((size_t)cf.ctx * cf.d); return "";
+    s.layers[l].k.resize((size_t)cf.ctx * cf.kvd()); s.layers[l].v.resize((size_t)cf.ctx * cf.kvd()); return "";
   }
   void end_session(uint64_t sid) {
     std::lock_guard<std::mutex> lk(smu_); auto it = sess_.find(sid);
@@ -1168,7 +1168,7 @@ class Worker {
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
     if (shard.size() < 2 || shard[0] != 'l' || !isdigit((unsigned char)shard[1])) return "";
     const int l = atoi(shard.c_str() + 1);
-    return ws.numel(lname(l, "w1")) == (size_t)cf.d * cf.ff && (!cf.llama() || ws.numel(lname(l, "w3")) == (size_t)cf.d * cf.ff) && ws.numel(lname(l, "w2")) == (size_t)cf.ff * cf.d ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet)";
+    return ws.numel(lname(l, "w1")) == (size_t)cf.d * cf.ff && (!cf.llama() || ws.numel(lname(l, "w3")) == (size_t)cf.d * cf.ff) && ws.numel(lname(l, "wqkv")) == (size_t)cf.d * cf.qkv_w() && ws.numel(lname(l, "w2")) == (size_t)cf.ff * cf.d ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet)";
   }
 
   // ====================== training ======================

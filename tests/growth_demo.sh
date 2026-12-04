@@ -7,7 +7,7 @@ DIMS="--d 64 --heads 4 --layers 3 --ctx 64"; COMMON="--steps 14 --batch 4 --lr 3
 rm -rf "$D"; mkdir -p "$D"; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 cat "$HERE"/src/*.hpp > "$D/corpus.txt"
 loss() { grep -E "^step +$2 " "$1" | awk '{print $4}'; }
-$T init "$D/small" --nodes 2 $DIMS ${ARCH:+--arch $ARCH} --seed 1 > /dev/null
+$T init "$D/small" --nodes 2 $DIMS ${ARCH:+--arch $ARCH} ${KVH:+--kv-heads $KVH} --seed 1 > /dev/null
 $T train "$D/small" --data "$D/corpus.txt" $COMMON --ckpt "$D/ck_small" --ckpt-every 4 --stop-after 8 > "$D/train1.log" 2>&1 || bad "first training run failed"
 SRC_BEFORE=$($T sum "$D/small" | cut -d' ' -f1)
 cp -r "$D/small" "$D/small_ref"; cp -r "$D/ck_small" "$D/ck_ref"

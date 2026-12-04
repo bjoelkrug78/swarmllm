@@ -53,7 +53,7 @@ inline uint64_t numerics_fingerprint() {
 
 // The same for the Llama-style blocks (arch 1): SwiGLU's silu, the rotary tables, and models of head size 16 and 12 trained and sampled. A separate hash, so that the one above - and with it
 // every swarm of the original architecture - is untouched by the addition of arch 1.
-constexpr uint64_t kNumericsFingerprintLlama = 0xea87bd5496028eecull;
+constexpr uint64_t kNumericsFingerprintLlama = 0x57adc2d2f0d1aa6full;
 inline uint64_t numerics_fingerprint_llama() {
   SerialScope serial;
   uint64_t h = 14695981039346656037ull;
@@ -62,8 +62,9 @@ inline uint64_t numerics_fingerprint_llama() {
   std::mt19937_64 r(2025);
   for (int i = 0; i < 2000; i++) { const float x = (float)((int64_t)(r() % 4000001ull) - 2000000) / 100000.f; mixf(silu1(x)); mixf(silu_grad1(x)); }
   for (int hd : {16, 12, 64}) { const RopeTable& t = rope_table(hd, 100); for (size_t i = 0; i < t.cs.size(); i += 7) { mixf(t.cs[i]); mixf(t.sn[i]); } }
-  for (int hd : {16, 12}) {
-    Config c; c.vocab = 40; c.heads = 2; c.d = 2 * hd; c.layers = 2; c.ctx = 24; c.ff = hd == 16 ? 48 : 36; c.arch = 1;
+  for (int shape = 0; shape < 3; shape++) {   // head sizes 16 and 12; and 16 with grouped-query attention (4 query heads, 2 key/value heads)
+    const int hd = shape == 1 ? 12 : 16;
+    Config c; c.vocab = 40; c.heads = shape == 2 ? 4 : 2; c.kvh = shape == 2 ? 2 : 0; c.d = c.heads * hd; c.layers = 2; c.ctx = 24; c.ff = hd == 16 ? 48 : 36; c.arch = 1;
     std::map<std::string, std::vector<float>> store; for (auto& s : model_specs(c)) store[s.name].assign(spec_numel(s), 0.f);
     Model m(c, [&](const std::string& n) { return store[n].data(); }); m.init_random(3, 0.1f);
     std::vector<std::vector<int>> batch(4, std::vector<int>(c.ctx + 1)); for (auto& s : batch) for (auto& t : s) t = (int)(r() % (uint64_t)c.vocab);
