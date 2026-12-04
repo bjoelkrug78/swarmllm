@@ -22,6 +22,7 @@
 #include <vector>
 #include "crypto.hpp"
 #include "formats.hpp"
+#include "logrotate.hpp"
 
 namespace swarm::update {
 namespace fs = std::filesystem;
@@ -189,6 +190,8 @@ inline bool rollback(const std::string& root, const std::string& sha, const Move
 }
 inline void cleanup_old(const std::string& root) {   // the files an earlier update moved aside, as far as nothing runs from them any more
   std::error_code ec; for (auto& e : fs::recursive_directory_iterator(root, ec)) if (e.is_regular_file() && e.path().extension().string().rfind(".old", 0) == 0) { std::error_code r; fs::remove(e.path(), r); }
+  // every release unpacks its own build into %LOCALAPPDATA%\synczero\bin and nothing replaces it: of those, the newest three stay (the running one is among them; a build still running cannot be deleted anyway)
+  const char* l = getenv("SYNCZERO_LAUNCHER"); if (l && *l) { const std::string me = os::exe_path(); if (!me.empty()) logrotate::prune_old(fs::path(me).parent_path().string(), "synczero-", ".exe", 3, me); }
 }
 [[noreturn]] inline void restart(const std::string&) { fflush(stdout); fflush(stderr); _exit(kRestartExit); }
 #else

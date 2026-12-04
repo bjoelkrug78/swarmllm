@@ -22,6 +22,7 @@
 #include "signals.hpp"
 #include "train.hpp"
 #include "worker.hpp"
+#include "logrotate.hpp"
 
 using namespace swarm;
 static std::vector<std::string> A;
@@ -763,8 +764,8 @@ static int service_run() {
   const std::string prog = service_program(); const std::string log = auth::home_dir() + "/.synczero/service.log"; std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.synczero", ec);
   int delay = 10; fprintf(stderr, "synczero service: keeping %s running (log: %s)\n", prog.c_str(), log.c_str());
   while (!stopping) {
-    os::SpawnOpts o; o.log_file = log; const auto t0 = std::chrono::steady_clock::now(); const long pid = os::spawn(prog, {prog}, o); int rc = -1;
-    if (pid < 0) fprintf(stderr, "synczero service: cannot start %s\n", prog.c_str()); else { child = pid; while (!os::reap(pid, &rc)) std::this_thread::sleep_for(std::chrono::milliseconds(500)); child = 0; }
+    os::SpawnOpts o; o.log_file = log; const auto t0 = std::chrono::steady_clock::now(); logrotate::rotate_if_big(log); const long pid = os::spawn(prog, {prog}, o); int rc = -1;
+    if (pid < 0) fprintf(stderr, "synczero service: cannot start %s\n", prog.c_str()); else { child = pid; const char* ce = getenv("SYNCZERO_LOG_CHECK_S"); const int every = std::max(1, ce ? atoi(ce) : 30) * 2; for (int tick = 0; !os::reap(pid, &rc); tick++) { std::this_thread::sleep_for(std::chrono::milliseconds(500)); if (tick % every == every - 1) logrotate::rotate_if_big(log); } child = 0; }
     if (stopping || rc == 0) return stopping ? 0 : rc;   // (stopped, or the node ended on purpose)
     const double ran = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); if (ran > 600) delay = 10;
     fprintf(stderr, "synczero service: the node ended with code %d after %.0f s; starting it again in %d s\n", rc, ran, delay);
@@ -939,6 +940,8 @@ int main(int argc, char** argv) {
         printf("release %s (%s, arithmetic %s, %.1f MB) is in the swarm: %s\n(watch it spread: synczero ctl status - the UPDATE line)\n", ver.c_str(), plat.c_str(), numc.c_str(), pkg.size() / 1e6, j.get("message").s.c_str()); return 0;
       } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     }
+    if (A[0] == "logrotate") {   // synczero logrotate FILE...: each file longer than SYNCZERO_LOG_MAX (default 64M) is copied to FILE.1 (older: .2 ...; SYNCZERO_LOG_KEEP, default 3) and truncated in place - for logs of programs that hold them open (nohup ... >> FILE)
+      int n = 0; for (size_t i = 1; i < A.size(); i++) if (logrotate::rotate_if_big(A[i])) { printf("rotated %s\n", A[i].c_str()); n++; } return 0; }
     if (A[0] == "link") {   // synczero link --host PUBLIC_HOST --port WORKER_PORT [--dir NODE_DIR]: the join link of THIS node as a seed - hand it to whoever should join: they check that the node they reach has this node's key
       const std::string host = opt("--host", ""), dir = opt("--dir", auth::home_dir() + "/.synczero/worker"); const int port = (int)optd("--port", 0); crypto::KeyPair k;
       if (host.empty() || port <= 0) { fprintf(stderr, "usage: synczero link --host PUBLIC_HOST --port WORKER_PORT [--dir NODE_DIR]\n  PUBLIC_HOST: what you gave the node as --advertise; WORKER_PORT: its --port; the node's key is in NODE_DIR/node.key\n"); return 2; }

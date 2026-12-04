@@ -55,6 +55,7 @@
 #include "numerics.hpp"
 #include "ramtier.hpp"
 #include "formats.hpp"
+#include "logrotate.hpp"
 #include "relay.hpp"
 #include "shards.hpp"
 #include "places.hpp"
@@ -141,7 +142,7 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); if (++hk_tick % 60 == 1) housekeeping(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     if (!o_.relay.empty()) {
       agent_ = std::make_unique<relay::Agent>(relay_host, relay_port, [this](int fd) { handle(fd); }, o_.relay_key); agent_->start();
       printf("[worker %s] reached through the relay %s:%d, as %s\n", net::disp(o_.name).c_str(), relay_host.c_str(), relay_port, o_.host.c_str()); fflush(stdout);
@@ -216,6 +217,11 @@ class Worker {
   }
   // ---- software updates (src/update.hpp, docs/DESIGN.md "Updates") -------------------------------------------------------------------------------------------------------------------------------
   update::Manifest upd_; std::string upd_root_, loc_token_ = "-", adv_upd_ = "-", upd_bad_; std::atomic<bool> prob_active_{false}, upd_rejected_{false}, upd_staged_{false}, upd_go_{false}, upd_busy_{false}, upd_applying_{false}; double upd_try_ = 0, upd_bad_t_ = 0, prob_t0_ = 0, hb_since_ = 0, prob_limit_ = 180; update::Probation prob_;   // prob_: set while the program that an update has just installed has to show that it works
+  // What a node that runs for weeks must not let grow: its trainer's log is rotated (copy and truncate: the trainer holds it open), and of the staged update packages only the newest two are kept.
+  void housekeeping() {
+    logrotate::rotate_if_big(o_.dir + "/trainer.log"); logrotate::prune_old(o_.dir + "/update", "", ".tar.gz", 2);
+  }
+  unsigned long hk_tick = 0;
   std::string prob_file() const { return o_.dir + "/update/probation"; }
   std::string bad_file() const { return o_.dir + "/update/bad"; }
   std::string stage_file(const update::Manifest& m) const { return o_.dir + "/update/" + m.sha512.substr(0, 32) + ".tar.gz"; }

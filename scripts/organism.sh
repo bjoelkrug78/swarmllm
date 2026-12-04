@@ -102,6 +102,7 @@ eval)
 monitor)
   every=${1:-600}; n=0; say "logging to $ORG_DIR/progress.log every $every s"
   while true; do
+    $T logrotate "$ORG_DIR"/logs/*.log "$ORG_DIR/progress.log" >/dev/null 2>&1   # (SYNCZERO_LOG_MAX, default 64M each)
     ts=$(date '+%F %T'); tl=$(trainline | sed 's/^TRAINING *//' | cut -c1-110); story=$($T ask "Once upon a time" --max-tokens 50 --temperature 0.7 --node "$(api1)" 2>/dev/null | tr '\n' ' ' | cut -c1-200)
     { echo "$ts  $tl"; echo "    story: $story"; } >> "$ORG_DIR/progress.log"
     n=$((n + 1)); if [ $((n % 6)) = 1 ]; then ev=$("$0" eval 2>/dev/null | tail -1 | cut -c1-200); echo "    held-out: $ev" >> "$ORG_DIR/progress.log"; fi

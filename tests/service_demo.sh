@@ -12,10 +12,12 @@ echo "== 4) no node set up: install says so"
 OUT=$($T service install 2>&1); echo "$OUT" | grep -q "no node is set up here yet" && ok "install without a node: '$(echo "$OUT" | head -1 | cut -c1-90)'" || bad "install: $OUT"
 printf '# synczero: test\n# made now\nnode\n--dir\n%s/n1\n--disk\n1G\n--ram\n256M\n--threads\n2\n--new\n--d\n64\n--heads\n4\n--layers\n2\n--ctx\n32\n--ff\n256\n--replication\n1\n' "$D" > $HOME/.synczero/node.conf
 echo "== 1) the supervisor starts the node"
-$T service run > $D/super.log 2>&1 & SP=$!
+SYNCZERO_LOG_MAX=400 SYNCZERO_LOG_CHECK_S=1 $T service run > $D/super.log 2>&1 & SP=$!
 for i in $(seq 1 60); do [ -s $D/n1/api.port ] && break; sleep 1; done; API=127.0.0.1:$(cat $D/n1/api.port 2>/dev/null)
 for i in $(seq 1 60); do [ "$($T ctl $API health 2>/dev/null)" = green ] && break; sleep 1; done
 [ "$($T ctl $API health 2>&1)" = green ] && ok "the node runs and the swarm is green ($API)" || { bad "no green swarm: $(tail -3 $D/super.log | cut -c1-100)"; exit 1; }
+for i in $(seq 1 30); do [ -s $HOME/.synczero/service.log.1 ] && break; sleep 1; done
+[ -s $HOME/.synczero/service.log.1 ] && ok "the node's log grew past the limit (400 bytes here) and was rotated: service.log.1 has $(stat -c %s $HOME/.synczero/service.log.1) bytes" || bad "service.log was not rotated ($(stat -c %s $HOME/.synczero/service.log) bytes)"
 echo "== 2) a killed node is started again"
 ID=$(cat $D/n1/worker.id); NP=$(cat $D/n1/worker.lock 2>/dev/null | head -1); NODEPID=$(pgrep -P $SP | head -1)   # (the node is the supervisor's child; started without arguments, its command line does not show the directory)
 [ -n "$NODEPID" ] && kill -9 $NODEPID && ok "killed the node (pid $NODEPID) with SIGKILL" || bad "no node process found"
