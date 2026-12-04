@@ -9,6 +9,7 @@
 #   5) there is only ONE swarm: --new next to a running swarm is refused; when two swarms announce themselves nodes and clients refuse to choose; a node whose directory belongs
 #      to the swarm will not join another one (its shards would be overwritten)
 export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47314}   # a private beacon port: never mix with a real swarm on this network
+export SYNCZERO_NO_INT8=1   # (this demo checks that the same swarm gives the same answer before and after a full restart: the int8 serving copies (made in the background) could change which precision answers)
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_nodes}
 fail=0; NP=(); PIDS=""; OP=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }

@@ -7,6 +7,7 @@
 #   2) the trainer is killed (kill -9) in the middle: the swarm keeps answering, falls back to the disk copies when the trainer stays silent, and a restarted
 #      trainer completes the run with weights identical to single-process training
 export SYNCZERO_BEACON=off PYTHONIOENCODING=utf-8
+export SYNCZERO_NO_INT8=1   # (this demo compares the swarm's answers with a float32 single-process model of the same version: it serves in float32 (tests/int8_demo.sh checks the int8 answers against an int8 single-process model))
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_servetrain}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; STEPS=${STEPS:-200}; BATCH=4; SNAP=${SNAP:-25}; LR=1e-2; NTOK=48; NLONG=400; fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
