@@ -1,5 +1,5 @@
 #!/bin/bash
-# Automatic corpus cooling (src/master.hpp auto_cool_tick; docs/DESIGN.md "Cooling the corpus"): six nodes with small disks, no always-on node, replication 2, a corpus of 40 chunks that fills more than 60% of the swarm's disk quota. Checked:
+# Automatic corpus cooling (src/master.hpp auto_cool_tick; docs/DESIGN.md "Cooling the corpus"): six nodes with small disks, no always-on node, replication 2, a corpus of 48 chunks (48 MiB twice = 67%) that fills more than 60% of the swarm's disk quota. Checked:
 #   1) nobody asked for it, yet the leader makes erasure groups by itself ("corpus cooling" in its log), the newest 20% of the chunks stay outside, and the corpus takes less room afterwards
 #   2) the corpus reads back byte for byte
 #   3) `ctl cool off` stops it (no further groups), `ctl cool on` starts it again
@@ -11,7 +11,7 @@ trap cleanup EXIT
 rm -rf "$D"; mkdir -p "$D/corpus"; python3 -I - "$D/corpus/a.txt" <<'PY'
 import random,sys
 r=random.Random(5); words=[''.join(r.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(r.randint(3,9))) for _ in range(4000)]
-open(sys.argv[1],'w').write(' '.join(r.choice(words) for _ in range(6800000))[:40*1048576])   # 40 MiB of word salad: not compressible by anything here
+open(sys.argv[1],'w').write(' '.join(r.choice(words) for _ in range(6800000))[:48*1048576])   # 48 MiB of word salad: not compressible by anything here
 PY
 jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 status() { curl -s -m 5 http://$API/status; }
@@ -23,6 +23,7 @@ $T ctl $API cool off > /dev/null; $T data add $D/corpus --chunk 1048576 > $D/add
 for i in $(seq 1 180); do [ "$(status | jget "d['data']['copies_min']")" -ge 2 ] 2>/dev/null && [ "$(status | jget "d['data']['under_replicated']")" = 0 ] && break; sleep 1; done
 SZ=$(status | jget "d['data']['bytes']"); ST0=$(status | jget "d['data']['stored_bytes']"); Q=$(status | jget "d['network']['disk_quota_bytes']")
 ok "corpus: $SZ bytes in $NCH chunks, every chunk twice: $ST0 bytes stored = $(python3 -I -c "print('%.0f%%' % (100*$ST0/$Q))") of the swarm's disk quota ($Q)"
+python3 -I -c "import sys; sys.exit(0 if $ST0 > 0.62 * $Q else 1)" || { bad "the corpus fills only $(python3 -I -c "print('%.0f%%' % (100*$ST0/$Q))") of the quota: not above the 60% that starts cooling (a mistake of this demo)"; exit 1; }
 readback() { $T data cat 2>/dev/null | sha256sum | cut -c1-16; }; WANT=$(readback)
 echo "== 1) cooling by itself"
 $T ctl $API cool on > /dev/null
