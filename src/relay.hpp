@@ -53,20 +53,20 @@ class Hub {
   void serve_request(net::Conn& c) {
     std::string line; if (!c.line(line)) return;
     std::istringstream is(line); std::string cmd, arg; is >> cmd >> arg;
-    if (cmd == "CONNECT") connect(c, arg); else if (cmd == "ACCEPT") accept(c, arg); else c.write("ERR relay: unknown request\n");
+    if (cmd == "CONNECT") connect(c, arg); else if (cmd == "ACCEPT") accept(c, arg); else if (cmd == "PUNCH") punch(c, arg); else if (cmd == "PUNCHACK") punch_ack(c, arg); else c.write("ERR relay: unknown request\n");
   }
   std::string stats() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return "registered=" + std::to_string(regs_.size()) + " streams=" + std::to_string(streams_.load()) + " streams_total=" + std::to_string(streams_total_.load()) + " refused=" + std::to_string(refused_.load()) + " bytes=" + std::to_string(bytes_.load());
+    return "registered=" + std::to_string(regs_.size()) + " streams=" + std::to_string(streams_.load()) + " streams_total=" + std::to_string(streams_total_.load()) + " refused=" + std::to_string(refused_.load()) + " punches=" + std::to_string(punches_.load()) + " bytes=" + std::to_string(bytes_.load());
   }
   size_t count() const { std::lock_guard<std::mutex> lk(mu_); return regs_.size(); }
   unsigned long long bytes() const { return bytes_.load(); }
 
  private:
   struct Reg { net::Conn* conn = nullptr; std::mutex wmu; bool alive = true; std::atomic<int> streams{0}; };
-  struct Pend { std::mutex m; std::condition_variable cv; int fd = -1; bool taken = false; };
+  struct Pend { std::mutex m; std::condition_variable cv; int fd = -1; bool taken = false; std::string caller_ep, node_ep; };
   mutable std::mutex mu_; std::map<std::string, std::shared_ptr<Reg>> regs_; std::map<std::string, std::shared_ptr<Pend>> pend_;
-  std::atomic<int> streams_{0}; std::atomic<unsigned long long> streams_total_{0}, refused_{0}, bytes_{0};
+  std::atomic<int> streams_{0}; std::atomic<unsigned long long> streams_total_{0}, refused_{0}, bytes_{0}, punches_{0};
 
   void drop(const std::string& key, const std::shared_ptr<Reg>& reg) {
     { std::lock_guard<std::mutex> lk(reg->wmu); reg->alive = false; }   // (nobody writes to this connection after this)
@@ -87,6 +87,23 @@ class Hub {
     streams_++; reg->streams++; streams_total_++;
     splice(c, nfd, c.buf);   // (returns when the stream ends)
     streams_--; reg->streams--;
+  }
+  // Hole punching: the caller (PUNCH <key>, from the local port it will race from) and the node (PUNCHACK <token>, likewise) each learn the other's address as the relay sees it. The relay does nothing else.
+  void punch(net::Conn& c, const std::string& key) {
+    std::shared_ptr<Reg> reg; { std::lock_guard<std::mutex> lk(mu_); auto it = regs_.find(key); if (it != regs_.end()) reg = it->second; }
+    const std::string ep = net::peer_endpoint(c.fd); if (!reg || ep.empty()) { refused_++; c.write("ERR relay: no node with that key is registered here\n"); return; }
+    const std::string token = net::random_id(); auto p = std::make_shared<Pend>(); p->caller_ep = ep; { std::lock_guard<std::mutex> lk(mu_); pend_[token] = p; }
+    bool sent = false; { std::lock_guard<std::mutex> lk(reg->wmu); if (reg->alive) sent = net::send_msg(*reg->conn, "PUNCHREQ " + token + " " + ep); }
+    bool got = false; if (sent) { std::unique_lock<std::mutex> lk(p->m); got = p->cv.wait_for(lk, std::chrono::seconds(4), [&] { return p->taken; }); }
+    std::string node_ep; { std::lock_guard<std::mutex> lk(p->m); node_ep = p->node_ep; } { std::lock_guard<std::mutex> lk(mu_); pend_.erase(token); }
+    if (!got) { refused_++; c.write("ERR relay: the node did not answer\n"); return; }
+    punches_++; c.write("PEER " + node_ep + "\n");
+  }
+  void punch_ack(net::Conn& c, const std::string& token) {
+    std::shared_ptr<Pend> p; { std::lock_guard<std::mutex> lk(mu_); auto it = pend_.find(token); if (it != pend_.end()) p = it->second; }
+    if (!p) { c.write("ERR relay: unknown or late token\n"); return; }
+    std::string caller; { std::lock_guard<std::mutex> lk(p->m); if (p->taken) { c.write("ERR relay: token used\n"); return; } p->node_ep = net::peer_endpoint(c.fd); p->taken = true; caller = p->caller_ep; } p->cv.notify_one();
+    c.write("PEER " + caller + "\n");
   }
   void accept(net::Conn& c, const std::string& token) {
     std::shared_ptr<Pend> p; { std::lock_guard<std::mutex> lk(mu_); auto it = pend_.find(token); if (it != pend_.end()) p = it->second; }
@@ -140,9 +157,23 @@ class Agent {
       std::unique_lock<std::mutex> lk(stop->first);
       while (!*done) { if (stop->second.wait_for(lk, std::chrono::seconds(10), [&] { return *done; })) break; std::lock_guard<std::mutex> wl(*wmu); if (!net::send_msg(*c, "PING")) break; }
     });
-    while (net::recv_msg(*c, line, pl)) if (line.rfind("INCOMING ", 0) == 0) std::thread([this, tok = line.substr(9)] { one(tok); }).detach();
+    while (net::recv_msg(*c, line, pl)) { if (line.rfind("INCOMING ", 0) == 0) std::thread([this, tok = line.substr(9)] { one(tok); }).detach();
+      else if (line.rfind("PUNCHREQ ", 0) == 0 && net::punch_enabled() && !getenv("SYNCZERO_TEST_NO_PUNCH")) { std::istringstream ps(line.substr(9)); std::string tok; ps >> tok; std::thread([this, tok] { punch_one(tok); }).detach(); } }
     { std::lock_guard<std::mutex> lk(stop->first); *done = true; } stop->second.notify_all(); sock::shutdown_both(fd); pinger.join();
     return true;
+  }
+  void punch_one(const std::string& token) {   // a caller wants a direct connection: race from the port the relay saw, serve every connection that comes up (the caller uses one of them)
+#ifndef _WIN32
+    int pb = 0; const int s0 = net::reuse_socket(0, &pb); if (s0 < 0) return; net::set_timeout(s0, 5000);
+    sockaddr_in ra{}; ra.sin_family = AF_INET; ra.sin_port = htons((uint16_t)port_); addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    bool ok = getaddrinfo(host_.c_str(), nullptr, &hints, &res) == 0 && res; if (ok) { ra.sin_addr = ((sockaddr_in*)res->ai_addr)->sin_addr; freeaddrinfo(res); }
+    std::string ln; ok = ok && ::connect(s0, (sockaddr*)&ra, sizeof ra) == 0; const std::string req = std::string(net::kRelayMagic) + " PUNCHACK " + token + "\n";
+    ok = ok && net::send_fd(s0, req.data(), req.size()) && net::read_line_fd(s0, ln) && ln.rfind("PEER ", 0) == 0;
+    if (ok) net::punch_race(pb, ln.substr(5), 3000, false, [this](int fd) { std::thread([this, fd] { net::set_timeout(fd, 5000); keepalive(fd); try { serve_(fd); } catch (std::exception& e) { fprintf(stderr, "[relay] %s\n", e.what()); } }).detach(); });
+    ::close(s0);
+#else
+    (void)token;
+#endif
   }
   void one(const std::string& token) {   // the relay holds a caller for the node: open the node's side of the stream, then serve it like any connection
     const int fd = net::dial_tcp(host_, port_, 3000); if (fd < 0) return;

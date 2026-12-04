@@ -900,6 +900,7 @@ int main(int argc, char** argv) {
   }
   if (A.size() >= 2 && A[0] == "service") return service_cmd(A[1]);
   if (A.size() == 1 && A[0] == "service") return service_cmd("");
+  if (has_flag("--punch")) setenv("SYNCZERO_PUNCH", "1", 1);   // hole punching (direct connections between nodes behind routers, with the relay as go-between): off unless asked for - README, "The router"
   if (!A.empty() && A[0] == "node") A[0] = "worker";   // a node is a worker: the same program, the same command
   auth::trainer_key_override() = opt("--trainer-key", "");   // the node key of a node the owner allowed to train (the swarm runs its trainer with it)
   auth::owner_key_override() = opt("--owner-key", "");   // the owner's private key, for commands that change the swarm (default: $SYNCZERO_OWNER_KEY, ~/.synczero/owner.key, ~/.synczero/worker/owner.key)

@@ -11,6 +11,10 @@
 #include <stdexcept>
 #include <atomic>
 #include <cstring>
+#include <functional>
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include "secure.hpp"
@@ -100,9 +104,64 @@ inline bool relay_parts(const std::string& host, std::string& rhost, int& rport,
   if (rhost.empty() || rport <= 0 || rport > 65535 || pk.size() != 64) return false; for (char ch : pk) if (!isxdigit((unsigned char)ch)) return false; return true;
 }
 inline bool read_line_fd(int fd, std::string& out, size_t max = 200) { out.clear(); char ch; while (out.size() < max) { if (recv(fd, &ch, 1, 0) != 1) return false; if (ch == '\n') return true; out += ch; } return false; }   // (one byte at a time: nothing after the line is consumed)
+// ---- hole punching (docs/DESIGN.md, "Joining without a relay"): TCP simultaneous open, with the relay as the go-between. OFF unless SYNCZERO_PUNCH=1 (--punch): it has been tried on loopback only, never through a real NAT.
+// Both ends have a connection to the relay from some local port; the relay tells each the OTHER's address as it saw it (what a STUN server does). Then each end listens on that same local port and connects from it to the other's
+// address, at the same moment: a router that keeps one external port for one local port (most home routers) lets the two SYNs through, and a direct connection exists. The secure channel runs over it as over any other.
+inline bool punch_enabled() { static const bool v = [] { const char* e = getenv("SYNCZERO_PUNCH"); return e && *e && std::string(e) != "0"; }(); return v; }
+#ifndef _WIN32
+inline int reuse_socket(int port, int* bound = nullptr) {   // a TCP socket on `port` (0: any) that other sockets may share the port with
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return -1; sock::reuse_addr(fd); sock::reuse_port(fd);
+  sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons((uint16_t)port);
+  if (::bind(fd, (sockaddr*)&a, sizeof a) != 0) { ::close(fd); return -1; }
+  if (bound) { socklen_t n = sizeof a; getsockname(fd, (sockaddr*)&a, &n); *bound = ntohs(a.sin_port); } return fd;
+}
+inline std::string peer_endpoint(int fd) { sockaddr_in a{}; socklen_t n = sizeof a; if (getpeername(fd, (sockaddr*)&a, &n) != 0) return ""; char b[INET_ADDRSTRLEN]; if (!inet_ntop(AF_INET, &a.sin_addr, b, sizeof b)) return ""; return std::string(b) + ":" + std::to_string(ntohs(a.sin_port)); }
+// Listens on `local_port` and connects from it to `peer` ("ip:port") again and again for up to total_ms; on_fd gets every connection that comes up (accepted or made); returns after the first one when `first_only`.
+inline int punch_race(int local_port, const std::string& peer, int total_ms, bool first_only, const std::function<void(int)>& on_fd) {
+  const size_t c = peer.rfind(':'); if (c == std::string::npos) return -1; sockaddr_in pa{}; pa.sin_family = AF_INET; pa.sin_port = htons((uint16_t)atoi(peer.c_str() + c + 1)); if (inet_pton(AF_INET, peer.substr(0, c).c_str(), &pa.sin_addr) != 1) return -1;
+  const int L = reuse_socket(local_port); if (L < 0) return -1; ::listen(L, 4); sock::set_nonblocking(L, true);
+  const auto t0 = std::chrono::steady_clock::now(); auto elapsed = [&] { return (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
+  int got = -1, n = 0;
+  while (elapsed() < total_ms && !(first_only && got >= 0)) {
+    const int cs = reuse_socket(local_port); int cfd = -1;
+    if (cs >= 0) { sock::set_nonblocking(cs, true); const int r = ::connect(cs, (sockaddr*)&pa, sizeof pa); if (r == 0 || (r < 0 && sock::connect_pending())) cfd = cs; else ::close(cs); }
+    const int until = std::min(total_ms, elapsed() + 250);
+    while (elapsed() < until && !(first_only && got >= 0)) {
+      pollfd ps[2]; int np = 0; ps[np++] = sock::make_poll(L, POLLIN); if (cfd >= 0) ps[np++] = sock::make_poll(cfd, POLLOUT);
+      if (sock::poll(ps, np, 50) <= 0) continue;
+      if (ps[0].revents & POLLIN) { const int a = ::accept(L, nullptr, nullptr); if (a >= 0) { sock::set_nonblocking(a, false); n++; if (got < 0) got = a; on_fd(a); } }
+      if (np == 2 && (ps[1].revents & (POLLOUT | POLLERR | POLLHUP))) { if (sock::pending_error(cfd) == 0 && (ps[1].revents & POLLOUT)) { sock::set_nonblocking(cfd, false); n++; if (got < 0) got = cfd; on_fd(cfd); cfd = -1; } else { ::close(cfd); cfd = -1; } }
+    }
+    if (cfd >= 0) ::close(cfd);
+  }
+  ::close(L); return got;
+}
+// The caller's side: ask the relay for the node's address, race, return a connected socket (or -1). Remembers a failure for ten minutes (a peer that cannot be punched is not tried on every call).
+inline int try_punch(const std::string& rh, int rp, const std::string& pk) {
+  static std::mutex mu; static std::map<std::string, double> failed;
+  const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  { std::lock_guard<std::mutex> lk(mu); auto it = failed.find(pk); if (it != failed.end() && now_s < it->second) return -1; }
+  int pa = 0; const int s0 = reuse_socket(0, &pa); if (s0 < 0) return -1;
+  sockaddr_in ra{}; ra.sin_family = AF_INET; ra.sin_port = htons((uint16_t)rp); addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+  bool ok = getaddrinfo(rh.c_str(), nullptr, &hints, &res) == 0 && res; if (ok) { ra.sin_addr = ((sockaddr_in*)res->ai_addr)->sin_addr; freeaddrinfo(res); }
+  std::string peer;
+  if (ok) { set_timeout(s0, 5000); ok = ::connect(s0, (sockaddr*)&ra, sizeof ra) == 0; }
+  if (ok) { const std::string req = std::string(kRelayMagic) + " PUNCH " + pk + "\n"; std::string ln; ok = send_fd(s0, req.data(), req.size()) && read_line_fd(s0, ln) && ln.rfind("PEER ", 0) == 0; if (ok) peer = ln.substr(5); }
+  int fd = -1; if (ok) fd = punch_race(pa, peer, 2500, true, [](int) {});
+  ::close(s0);
+  if (fd < 0) { std::lock_guard<std::mutex> lk(mu); failed[pk] = now_s + 600; }
+  return fd;
+}
+#else
+inline std::string peer_endpoint(int) { return ""; }
+inline int punch_race(int, const std::string&, int, bool, const std::function<void(int)>&) { return -1; }
+inline int try_punch(const std::string&, int, const std::string&) { return -1; }
+#endif
+
 inline int dial(const std::string& host, int port, int timeout_ms) {
   if (!relayed(host)) return dial_tcp(host, port, timeout_ms);
   std::string rh, pk; int rp = 0; if (!relay_parts(host, rh, rp, pk)) return -1;
+  if (punch_enabled()) { const int pf = try_punch(rh, rp, pk); if (pf >= 0) { set_timeout(pf, 10000); return pf; } }   // a direct connection if the two routers allow it
   int fd = dial_tcp(rh, rp, timeout_ms); if (fd < 0) return -1;
   set_timeout(fd, 3 * timeout_ms + 2000);   // the relay asks the node to open its side first: a few round trips more than a direct connection
   const std::string req = std::string(kRelayMagic) + " CONNECT " + pk + "\n"; std::string ln;
