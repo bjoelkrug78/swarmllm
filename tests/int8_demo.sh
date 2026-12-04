@@ -4,7 +4,7 @@
 #  2) what the swarm answers (greedy) is bit for bit what a LOCAL model of the same weights answers when it runs in int8 (`serve --int8`): the nodes compute the same bits as one process
 #  3) `ctl serve int8 off` brings back the float32 answers (= a local float32 model), `on` the int8 ones again
 #  4) the int8 copies are a fraction of the float shards' size; a node that is killed and comes back still has them
-export SYNCZERO_BEACON=off SYNCZERO_TEST_Q8_LEVELS=3   # (coarse rounding on purpose: the int8 model must visibly differ from the float32 one, or equal answers would prove nothing)
+unset SYNCZERO_NO_INT8; export SYNCZERO_BEACON=off SYNCZERO_TEST_Q8_LEVELS=3   # (coarse rounding on purpose: the int8 model must visibly differ from the float32 one, or equal answers would prove nothing)
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/synczero_int8}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}; CPIDS=""; PIDS=""; fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }

@@ -5,6 +5,7 @@
 # answers of `synczero sample` on the model directory; (5) `pull` brings back weights with the same fingerprint; (6) `push` refuses a swarm of another shape; (7) training can go on from
 # the loaded weights: the first steps start near the model's own loss, not at the 5.5 of random weights.
 export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47318}   # a private beacon port: never mix with a real swarm on this network
+export SYNCZERO_NO_INT8=1   # (this demo compares the swarm's answers with a float32 local model of the same weights)
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_demomodel}; MODEL=$HERE/models/demo; NP=()
 fail=0; ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 rm -rf "$D"; mkdir -p "$D/nohome"
