@@ -124,10 +124,14 @@ class Worker {
     // THE ROUTER FIRST (src/upnp.hpp): a node that is meant to be reached from outside (--advertise, --relay / --join, or --upnp) first asks the router to forward its port. If that works, it is reached directly at the
     // router's address and does not need the relay; if not, it goes on as before (through the relay it was given, or at the address the owner gave). On by default; --no-upnp / SYNCZERO_NO_UPNP turn it off.
     if (o_.upnp && !o_.no_inbound) try_forwarding();
-    std::string relay_host; int relay_port = 0;
+    std::string relay_host; int relay_port = 0; std::vector<std::pair<std::string, int>> relays;   // --relay HOST:PORT[,HOST:PORT...]: the node registers with every one and tells the swarm the address through the first that works
     if (!o_.relay.empty()) {   // reached through a relay: the address is the relay's and this node's key
-      const size_t cp = o_.relay.rfind(':'); relay_host = cp == std::string::npos ? "" : o_.relay.substr(0, cp); relay_port = cp == std::string::npos ? 0 : atoi(o_.relay.c_str() + cp + 1);
-      if (relay_host.empty() || relay_port <= 0 || relay_port > 65535 || relay_host.find('!') != std::string::npos) { fprintf(stderr, "--relay: expected HOST:PORT, got '%s'\n", o_.relay.c_str()); exit(2); }
+      std::string cur; for (size_t i = 0; i <= o_.relay.size(); i++) { if (i == o_.relay.size() || o_.relay[i] == ',') { if (!cur.empty()) {
+          const size_t cp = cur.rfind(':'); const std::string h = cp == std::string::npos ? "" : cur.substr(0, cp); const int pt = cp == std::string::npos ? 0 : atoi(cur.c_str() + cp + 1);
+          if (h.empty() || pt <= 0 || pt > 65535 || h.find('!') != std::string::npos) { fprintf(stderr, "--relay: expected HOST:PORT[,HOST:PORT...], got '%s'\n", cur.c_str()); exit(2); }
+          relays.push_back({h, pt}); } cur.clear(); } else cur += o_.relay[i]; }
+      if (relays.empty()) { fprintf(stderr, "--relay: expected HOST:PORT, got '%s'\n", o_.relay.c_str()); exit(2); }
+      relay_host = relays[0].first; relay_port = relays[0].second;
       o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
     }
     init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_backups();
@@ -150,9 +154,10 @@ class Worker {
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
     std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); if (++hk_tick % 60 == 1) housekeeping(); if (hk_tick % 2 == 0) q8_tick(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
-    if (!o_.relay.empty()) {
-      agent_ = std::make_unique<relay::Agent>(relay_host, relay_port, [this](int fd) { handle(fd); }, o_.relay_key); agent_->start();
-      printf("[worker %s] reached through the relay %s:%d, as %s\n", net::disp(o_.name).c_str(), relay_host.c_str(), relay_port, o_.host.c_str()); fflush(stdout);
+    if (!relays.empty()) {
+      for (auto& [h, pt] : relays) { agents_.push_back(std::make_unique<relay::Agent>(h, pt, [this](int fd) { handle(fd); }, o_.relay_key)); agents_.back()->start(); }
+      printf("[worker %s] reached through the relay %s:%d, as %s%s\n", net::disp(o_.name).c_str(), relay_host.c_str(), relay_port, o_.host.c_str(), relays.size() > 1 ? (" (and " + std::to_string(relays.size() - 1) + " more to fall back on)").c_str() : ""); fflush(stdout);
+      if (relays.size() > 1) relay_failover(relays);
     }
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0 && o_.no_inbound) { ::close(c); continue; } if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
   }
@@ -178,7 +183,23 @@ class Worker {
     std::vector<int> ports = {o_.port}; if (o_.ctl_port > 0) ports.push_back(o_.ctl_port);
     const std::string me = net::disp(o_.name); fwd_ = std::make_unique<upnp::Forwarder>(upnp_options()); fwd_->start(ports, [me](const std::string& m) { fprintf(stderr, "[worker %s] %s\n", me.c_str(), m.c_str()); fflush(stderr); });
   }
-  relay::Hub hub_; std::unique_ptr<relay::Agent> agent_;   // hub_: this node as a relay for others (any node can be one); agent_: this node's own registration with its relay
+  std::mutex hmu_; std::string host_now() { std::lock_guard<std::mutex> lk(hmu_); return o_.host; }
+  // Several relays: the node is registered with all of them; its address names one. When that relay stops answering (no registration for ~10 s) and another one holds the node's registration, the address becomes the
+  // other's: the next heartbeat (a second later) tells everybody, and callers that dial the new address are served by the relay that is up.
+  void relay_failover(std::vector<std::pair<std::string, int>> relays) {
+    std::thread([this, relays] {
+      size_t cur = 0; int bad = 0; const std::string key = crypto::hex(node_key_.pk, 32);
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(3)); { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) return; }
+        if (agents_[cur]->registered()) { bad = 0; continue; } if (++bad < 3) continue;
+        for (size_t i = 0; i < agents_.size(); i++) if (i != cur && agents_[i]->registered()) {
+          { std::lock_guard<std::mutex> lk(hmu_); o_.host = net::relay_address(relays[i].first, relays[i].second, key); }
+          fprintf(stderr, "[worker %s] the relay %s:%d does not answer: this node is now reached through %s:%d\n", net::disp(o_.name).c_str(), relays[cur].first.c_str(), relays[cur].second, relays[i].first.c_str(), relays[i].second); fflush(stderr);
+          cur = i; bad = 0; break; }
+      }
+    }).detach();
+  }
+  relay::Hub hub_; std::vector<std::unique_ptr<relay::Agent>> agents_;   // hub_: this node as a relay for others (any node can be one); agent_: this node's own registration with its relay
   std::mutex mu_;   // disk operations
   std::map<uint64_t, std::shared_ptr<Sess>> sess_; std::mutex smu_; std::atomic<size_t> kv_bytes_{0};
 
@@ -1214,7 +1235,7 @@ class Worker {
     kvb = kv_bytes_.load();
     auto st = cache_.stats();
     std::ostringstream l;
-    l << "HELLO " << o_.name << ' ' << o_.host << ' ' << o_.port << ' ' << o_.disk_quota << ' ' << u << ' ' << o_.ram_quota << ' ' << (cache_.resident_bytes() + ram_train_.load()) << ' ' << kvb << ' '
+    l << "HELLO " << o_.name << ' ' << host_now() << ' ' << o_.port << ' ' << o_.disk_quota << ' ' << u << ' ' << o_.ram_quota << ' ' << (cache_.resident_bytes() + ram_train_.load()) << ' ' << kvb << ' '
       << st.hits << ' ' << st.misses << ' ' << st.prefetch_loads << ' ' << st.evictions << ' ' << st.read_bytes << ' ' << (long)(st.stall_s * 1000) << ' ' << o_.threads << ' ' << rss_bytes() << ' ' << weight_cap_for(kvb);
     std::error_code sec; const auto sp = fs::space(o_.dir, sec); struct stat sd{}; stat(o_.dir.c_str(), &sd); const double la0 = os::load_average();   // the machine this node runs on
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la0 * 100) << ' ' << (size_t)(sec ? 0 : sp.available) << ' ' << (size_t)(sec ? 0 : sp.capacity) << ' ' << (unsigned long)sd.st_dev;
