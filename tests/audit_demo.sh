@@ -37,6 +37,7 @@ MM=$(status | jget "d['audit']['mismatches']"); [ "$MM" = 1 ] && ok "exactly one
 A=$($T ask "The swarm " --node $API --max-tokens 8 2>&1 | head -c 40); [ -n "$A" ] && ok "the model answers" || bad "no answer"
 echo "== 3) the owner forgives it; the next audit finds it again"
 OUT=$($T ctl $API forgive $ID4 2>&1); echo "$OUT" | grep -q '"ok":true' && ok "forgiven: $OUT" || bad "forgive: $OUT"
+$T ctl $API replication 4 > /dev/null 2>&1   # (with three copies and four nodes one copy is surplus, and which node loses it is the leader's choice: with four, the forgiven node holds every shard again and can be audited)
 for i in $(seq 1 120); do [ "$(status | jget "d['audit']['mismatches']")" -ge 2 ] 2>/dev/null && break; sleep 1; done
 [ "$(status | jget "d['audit']['distrusted']")" = "['$ID4']" ] && ok "the audit found it again after $i s" || bad "after forgiving: $(status | jget "d['audit']['distrusted']")"
 echo; [ $fail = 0 ] && echo "PASS: a node that computes wrongly is found by comparing answers and is not used any more" || { echo "FAIL"; exit 1; }

@@ -705,6 +705,10 @@ class Worker {
     { std::lock_guard<std::mutex> lk(q8mu_); auto& h = q8_have_[s]; h.insert(v); while (h.size() > 3) { const long old = *h.begin(); h.erase(h.begin()); fs::remove(q8path(s, old), ec); cache_.invalidate(s + "@" + std::to_string(q8::epoch_of(old))); } }
     return true;
   }
+  void q8_forget(const std::string& s) {   // the shard is gone from this node: so are its int8 copies
+    std::vector<long> vs; { std::lock_guard<std::mutex> lk(q8mu_); auto it = q8_have_.find(s); if (it != q8_have_.end()) { vs.assign(it->second.begin(), it->second.end()); q8_have_.erase(it); } }
+    std::error_code ec; for (long v : vs) fs::remove(q8path(s, v), ec);
+  }
   void q8_tick() {   // from the once-a-second loop: quantize what has no int8 copy yet (one thread at a time)
     if (!q8_enabled() || q8_busy_.exchange(true)) return;
     std::thread([this] {
@@ -1609,7 +1613,7 @@ class Worker {
       if (!r.ok) return reply("ERR fetch from " + h + ":" + std::to_string(p) + " failed: " + r.line);
       long v = atol(r.line.c_str() + 2); return status(store(shard, v, r.payload), std::to_string(v));
     }
-    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); ram_forget(shard); for (const char* e : {".ver", ".bin", ".opt"}) fs::remove(dpath(shard, e)); cache_.invalidate_family(shard); ram_account(); return reply("OK"); }
+    if (cmd == "DROP") { std::lock_guard<std::mutex> lk(mu_); ram_forget(shard); for (const char* e : {".ver", ".bin", ".opt"}) fs::remove(dpath(shard, e)); q8_forget(shard); cache_.invalidate_family(shard); ram_account(); return reply("OK"); }
     if (cmd == "END") { end_session(strtoull(shard.c_str(), nullptr, 10)); return reply("OK"); }
     if (cmd == "RUN") {
       uint64_t sid = strtoull(shard.c_str(), nullptr, 10); int pos, n; Config cf; std::string list;
