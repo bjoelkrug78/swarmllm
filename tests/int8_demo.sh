@@ -4,7 +4,7 @@
 #  2) what the swarm answers (greedy) is bit for bit what a LOCAL model of the same weights answers when it runs in int8 (`serve --int8`): the nodes compute the same bits as one process
 #  3) `ctl serve int8 off` brings back the float32 answers (= a local float32 model), `on` the int8 ones again
 #  4) the int8 copies are a fraction of the float shards' size; a node that is killed and comes back still has them
-unset SYNCZERO_NO_INT8; export SYNCZERO_BEACON=off SYNCZERO_TEST_Q8_LEVELS=3   # (coarse rounding on purpose: the int8 model must visibly differ from the float32 one, or equal answers would prove nothing)
+unset SYNCZERO_NO_INT8; export SYNCZERO_BEACON=off SYNCZERO_TEST_Q8_LEVELS=1   # (coarse rounding on purpose: the int8 model must visibly differ from the float32 one, or equal answers would prove nothing)
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/synczero_int8}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}; CPIDS=""; PIDS=""; fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
@@ -36,12 +36,12 @@ curl -s $M/metrics | grep -q "^synczero_serving_int8 1" && ok "GET /metrics (Pro
 echo "== 2) the swarm answers like a local int8 model of the same weights"
 $T pull $D/pulled --master $M > $D/pull.log 2>&1 || bad "pull failed: $(tail -1 $D/pull.log)"
 $T serve $D/pulled --int8 --port 18081 > $D/serve8.log 2>&1 & PIDS="$PIDS $!"; $T serve $D/pulled --port 18082 > $D/servef.log 2>&1 & PIDS="$PIDS $!"; sleep 1.5
-n=0; same8=0; samef=0; for p in "The " "static void " "#include <" "int main"; do n=$((n+1)); a=$(ask ${SYNCZERO_HTTP_PORT:-7080} "$p"); [ -n "$a" ] && [ "$a" = "$(ask 18081 "$p")" ] && same8=$((same8+1)); [ "$a" = "$(ask 18082 "$p")" ] && samef=$((samef+1)); done
+n=0; same8=0; samef=0; for p in "The " "static void " "#include <" "int main" "return " "namespace " "const std::string" "if ("; do n=$((n+1)); a=$(ask ${SYNCZERO_HTTP_PORT:-7080} "$p"); [ -n "$a" ] && [ "$a" = "$(ask 18081 "$p")" ] && same8=$((same8+1)); [ "$a" = "$(ask 18082 "$p")" ] && samef=$((samef+1)); done
 [ $same8 = $n ] && ok "$same8/$n answers identical to the local int8 model (300 greedy tokens each)" || bad "only $same8/$n answers equal the local int8 model"
 [ $samef -lt $n ] && ok "the check can tell the precisions apart: the local float32 model's answer differs from the int8 one in $((n-samef))/$n cases" || bad "int8 and float32 gave the same text in all $n cases: this run cannot tell them apart"
 echo "== 3) int8 off: float32 answers; on: int8 again"
 $T ctl $M serve int8 off > /dev/null; sleep 2; $T ctl $M status | grep -q "serving: int8" && bad "still int8 after 'off'" || ok "status: no int8 line"
-nf=0; for p in "The " "static void " "#include <" "int main"; do [ "$(ask ${SYNCZERO_HTTP_PORT:-7080} "$p")" = "$(ask 18082 "$p")" ] && nf=$((nf+1)); done; [ $nf = $n ] && ok "$nf/$n answers identical to the local float32 model" || bad "float32 answers differ from the local float32 model ($nf/$n)"
+nf=0; for p in "The " "static void " "#include <" "int main" "return " "namespace " "const std::string" "if ("; do [ "$(ask ${SYNCZERO_HTTP_PORT:-7080} "$p")" = "$(ask 18082 "$p")" ] && nf=$((nf+1)); done; [ $nf = $n ] && ok "$nf/$n answers identical to the local float32 model" || bad "float32 answers differ from the local float32 model ($nf/$n)"
 $T ctl $M serve int8 on > /dev/null; for i in $(seq 1 30); do $T ctl $M status | grep -q "serving: int8" && break; sleep 1; done; $T ctl $M status | grep -q "serving: int8" && ok "int8 on again: serving from the int8 copies" || bad "no int8 after 'on'"
 echo "== 4) a node that is killed and starts again still has its int8 copies"
 eval "kill -9 \$PID_w02"; sleep 1; $T worker --name w02 --dir $D/m/w02 --port 7102 --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 > $D/w02b.log 2>&1 & CPIDS="$CPIDS $!"
