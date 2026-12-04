@@ -426,13 +426,13 @@ class DistTrainer {
   }
   // Route over live nodes that hold the CURRENT version of each shard (consecutive shards on one node = one hop), skipping recently
   // failed nodes. Replicas that fell behind are re-synced from a current holder first, so redundancy is real during training.
-  bool plan(const Json& st, Plan& p, std::string& err) {
+  bool plan(const Json& st, Plan& p, std::string& err, bool torn_ok = false) {
     std::map<std::string, Addr> alive;
     for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); alive[n.get("name").s] = Addr{n.get("name").s, ad.substr(0, c), atoi(ad.c_str() + c + 1)}; }
     std::vector<Addr> all; for (auto& [n, a] : alive) all.push_back(a);
     auto actual = actual_versions(all); auto order = shard_names(cfg_);
     for (auto& sh : order) { long mx = -1; for (auto& [n, m] : actual) { auto it = m.find(sh); if (it != m.end()) mx = std::max(mx, it->second); } if (mx < 0) { err = "no live node holds shard '" + sh + "'"; return false; } ver_[sh] = mx; }
-    long v0 = ver_[order[0]]; for (auto& sh : order) if (ver_[sh] != v0) { err = "shards are at different versions (" + sh + " is at " + std::to_string(ver_[sh]) + ", " + order[0] + " at " + std::to_string(v0) + ")"; return false; }
+    long v0 = ver_[order[0]]; if (!torn_ok) for (auto& sh : order) if (ver_[sh] != v0) { err = "shards are at different versions (" + sh + " is at " + std::to_string(ver_[sh]) + ", " + order[0] + " at " + std::to_string(v0) + ")"; return false; }
     auto usable = [&](const std::string& nd) { auto b = bad_until_.find(nd); return b == bad_until_.end() || b->second < now(); };
     std::map<std::string, std::set<std::string>> cand;
     for (auto& [nd, m] : actual) for (auto& [sh, v] : m) if (v == ver_[sh] && usable(nd)) cand[sh].insert(nd);
@@ -489,7 +489,7 @@ class DistTrainer {
   // step ahead of the others: finish that commit if the staged updates still exist, otherwise refuse (never train on a torn model).
   bool find_start(long& done, std::string& err) {
     for (int round = 0; round < 2; round++) {
-      Json st = status(); Plan p; if (!plan(st, p, err)) return false;
+      Json st = status(); Plan p; if (!plan(st, p, err, round == 0)) return false;   // (round 0 accepts shards one step apart: that is what a torn commit looks like, and this function repairs it)
       long tmin = LONG_MAX, tmax = -1;
       for (auto& hop : p.hops) for (auto& sh : hop.shards) {
         auto r = rpc_t(hop.a.host, hop.a.port, "TINFO " + sh, nullptr, 2000, 20000); long v = 0, t = -1; if (r.ok) sscanf(r.line.c_str(), "OK %ld %ld", &v, &t);

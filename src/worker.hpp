@@ -1522,7 +1522,9 @@ class Worker {
   std::string commit_staged(long step, const std::string& list) {
     std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_);
     std::istringstream ls(list); std::string sh_, done;
+    static const std::string skip = [] { const char* e = getenv("SYNCZERO_TEST_SKIP_COMMIT"); return std::string(e ? e : ""); }();   // (tests: "STEP:SHARD" - this node does not commit that shard at that step, as if the trainer had died before the message arrived)
     while (std::getline(ls, sh_, ',')) {
+      { static bool fired = false; if (!fired && !skip.empty() && skip == std::to_string(step) + ":" + sh_) { fired = true; fprintf(stderr, "TEST: not committing %s at step %ld\n", sh_.c_str(), step); continue; } }   // (once: the repair commits the same step again)
       std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0; if (!(mf >> base >> st) || st != step) continue;
       mf.close(); if (version(sh_) != base) { for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
       replace_file(path(sh_, ".opt.next"), path(sh_, ".opt")); replace_file(path(sh_, ".bin.next"), path(sh_, ".bin"));
