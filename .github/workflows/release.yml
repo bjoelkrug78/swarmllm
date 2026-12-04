@@ -102,4 +102,5 @@ jobs:
         with:
           files: dist/*
           draft: true
+          body_path: docs/RELEASE-NOTES.md   # (what is new in this release, written by hand; GitHub's list of changes follows it)
           generate_release_notes: true
