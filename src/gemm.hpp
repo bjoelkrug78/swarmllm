@@ -168,8 +168,27 @@ template <int MR>
   }
   for (int r = 0; r < MR; r++) for (int j = 0; j < nc; j++) C[r * ldc + j] = c[r][j];
 }
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SWARM_FORCE_SCALAR)
+#include <arm_neon.h>
+// ARM (NEON): the same tile with explicit registers. vfmaq_f32 is a fused multiply-add of the same single rounding as fm::fma, and every output element still gets ONE chain of fmas in ascending k,
+// so the bits are those of the portable tile and of the x86 kernels (tests/test_kernels.cpp compares them). 4 x 16 floats = 16 accumulator registers, 4 for B, 1 for A.
+template <int MR>
+[[gnu::noinline]] inline void tile_neon(const float* A, size_t sr, size_t sk, const float* B, size_t ldb, size_t klen, float* C, size_t ldc, bool acc, int nc) {
+  if (nc != GNR) { tile_g<MR>(A, sr, sk, B, ldb, klen, C, ldc, acc, nc); return; }   // a partial panel: the portable tile
+  float32x4_t c[MR][4];
+  for (int r = 0; r < MR; r++) for (int q = 0; q < 4; q++) c[r][q] = acc ? vld1q_f32(C + (size_t)r * ldc + 4 * q) : vdupq_n_f32(0.f);
+  for (size_t k = 0; k < klen; k++) {
+    const float* b = B + k * ldb; const float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8), b3 = vld1q_f32(b + 12);
+    for (int r = 0; r < MR; r++) { const float32x4_t a = vdupq_n_f32(A[r * sr + k * sk]); c[r][0] = vfmaq_f32(c[r][0], b0, a); c[r][1] = vfmaq_f32(c[r][1], b1, a); c[r][2] = vfmaq_f32(c[r][2], b2, a); c[r][3] = vfmaq_f32(c[r][3], b3, a); }
+  }
+  for (int r = 0; r < MR; r++) for (int q = 0; q < 4; q++) vst1q_f32(C + (size_t)r * ldc + 4 * q, c[r][q]);
+}
+template <int MR> inline void tile_best(const float* A, size_t sr, size_t sk, const float* B, size_t ldb, size_t klen, float* C, size_t ldc, bool acc, int nc) { tile_neon<MR>(A, sr, sk, B, ldb, klen, C, ldc, acc, nc); }
+#else
+template <int MR> inline void tile_best(const float* A, size_t sr, size_t sk, const float* B, size_t ldb, size_t klen, float* C, size_t ldc, bool acc, int nc) { tile_g<MR>(A, sr, sk, B, ldb, klen, C, ldc, acc, nc); }
+#endif
 template <int MR> inline void tile_dispatch_g(int mr, const float* A, size_t sr, size_t sk, const float* B, size_t ldb, size_t klen, float* C, size_t ldc, bool acc, int nc) {
-  if constexpr (MR == 0) return; else if (mr == MR) tile_g<MR>(A, sr, sk, B, ldb, klen, C, ldc, acc, nc); else tile_dispatch_g<MR - 1>(mr, A, sr, sk, B, ldb, klen, C, ldc, acc, nc);
+  if constexpr (MR == 0) return; else if (mr == MR) tile_best<MR>(A, sr, sk, B, ldb, klen, C, ldc, acc, nc); else tile_dispatch_g<MR - 1>(mr, A, sr, sk, B, ldb, klen, C, ldc, acc, nc);
 }
 
 // ta: A is stored [K,M]; tb: B is stored [N,K].

@@ -16,6 +16,9 @@
 #if defined(__AVX512F__) && !defined(SWARM_FORCE_SCALAR)
 #include <immintrin.h>
 #define SWARM_Q8_AVX512 1
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SWARM_FORCE_SCALAR)
+#include <arm_neon.h>
+#define SWARM_Q8_NEON 1
 #endif
 
 namespace swarm {
@@ -45,6 +48,22 @@ inline void quantize(const float* w, int K, int N, int8_t* q, float* scale, floa
   (void)nb;
 }
 
+#ifdef SWARM_Q8_NEON
+// ARM (NEON): 16 columns and R <= 4 rows per call (16 accumulator registers); the bytes are widened to float exactly (int8 -> int16 -> int32 -> float), then one fused multiply-add per element and k: the chain of the other kernels.
+template <int R> inline void block16_neon(const float* x, size_t xs, int K, const int8_t* q, const float* scale, float* y, size_t ys, int ncols) {   // q: the block's 32 columns, this call does the 16 at `scale`/`y`
+  float32x4_t a[R][4]; for (int m = 0; m < R; m++) for (int i = 0; i < 4; i++) a[m][i] = vdupq_n_f32(0.f);
+  for (int k = 0; k < K; k++) {
+    const int8x16_t w = vld1q_s8(q + (size_t)k * 32); const int16x8_t lo = vmovl_s8(vget_low_s8(w)), hi = vmovl_s8(vget_high_s8(w));
+    const float32x4_t w0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), w1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), w2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), w3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)));
+    for (int m = 0; m < R; m++) { const float32x4_t xb = vdupq_n_f32(x[(size_t)m * xs + k]); a[m][0] = vfmaq_f32(a[m][0], w0, xb); a[m][1] = vfmaq_f32(a[m][1], w1, xb); a[m][2] = vfmaq_f32(a[m][2], w2, xb); a[m][3] = vfmaq_f32(a[m][3], w3, xb); }
+  }
+  for (int m = 0; m < R; m++) { float t[16]; for (int i = 0; i < 4; i++) vst1q_f32(t + 4 * i, vmulq_f32(a[m][i], vld1q_f32(scale + 4 * i))); for (int j = 0; j < ncols; j++) y[(size_t)m * ys + j] = t[j]; }
+}
+template <int R> inline void block_rows_neon(const float* x, size_t xs, int K, const int8_t* q, const float* scale, float* y, size_t ys, int ncols) {
+  block16_neon<R>(x, xs, K, q, scale, y, ys, std::min(16, ncols));
+  if (ncols > 16) block16_neon<R>(x, xs, K, q + 16, scale + 16, y + 16, ys, ncols - 16);   // (the second half of the block: the same k-major rows, 16 bytes further)
+}
+#endif
 // One block of 32 output columns for MR rows. Stores only the columns < ncols (the last block of a matrix can be partial).
 template <int MR> inline void block(const float* x, size_t xs, int K, const int8_t* q, const float* scale, float* y, size_t ys, int ncols) {
 #ifdef SWARM_Q8_AVX512
@@ -57,6 +76,12 @@ template <int MR> inline void block(const float* x, size_t xs, int K, const int8
   for (int m = 0; m < MR; m++) {
     if (ncols >= 32) { _mm512_storeu_ps(y + (size_t)m * ys, _mm512_mul_ps(a0[m], s0)); _mm512_storeu_ps(y + (size_t)m * ys + 16, _mm512_mul_ps(a1[m], s1)); }
     else { alignas(64) float t[32]; _mm512_store_ps(t, _mm512_mul_ps(a0[m], s0)); _mm512_store_ps(t + 16, _mm512_mul_ps(a1[m], s1)); for (int j = 0; j < ncols; j++) y[(size_t)m * ys + j] = t[j]; }
+  }
+#elif defined(SWARM_Q8_NEON)
+  for (int m0 = 0; m0 < MR; m0 += 4) {
+    const float* xr = x + (size_t)m0 * xs; float* yr = y + (size_t)m0 * ys;
+    switch (std::min(4, MR - m0)) { case 1: block_rows_neon<1>(xr, xs, K, q, scale, yr, ys, ncols); break; case 2: block_rows_neon<2>(xr, xs, K, q, scale, yr, ys, ncols); break;
+                                    case 3: block_rows_neon<3>(xr, xs, K, q, scale, yr, ys, ncols); break; default: block_rows_neon<4>(xr, xs, K, q, scale, yr, ys, ncols); break; }
   }
 #else
   float acc[MR][32]; for (int m = 0; m < MR; m++) for (int j = 0; j < 32; j++) acc[m][j] = 0.f;
