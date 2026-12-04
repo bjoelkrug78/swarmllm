@@ -28,3 +28,20 @@ jobs:
         run: |
           msg=$(cat out/log.txt | cut -c1-230 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=arm64 results::${msg}"
+  static-musl:   # exactly what the release job does for linux-arm64 (Alpine, musl, fully static), on every push, so that a tag does not find out first
+    runs-on: ubuntu-24.04-arm
+    container: alpine:3.20
+    steps:
+      - run: apk add --no-cache bash g++ cmake make git tar gzip binutils coreutils linux-headers findutils file
+      - uses: actions/checkout@v4
+      - name: package like the release does
+        run: |
+          set +e; mkdir -p out
+          { SWARM_STATIC=1 CXX=g++ scripts/package-release.sh v0.0.0-ci linux-arm64 2>&1 | tail -25; echo "package exit ${PIPESTATUS[0]}"
+            ls -l dist 2>/dev/null; mkdir -p /tmp/check && tar xzf dist/*.tar.gz -C /tmp/check 2>/dev/null && { /tmp/check/*/synczero version 2>&1 | head -4; file /tmp/check/*/synczero | cut -c1-160; }
+          } > out/log.txt 2>&1
+      - name: the results, as annotations
+        if: always()
+        run: |
+          msg=$(cat out/log.txt | cut -c1-230 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=static musl results::${msg}"
