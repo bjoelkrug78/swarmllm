@@ -18,6 +18,7 @@ The first release for the **internet**: nodes behind home routers, ARM computers
 Training over slow links: `synczero islands serve` (the coordinator, on the owner's machine) and `synczero island` (a machine that trains a full copy for 25 steps and sends only the change, int8-compressed): 25 to 100 times less traffic than synchronous training for about 0.2 nats per byte more loss on the small test model. Allow-list by key, the coordinator pinned by the owner's key, every arrival logged. Not tried over a real wide-area link; the outer step runs at the coordinator, not at the shard holders.
 
 **Known limits**
+- **A trainer killed at the very instant of a commit** (a power loss or `kill -9` in the middle of a step) can leave the model's shards one step apart; a new trainer then refuses to start ("shards are at different versions") and `ctl restore` from a snapshot or backup is needed. The window is a few milliseconds per step; a repair that finishes the half-made commit is planned for v0.6.1.
 - UPnP, hole punching and the NEON speed on small ARM computers have not been tried on real hardware by the author.
 - The int8 serving copy and the Llama-style blocks are as in v0.5.0 (see its notes).
 - Islands, hole punching and `--punch` are experimental; use them on machines you trust.
