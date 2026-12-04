@@ -51,12 +51,36 @@ inline uint64_t numerics_fingerprint() {
   return h;
 }
 
+// The same for the Llama-style blocks (arch 1): SwiGLU's silu, the rotary tables, and models of head size 16 and 12 trained and sampled. A separate hash, so that the one above - and with it
+// every swarm of the original architecture - is untouched by the addition of arch 1.
+constexpr uint64_t kNumericsFingerprintLlama = 0xea87bd5496028eecull;
+inline uint64_t numerics_fingerprint_llama() {
+  SerialScope serial;
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](uint32_t v) { for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFFu; h *= 1099511628211ull; } };
+  auto mixf = [&](float f) { mix(fm::f2u(f)); };
+  std::mt19937_64 r(2025);
+  for (int i = 0; i < 2000; i++) { const float x = (float)((int64_t)(r() % 4000001ull) - 2000000) / 100000.f; mixf(silu1(x)); mixf(silu_grad1(x)); }
+  for (int hd : {16, 12, 64}) { const RopeTable& t = rope_table(hd, 100); for (size_t i = 0; i < t.cs.size(); i += 7) { mixf(t.cs[i]); mixf(t.sn[i]); } }
+  for (int hd : {16, 12}) {
+    Config c; c.vocab = 40; c.heads = 2; c.d = 2 * hd; c.layers = 2; c.ctx = 24; c.ff = hd == 16 ? 48 : 36; c.arch = 1;
+    std::map<std::string, std::vector<float>> store; for (auto& s : model_specs(c)) store[s.name].assign(spec_numel(s), 0.f);
+    Model m(c, [&](const std::string& n) { return store[n].data(); }); m.init_random(3, 0.1f);
+    std::vector<std::vector<int>> batch(4, std::vector<int>(c.ctx + 1)); for (auto& s : batch) for (auto& t : s) t = (int)(r() % (uint64_t)c.vocab);
+    for (int step = 0; step < 3; step++) { m.zero_grads(); const double loss = m.fwd_bwd_groups(batch, c.ctx, 2); const float gn = m.adam_step(1e-2f); mixf((float)loss); mixf(gn); }
+    for (auto& [n, q] : m.p) for (size_t i = 0; i < q.n; i++) mixf(q.w[i]);
+    std::mt19937_64 rg(9); m.generate({1, 2, 3}, 12, 0.8f, 8, rg, [&](int b) { mix((uint32_t)b); return true; });
+  }
+  return h;
+}
+
 // "portable-1" for a build that computes the reference arithmetic, "portable-1!<hash>" for one that does not. (Computed once; SYNCZERO_NUMERICS_CLASS pretends, for tests.)
 inline const std::string& numerics_class() {
   static const std::string c = [] {
     if (const char* e = getenv("SYNCZERO_NUMERICS_CLASS")) if (*e) return std::string(e);
-    const uint64_t fp = numerics_fingerprint();
-    if (fp == kNumericsFingerprint) return std::string(kNumericsVersion);
+    const uint64_t fp = numerics_fingerprint(), fl = numerics_fingerprint_llama();
+    if (fp == kNumericsFingerprint && fl == kNumericsFingerprintLlama) return std::string(kNumericsVersion);
+    if (fp == kNumericsFingerprint) { char b[32]; snprintf(b, sizeof b, "llama-%016llx", (unsigned long long)fl); return std::string(kNumericsVersion) + "!" + b; }
     char b[32]; snprintf(b, sizeof b, "%016llx", (unsigned long long)fp); return std::string(kNumericsVersion) + "!" + b;
   }();
   return c;

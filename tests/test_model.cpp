@@ -5,8 +5,9 @@
 #include "cluster.hpp"
 #include "server.hpp"
 
-int main() {
-  swarm::Config c; c.vocab = 16; c.d = 8; c.layers = 2; c.heads = 2; c.ctx = 8; c.ff = 16;
+int main(int argc, char** argv) {
+  swarm::Config c; if (argc > 1 && std::string(argv[1]) == "llama") { c.arch = 1; puts("arch 1 (rotary positions, SwiGLU)"); }
+  c.vocab = 16; c.d = 8; c.layers = 2; c.heads = 2; c.ctx = 8; c.ff = 16;
   std::map<std::string, std::vector<float>> store;
   for (auto& s : swarm::model_specs(c)) store[s.name].assign(swarm::spec_numel(s), 0.f);
   swarm::Model m(c, [&](const std::string& n) { return store[n].data(); });
@@ -30,9 +31,9 @@ int main() {
 
   // the per-shard pipeline path (what a worker runs) must match the monolithic forward
   { swarm::Model::Acts A; m.forward(seq, 8, A);
-    std::vector<float> x(8 * c.d); swarm::embed_forward(c, m.W("tok_emb"), m.W("pos_emb"), seq, 8, x.data());
+    std::vector<float> x(8 * c.d); swarm::embed_forward(c, m.W("tok_emb"), (c.llama() ? nullptr : m.W("pos_emb")), seq, 8, x.data());
     for (int l = 0; l < c.layers; l++) {
-      swarm::LayerW w{m.W(swarm::lname(l, "norm1")), m.W(swarm::lname(l, "wqkv")), m.W(swarm::lname(l, "wo")), m.W(swarm::lname(l, "norm2")), m.W(swarm::lname(l, "w1")), m.W(swarm::lname(l, "w2"))};
+      swarm::LayerW w = swarm::layer_w(c, l, [&](const std::string& n) { return m.W(n); });
       swarm::LayerAct a; swarm::layer_forward(c, w, x.data(), 8, a);
     }
     std::vector<float> lg(c.vocab); swarm::head_last(c, m.W("final_norm"), m.W("lm_head"), &x[7 * c.d], lg.data());
@@ -69,9 +70,9 @@ int main() {
     auto batched = [&](std::vector<Item> items) {
       const int d = c.d; int total = 0; for (auto& it : items) total += it.n;
       std::vector<float> x((size_t)total * d); int row = 0;
-      for (auto& it : items) { if (it.kv->layers.size() != (size_t)c.layers) it.kv->reset(c); swarm::embed_forward(c, m.W("tok_emb"), m.W("pos_emb"), it.tok, it.n, &x[(size_t)row * d], it.pos); row += it.n; }
+      for (auto& it : items) { if (it.kv->layers.size() != (size_t)c.layers) it.kv->reset(c); swarm::embed_forward(c, m.W("tok_emb"), (c.llama() ? nullptr : m.W("pos_emb")), it.tok, it.n, &x[(size_t)row * d], it.pos); row += it.n; }
       for (int l = 0; l < c.layers; l++) {
-        swarm::LayerW w{m.W(swarm::lname(l, "norm1")), m.W(swarm::lname(l, "wqkv")), m.W(swarm::lname(l, "wo")), m.W(swarm::lname(l, "norm2")), m.W(swarm::lname(l, "w1")), m.W(swarm::lname(l, "w2"))};
+        swarm::LayerW w = swarm::layer_w(c, l, [&](const std::string& n) { return m.W(n); });
         std::vector<swarm::SeqRef> refs; for (auto& it : items) refs.push_back({it.n, it.pos, &it.kv->layers[l]});
         swarm::layer_forward_kv_multi(c, w, x.data(), refs);
       }

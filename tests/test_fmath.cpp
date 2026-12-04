@@ -124,6 +124,7 @@ int main() {
   // ---- the startup self-test (numerics.hpp) agrees with the reference: a stale constant is caught here, before a release
   {
     const uint64_t fp = numerics_fingerprint();
+    { const uint64_t fl = numerics_fingerprint_llama(); printf("llama fingerprint %016llx\n", (unsigned long long)fl); CHECK(fl == kNumericsFingerprintLlama, "the self-test of the Llama-style blocks hashes to %016llx but numerics.hpp says %016llx", (unsigned long long)fl, (unsigned long long)kNumericsFingerprintLlama); }
     CHECK(fp == kNumericsFingerprint, "the arithmetic self-test hashes to %016llx but numerics.hpp says %016llx: if the arithmetic was changed on purpose, take the next kNumericsVersion and put this hash in kNumericsFingerprint (and kExpected above); if not, this build computes something else",
           (unsigned long long)fp, (unsigned long long)kNumericsFingerprint);
     CHECK(numerics_verified() && numerics_class() == kNumericsVersion, "numerics_class() is '%s'", numerics_class().c_str());

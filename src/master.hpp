@@ -220,8 +220,8 @@ class Master {
   void save() {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
-      f << "format " << formats::kState() << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
-      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\n";
+      f << "format " << formats::state_write_format(cfg.arch) << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
+      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
       for (auto& d : distrust_) f << "distrust " << d << "\n";   // nodes an audit caught giving wrong answers
@@ -247,7 +247,7 @@ class Master {
     while (std::getline(f0, line)) {
       std::istringstream f(line); std::string k; if (!(f >> k)) continue;
       if (k == "format") { int n = 0; f >> n; if (n > formats::kState()) throw std::runtime_error("the swarm's state is in format " + std::to_string(n) + ", written by a newer synczero; this program reads format " + std::to_string(formats::kState()) + " at most and must not lead it (it would lose what it does not understand): update this node"); continue; }
-      if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
+      if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> FfTok{cfg};
       else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
       else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
       else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; std::string rest; std::getline(f, rest); std::istringstream rs(rest); long fw = 0; double av = 1; if (rs >> fw >> av) known_[a] = {fw, av}; }
@@ -376,7 +376,7 @@ class Master {
     par_each(hidx, [&](size_t i) {   // (all at once: a holder that does not answer must not hold up the others)
       const H& h = hs[i];
       const uint64_t sid = 0x5A0D170000000000ull | (++audit_sid_);
-      const net::Reply r = rpcm(h.host, h.port, "RUN " + std::to_string(sid) + " 0 " + std::to_string(n) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff) + " " + shard, &payload, 1000, 30000);
+      const net::Reply r = rpcm(h.host, h.port, "RUN " + std::to_string(sid) + " 0 " + std::to_string(n) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + ffs(c) + " " + shard, &payload, 1000, 30000);
       rpcm(h.host, h.port, "END " + std::to_string(sid), nullptr, 500, 2000);
       if (!r.ok || r.line.rfind("OK", 0) != 0) return;   // (no answer, or an error: not a wrong answer - nothing is judged)
       hres[i] = crypto::sha512_hex(r.payload).substr(0, 32); });
@@ -539,7 +539,7 @@ class Master {
         const Sh& g = sh[a.shard]; if (a.kind == "INIT" && g.zero) { seed_used = g.gseed; grown = " " + std::to_string(g.version) + " zero " + std::to_string(g.ostep); } }
       net::Reply r;
       if (a.kind == "INIT")
-        r = rpcm(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(seed_used) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff) + grown, nullptr, 1000, 60000);
+        r = rpcm(tn.host, tn.port, "INIT " + a.shard + " " + std::to_string(seed_used) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + ffs(c) + grown, nullptr, 1000, 60000);
       else if (a.kind == "FETCH") r = rpcm(tn.host, tn.port, "FETCH " + a.shard + " " + sn.host + " " + std::to_string(sn.port), nullptr, 1000, 180000);
       else r = rpcm(tn.host, tn.port, "DROP " + a.shard);
       std::lock_guard<std::mutex> lk(mu_);
@@ -722,7 +722,7 @@ class Master {
   // before that changes nothing; every shard goes up one version (the other replicas fall behind and are repaired by the usual FETCH). The model is out
   // of service (503) meanwhile. Not covered: a leader change or a worker crash in the middle of the commit phase (run it again).
   bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg) {
-    if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + std::to_string(cfg.ff) + ")"; return false; }
+    if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + ffs(cfg) + ")"; return false; }
     if (new_ff == cfg.ff) new_ff = 0;
     if (maintenance_ || training_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
     if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
@@ -740,8 +740,8 @@ class Master {
     auto fail = [&](const std::string& m) { msg = m; maintenance_ = false; log("GROW failed: %s", m.c_str()); return false; };
     if (!why.empty()) return fail(why);
     const long newver = V + 1; long ostep = -1; std::vector<std::pair<std::string, Node>> staged;
-    const std::string cfgs = std::to_string(oc.vocab) + " " + std::to_string(oc.d) + " " + std::to_string(oc.layers) + " " + std::to_string(oc.heads) + " " + std::to_string(oc.ctx) + " " + std::to_string(oc.ff) + " " +
-                             std::to_string(nc.vocab) + " " + std::to_string(nc.d) + " " + std::to_string(nc.layers) + " " + std::to_string(nc.heads) + " " + std::to_string(nc.ctx) + " " + std::to_string(nc.ff);
+    const std::string cfgs = std::to_string(oc.vocab) + " " + std::to_string(oc.d) + " " + std::to_string(oc.layers) + " " + std::to_string(oc.heads) + " " + std::to_string(oc.ctx) + " " + ffs(oc) + " " +
+                             std::to_string(nc.vocab) + " " + std::to_string(nc.d) + " " + std::to_string(nc.layers) + " " + std::to_string(nc.heads) + " " + std::to_string(nc.ctx) + " " + ffs(nc);
     for (auto& [shard, n] : holders) {   // phase 1: prepare everywhere
       auto r = rpcm(n.host, n.port, "GROWSTAGE " + shard + " " + std::to_string(newver) + " " + std::to_string(gseed) + " " + cfgs, nullptr, 2000, 300000);
       if (!r.ok) { for (auto& [s2, n2] : staged) rpcm(n2.host, n2.port, "GROWABORT " + s2); return fail("preparing " + shard + " failed: " + r.line); }
@@ -760,7 +760,7 @@ class Master {
     log("GROW: %d new block(s), ff %d -> %d, every shard now at version %ld (optimizer step %ld)", add_layers, oc.ff, nc.ff, newver, ostep);
     for (int i = 0; i < 300; i++) { std::string m2; if (consistent(m2)) break; std::this_thread::sleep_for(std::chrono::milliseconds(200)); }   // the reconciler creates the new blocks
     if (!set_maintenance(false, msg)) { msg = "grown, but the model is not back in service yet: " + msg; return false; }
-    msg = "grown to " + std::to_string(nc.layers) + " layers, ff " + std::to_string(nc.ff) + "; every shard at version " + std::to_string(newver) + " (replicas are being repaired)";
+    msg = "grown to " + std::to_string(nc.layers) + " layers, ff " + ffs(nc) + "; every shard at version " + std::to_string(newver) + " (replicas are being repaired)";
     return true;
   }
   void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
@@ -1003,7 +1003,7 @@ class Master {
   // Concurrent sessions that sit on the same route are advanced together: ONE RUNB request per hop carries all
   // their rows, so each worker reads a layer's weights once for the whole batch (decode is memory/disk-bandwidth
   // bound: extra rows are nearly free). Any problem -> every member falls back to infer_step_single.
-  std::string cfg_str() const { return std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + std::to_string(cfg.ff); }
+  std::string cfg_str() const { return std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + ffs(cfg); }
   static std::string route_sig(const std::vector<Seg>& r, long epoch) { std::string k = std::to_string(epoch) + "|"; for (auto& sg : r) { k += sg.node + ":"; for (auto& x : sg.shards) k += x + ","; k += ";"; } return k; }
   bool infer_step_batched(Session& s, const std::vector<int>& win, int pos, std::vector<float>& logits) {
     BReq r(&s, &win, pos, &logits);
@@ -1063,7 +1063,7 @@ class Master {
   void infer_step_single(Session& s, const std::vector<int>& win, int pos, std::vector<float>& logits) {
     if (maintenance_) throw ServiceUnavailable("model update in progress; try again shortly");
     const int W = (int)win.size();
-    const std::string cfgs = std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + std::to_string(cfg.ff);
+    const std::string cfgs = std::to_string(cfg.vocab) + " " + std::to_string(cfg.d) + " " + std::to_string(cfg.layers) + " " + std::to_string(cfg.heads) + " " + std::to_string(cfg.ctx) + " " + ffs(cfg);
     std::set<std::string> bad; int failures = 0, busy_n = 0; bool prefill = (pos <= 0 || pos >= W); bool busy = false; long planned_version = -1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     for (;;) {
@@ -1138,7 +1138,7 @@ class Master {
       any_lost |= (s.created && fresh == 0); any_deg |= (!s.created || fresh < R);
       sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies", copies));
     }
-    Json model = Json::object(); model.set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
+    Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
     Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", training_ && epoch_ >= 0 ? epoch_ : model_version_locked()).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
@@ -1147,7 +1147,7 @@ class Master {
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
     perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);
-    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff);
+    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff).set("arch", cfg.arch);
     Json net = Json::object();
     net.set("nodes_alive", nalive).set("nodes_total", nodes.size()).set("machines", machines.size()).set("threads_configured", net_threads).set("hw_threads_total", net_hw)
         .set("disk_quota_bytes", total_quota).set("disk_quota_unlimited_nodes", unlimited).set("disk_used_bytes", net_used)

@@ -14,8 +14,9 @@ struct Net {
   Net(const Config& cfg, TensorMap weights) : c(cfg), w(std::move(weights)), m(cfg, [this](const std::string& n) { return w.at(n).data(); }) {}
 };
 
-int main() {
-  Config oc; oc.vocab = 16; oc.d = 32; oc.layers = 3; oc.heads = 4; oc.ctx = 16; oc.ff = 64;
+int main(int argc, char** argv) {
+  Config oc; if (argc > 1 && !strcmp(argv[1], "llama")) { oc.arch = 1; puts("arch 1 (rotary positions, SwiGLU)"); }
+  oc.vocab = 16; oc.d = 32; oc.layers = 3; oc.heads = 4; oc.ctx = 16; oc.ff = 64;
   TensorMap ow; for (auto& s : model_specs(oc)) ow[s.name].assign(spec_numel(s), 0.f);
   { Model tmp(oc, [&](const std::string& n) { return ow.at(n).data(); }); tmp.init_random(7, 0.3f);
     for (auto& [n, q] : tmp.p) if (n.find("norm") != std::string::npos) for (size_t i = 0; i < q.n; i++) q.w[i] = 1.f + 0.1f * (float)std::sin(i + n.size()); }
@@ -48,14 +49,14 @@ int main() {
         double nz = 0; for (float x : q.g) nz += std::fabs(x);
         if (is_new) {   // wo and w2 learn at once; the weights behind them get exactly zero gradient until those move
           if (part == "wo" || part == "w2") CHECK(nz > 0, "%s: %s got no gradient", cs.what, name.c_str());
-          else if (part == "wqkv" || part == "w1") CHECK(nz == 0, "%s: %s should have zero gradient at first, has %g", cs.what, name.c_str(), nz);
+          else if (part == "wqkv" || part == "w1" || part == "w3") CHECK(nz == 0, "%s: %s should have zero gradient at first, has %g", cs.what, name.c_str(), nz);
           continue;
         }
         const std::vector<float>& og = old.m.p.at(lname(li < at ? li : li - add, part.c_str())).g;
-        if ((part == "w1" || part == "w2") && nc.ff != oc.ff) {   // compare the old region only; the new neurons' w1 columns get zero gradient, their w2 rows learn
-          const size_t cols = part == "w1" ? nc.ff : nc.d, ocols = part == "w1" ? oc.ff : oc.d, rows = part == "w1" ? oc.d : oc.ff;
+        if ((part == "w1" || part == "w2" || part == "w3") && nc.ff != oc.ff) {   // compare the old region only; the new neurons' w1 columns get zero gradient, their w2 rows learn
+          const bool wide = part != "w2"; const size_t cols = wide ? nc.ff : nc.d, ocols = wide ? oc.ff : oc.d, rows = wide ? oc.d : oc.ff;
           for (size_t r = 0; r < rows; r++) CHECK(!std::memcmp(&q.g[r * cols], &og[r * ocols], ocols * 4), "%s: gradient of %s changed in row %zu", cs.what, name.c_str(), r);
-          if (part == "w1") for (size_t r = 0; r < rows; r++) for (size_t k = ocols; k < cols; k++) CHECK(q.g[r * cols + k] == 0.f, "%s: new w1 column has gradient", cs.what);
+          if (wide) for (size_t r = 0; r < rows; r++) for (size_t k = ocols; k < cols; k++) CHECK(q.g[r * cols + k] == 0.f, "%s: new w1 column has gradient", cs.what);
           else { double s = 0; for (size_t k = ocols * rows; k < q.n; k++) s += std::fabs(q.g[k]); CHECK(s > 0, "%s: new w2 rows got no gradient", cs.what); }
         } else CHECK(q.g.size() == og.size() && !std::memcmp(q.g.data(), og.data(), og.size() * 4), "%s: gradient of %s changed", cs.what, name.c_str());
       } else CHECK(!std::memcmp(q.g.data(), old.m.p.at(name).g.data(), q.n * 4), "%s: gradient of %s changed", cs.what, name.c_str());

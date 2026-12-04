@@ -3,7 +3,7 @@
 # trainer itself is killed and restarted. Same model, same data, same seed: compare the loss curves and a fingerprint of all weights.
 export SYNCZERO_BEACON=off   # these demos name the master explicitly: do not announce a test swarm on the real network
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_dtrain}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
-DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; STEPS=${STEPS:-200}; BATCH=4; CPIDS=""; PIDS=""
+DIMS="--d 64 --heads 4 --layers 3 --ctx 32 ${ARCH:+--arch $ARCH}"; STEPS=${STEPS:-200}; BATCH=4; CPIDS=""; PIDS=""
 wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }   # RAM state of workers this demo killed
 rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $CPIDS $PIDS $(jobs -p) 2>/dev/null; wipe_ram' EXIT
 cat $HERE/src/*.hpp > $D/corpus.txt

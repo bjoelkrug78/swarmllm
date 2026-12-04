@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <sstream>
 #include <map>
 #include <random>
 #include <string>
@@ -19,9 +22,18 @@
 
 namespace swarm {
 
+// arch 0: the original block (learned absolute positions, GELU MLP). arch 1: the Llama-style block (rotary positions inside attention, SwiGLU MLP, no position table).
+// The architecture is fixed when a swarm is created (like its width). It travels INSIDE the ff token of every config text ("256" for arch 0 - byte for byte what it always was - and "256+a1" for arch 1),
+// so that every place that sends or stores a config carries it without a new field, and a program that does not know arch 1 cannot mistake such a swarm for one of its own (docs/DESIGN.md, "Llama-style blocks").
 struct Config {
-  int vocab = 256, d = 64, layers = 4, heads = 4, ctx = 64, ff = 256;
+  int vocab = 256, d = 64, layers = 4, heads = 4, ctx = 64, ff = 256, arch = 0;
+  bool llama() const { return arch == 1; }
 };
+inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) : ""); }
+struct FfTok { Config& c; };   // `is >> FfTok{cfg}` reads what ffs() wrote
+inline std::istream& operator>>(std::istream& is, FfTok t) {
+  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2); return is;
+}
 
 inline std::string lname(int l, const char* s) { return "l" + std::to_string(l) + "." + s; }
 
@@ -29,13 +41,14 @@ inline std::vector<TensorSpec> model_specs(const Config& c) {
   auto u = [](int x) { return (uint32_t)x; };
   std::vector<TensorSpec> s;
   s.push_back({"tok_emb", {u(c.vocab), u(c.d)}});
-  s.push_back({"pos_emb", {u(c.ctx), u(c.d)}});
+  if (!c.llama()) s.push_back({"pos_emb", {u(c.ctx), u(c.d)}});   // (arch 1: positions are rotations inside attention, nothing is stored)
   for (int l = 0; l < c.layers; l++) {
     s.push_back({lname(l, "norm1"), {u(c.d)}});
     s.push_back({lname(l, "wqkv"), {u(c.d), u(3 * c.d)}});
     s.push_back({lname(l, "wo"), {u(c.d), u(c.d)}});
     s.push_back({lname(l, "norm2"), {u(c.d)}});
-    s.push_back({lname(l, "w1"), {u(c.d), u(c.ff)}});
+    s.push_back({lname(l, "w1"), {u(c.d), u(c.ff)}});   // arch 1: the gate
+    if (c.llama()) s.push_back({lname(l, "w3"), {u(c.d), u(c.ff)}});   // arch 1: the up projection (SwiGLU: w2 (silu(x w1) * (x w3)))
     s.push_back({lname(l, "w2"), {u(c.ff), u(c.d)}});
   }
   s.push_back({"final_norm", {u(c.d)}});
@@ -77,7 +90,40 @@ inline void mm_tn(const float* A, const float* B, float* C, int M, int N, int K,
 inline float gelu(float x) { return act::gelu1(x); }
 inline float gelu_grad(float x) { return act::gelu_grad1(x); }
 
-struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };
+// ---- arch 1 pieces ---------------------------------------------------------------------------------------------------------------------------------------
+// Rotary positions (RoPE): inside a head, element j and element j + hd/2 form a pair that is rotated by the angle pos * base^(-2j/hd) (base 10000); q and k are rotated before attention (the KV cache holds rotated keys),
+// so a score depends on the DISTANCE of the two positions. The angles must be the same bits on every machine: the table is made with +, *, / on doubles only (no libm sin/cos: its results differ between libraries).
+inline void sincos_portable(double a, double& sn, double& cs) {   // a: any angle up to a few thousand radians
+  const double pio2_hi = 1.5707963267341256e+00, pio2_lo = 6.0771005065061922e-11;   // pi/2 in two parts: k * pio2_hi is exact for the k used here
+  double k = std::floor(a / (pio2_hi + pio2_lo) + 0.5); double r = (a - k * pio2_hi) - k * pio2_lo; const int q = (int)(((long long)k % 4 + 4) % 4);
+  const double r2 = r * r; double s = r, c = 1.0, ts = r, tc = 1.0;
+  for (int i = 1; i <= 9; i++) { tc = -tc * r2 / ((2.0 * i - 1) * (2.0 * i)); ts = -ts * r2 / ((2.0 * i) * (2.0 * i + 1)); c += tc; s += ts; }
+  switch (q) { case 0: sn = s; cs = c; break; case 1: sn = c; cs = -s; break; case 2: sn = -s; cs = -c; break; default: sn = -c; cs = s; break; }
+}
+struct RopeTable { int hd = 0, n = 0; std::vector<float> cs, sn; };   // [pos][hd/2]
+inline const RopeTable& rope_table(int hd, int n) {   // a table for at least n positions (grown when asked for more; old ones stay valid: tables are never freed)
+  static std::mutex mu; static std::map<std::pair<int, int>, std::unique_ptr<RopeTable>> tabs; std::lock_guard<std::mutex> lk(mu);
+  const int need = std::max(n, 16); int cap = 16; while (cap < need) cap *= 2;
+  auto& t = tabs[{hd, cap}]; if (t) return *t;
+  t = std::make_unique<RopeTable>(); t->hd = hd; t->n = cap; const int half = hd / 2; t->cs.resize((size_t)cap * half); t->sn.resize((size_t)cap * half);
+  std::vector<double> th(half);   // base^(-2j/hd) = exp(-(2j/hd) ln base), with the swarm's own exp and log
+  for (int j = 0; j < half; j++) th[j] = (double)fm::exp((float)(-(2.0 * j / hd) * (double)fm::log(10000.f)));
+  for (int p = 0; p < cap; p++) for (int j = 0; j < half; j++) { double sn, cs; sincos_portable((double)p * th[j], sn, cs); t->cs[(size_t)p * half + j] = (float)cs; t->sn[(size_t)p * half + j] = (float)sn; }
+  return *t;
+}
+// Rotates q and k (the first 2d floats) of one packed qkv row [q | k | v] (v is not touched) at position pos; inverse = the transposed rotation (backward).
+inline void rope_row(float* row, int H, int hd, int d, const RopeTable& t, int pos, bool inverse) {
+  const int half = hd / 2; const float* cs = &t.cs[(size_t)pos * half]; const float* sn = &t.sn[(size_t)pos * half];
+  for (int part = 0; part < 2; part++) for (int h = 0; h < H; h++) {
+    float* x = row + (size_t)part * d + h * hd;
+    for (int j = 0; j < half; j++) { const float c = cs[j], s = inverse ? -sn[j] : sn[j], a = x[j], b = x[j + half]; const float p1 = a * c, p2 = b * s, p3 = b * c, p4 = a * s; x[j] = p1 - p2; x[j + half] = p3 + p4; }
+  }
+}
+// SwiGLU: out = silu(g) * u, silu(x) = x / (1 + exp(-x)).
+inline float silu1(float x) { return x / (1.f + fm::exp(-x)); }
+inline float silu_grad1(float x) { const float s = 1.f / (1.f + fm::exp(-x)); return s * (1.f + x * (1.f - s)); }
+
+struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; };
 
 // Attention of ONE query row at position p over keys/values 0..p of one head. K/V point at the head
 // slice of position 0 with row strides kst/vst (floats) - so the same code serves the packed qkv
@@ -94,7 +140,7 @@ struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };
     for (int j = 0; j < hd; j++) o[j] = fm::fma(pr[u], v[j], o[j]);                                                 // an fma chain over u, per output element
   }
 }
-struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a; };
+struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a, h3; };   // h3: arch 1 only (the up projection)
 struct KVLayer { std::vector<float> k, v; int len = 0; };   // keys/values of one layer: [ctx][d], `len` positions valid
 struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { layers.assign(c.layers, KVLayer{}); } };
 
@@ -111,6 +157,7 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
   lap("f.alloc+copy");
   rms_fwd(x, w.norm1, a.xn1.data(), a.r1.data(), T, d); lap("f.rms");
   sgemm(a.xn1.data(), w.wqkv, a.qkv.data(), T, 3 * d, d); lap("f.gemm qkv");
+  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* q = a.qkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(q + t * 3 * d, H, hd, d, rt, (int)t, false); }); lap("f.rope"); }
   // tasks = (head, block of 16 query rows), latest rows first (they cost the most); rows are independent, so the bits do not depend on the split
   const int RB = 16; const long nrb = (T + RB - 1) / RB;
   auto rows = [&](long i) {
@@ -129,7 +176,11 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
   rms_fwd(a.x1.data(), w.norm2, a.xn2.data(), a.r2.data(), T, d); lap("f.rms");
   a.h1.resize((size_t)T * ff); a.a.resize((size_t)T * ff);
   sgemm(a.xn2.data(), w.w1, a.h1.data(), T, ff, d); lap("f.gemm w1");
-  act::gelu_forward(a.h1.data(), a.a.data(), a.a.size()); lap("f.gelu");
+  if (c.llama()) {
+    a.h3.resize((size_t)T * ff); sgemm(a.xn2.data(), w.w3, a.h3.data(), T, ff, d); lap("f.gemm w3");
+    const float *g = a.h1.data(), *u = a.h3.data(); float* o = a.a.data();
+    for_blocks(a.a.size(), 16384, a.a.size() >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) o[i] = silu1(g[i]) * u[i]; }); lap("f.swiglu");
+  } else { act::gelu_forward(a.h1.data(), a.a.data(), a.a.size()); lap("f.gelu"); }
   sgemm(a.a.data(), w.w2, tmp, T, d, ff); lap("f.gemm w2");
   for_blocks((size_t)T * d, 16384, (size_t)T * d >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) x[i] = a.x1[i] + tmp[i]; });
   lap("f.residual");
@@ -155,6 +206,7 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   std::vector<float> xn1((size_t)R * d), r1(R), qkv((size_t)R * 3 * d), o((size_t)R * d, 0.f), tmp((size_t)R * d), x1((size_t)R * d), xn2((size_t)R * d), r2(R), h1((size_t)R * ff);
   rms_fwd(x, w.norm1, xn1.data(), r1.data(), R, d);
   sgemm(xn1.data(), w.wqkv, qkv.data(), R, 3 * d, d);
+  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); for (int i = 0; i < S; i++) for (int t = 0; t < seqs[i].n; t++) rope_row(&qkv[(size_t)(row0[i] + t) * 3 * d], H, hd, d, rt, seqs[i].pos + t, false); }
   for (int i = 0; i < S; i++)
     for (int t = 0; t < seqs[i].n; t++) {
       memcpy(&seqs[i].kv->k[(size_t)(seqs[i].pos + t) * d], &qkv[(size_t)(row0[i] + t) * 3 * d + d], d * sizeof(float));
@@ -172,7 +224,8 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   for (size_t i = 0; i < x1.size(); i++) x1[i] = x[i] + tmp[i];
   rms_fwd(x1.data(), w.norm2, xn2.data(), r2.data(), R, d);
   sgemm(xn2.data(), w.w1, h1.data(), R, ff, d);
-  act::gelu_forward(h1.data(), h1.data(), h1.size());
+  if (c.llama()) { std::vector<float> h3((size_t)R * ff); sgemm(xn2.data(), w.w3, h3.data(), R, ff, d); for (size_t i = 0; i < h1.size(); i++) h1[i] = silu1(h1[i]) * h3[i]; }
+  else act::gelu_forward(h1.data(), h1.data(), h1.size());
   sgemm(h1.data(), w.w2, tmp.data(), R, d, ff);
   for (size_t i = 0; i < x1.size(); i++) x[i] = x1[i] + tmp[i];
 }
@@ -181,7 +234,7 @@ inline void layer_forward_kv(const Config& c, const LayerW& w, float* x, int n, 
   layer_forward_kv_multi(c, w, x, {SeqRef{n, pos, &kv}});
 }
 [[gnu::noinline]] inline void embed_forward(const Config& c, const float* tok_emb, const float* pos_emb, const int* tok, int T, float* x, int pos0 = 0) {
-  for (int t = 0; t < T; t++) for (int j = 0; j < c.d; j++) x[(size_t)t * c.d + j] = tok_emb[(size_t)tok[t] * c.d + j] + pos_emb[(size_t)(pos0 + t) * c.d + j];
+  for (int t = 0; t < T; t++) for (int j = 0; j < c.d; j++) x[(size_t)t * c.d + j] = pos_emb ? tok_emb[(size_t)tok[t] * c.d + j] + pos_emb[(size_t)(pos0 + t) * c.d + j] : tok_emb[(size_t)tok[t] * c.d + j];
 }
 
 // The model sees a WINDOW of the token history; its KV cache covers window[0..have). Position
@@ -214,7 +267,9 @@ inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, st
   return idx[k - 1];
 }
 
-struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buffers of one block (same shapes as LayerW)
+struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; };   // gradient buffers of one block (same shapes as LayerW)
+template <class F> inline LayerW layer_w(const Config& c, int l, F get) { return LayerW{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), get(lname(l, "w1")), get(lname(l, "w2")), c.llama() ? get(lname(l, "w3")) : nullptr}; }
+template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return LayerG{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), get(lname(l, "w1")), get(lname(l, "w2")), c.llama() ? get(lname(l, "w3")) : nullptr}; }
 
 // Backward through one transformer block for ONE sequence. `a` = the activations saved by layer_forward; dx [T,d] holds the
 // gradient wrt the block's OUTPUT on entry and wrt its INPUT on return. Parameter gradients are ACCUMULATED into g.
@@ -223,25 +278,33 @@ struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buf
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff;
   const float sc = 1.f / std::sqrt((float)hd);
   // Scratch is kept per thread between calls: fresh multi-MB allocations page-fault on first touch, and those faults serialise the pool.
-  thread_local std::vector<float> da, dxn2, dO, dqkv, dxn1, dx1, dS;
+  thread_local std::vector<float> da, dxn2, dO, dqkv, dxn1, dx1, dS, dh3;
   prof::Lap lap;
   da.resize((size_t)T * ff); dxn2.resize((size_t)T * d); dO.resize((size_t)T * d); dqkv.resize((size_t)T * 3 * d); dxn1.resize((size_t)T * d);
   dS.resize((size_t)H * T * T); dx1.assign(dx, dx + (size_t)T * d);
   lap("b.alloc");
   mm_tn(a.a.data(), dx, g.w2, ff, d, T, true); lap("b.dW2");
   mm_nt(dx, w.w2, da.data(), T, ff, d); lap("b.dA");
+  if (c.llama()) {   // a = silu(h1) * h3:  dh3 = da * silu(h1),  dh1 = da * h3 * silu'(h1)
+    dh3.resize((size_t)T * ff); const float *h1 = a.h1.data(), *h3 = a.h3.data(); float* dA = da.data(); float* d3 = dh3.data();
+    for_blocks(da.size(), 16384, da.size() >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) { const float da_i = dA[i]; d3[i] = da_i * silu1(h1[i]); dA[i] = da_i * h3[i] * silu_grad1(h1[i]); } }); lap("b.swiglu");
+    mm_tn(a.xn2.data(), da.data(), g.w1, d, ff, T, true); mm_tn(a.xn2.data(), dh3.data(), g.w3, d, ff, T, true); lap("b.dW1,dW3");
+    mm_nt(da.data(), w.w1, dxn2.data(), T, d, ff); mm_nt(dh3.data(), w.w3, dxn2.data(), T, d, ff, true); lap("b.dXn2");
+  } else {
   act::gelu_backward(a.h1.data(), da.data(), da.size()); lap("b.gelu");
   mm_tn(a.xn2.data(), da.data(), g.w1, d, ff, T, true); lap("b.dW1");
   mm_nt(da.data(), w.w1, dxn2.data(), T, d, ff); lap("b.dXn2");
+  }
   rms_bwd(a.x1.data(), w.norm2, a.r2.data(), dxn2.data(), dx1.data(), g.norm2, T, d); lap("b.rms");
   mm_tn(a.o.data(), dx1.data(), g.wo, d, d, T, true); lap("b.dWo");
   mm_nt(dx1.data(), w.wo, dO.data(), T, d, d); lap("b.dO");
   att::backward(att::Args{a.qkv.data(), a.pr.data(), dO.data(), dS.data(), dqkv.data(), T, H, d, hd, sc}); lap("b.attention");
+  if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* dq = dqkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(dq + t * 3 * d, H, hd, d, rt, (int)t, true); }); lap("b.rope"); }
   mm_tn(a.xn1.data(), dqkv.data(), g.wqkv, d, 3 * d, T, true); lap("b.dWqkv");
   mm_nt(dqkv.data(), w.wqkv, dxn1.data(), T, d, 3 * d); lap("b.dXn1");
   rms_bwd(a.xin.data(), w.norm1, a.r1.data(), dxn1.data(), dx1.data(), g.norm1, T, d); lap("b.rms");
   memcpy(dx, dx1.data(), (size_t)T * d * sizeof(float)); lap("b.copy");
-  if ((size_t)T * ff * sizeof(float) > (64u << 20)) for (auto* v : {&da, &dxn2, &dO, &dqkv, &dxn1, &dx1, &dS}) std::vector<float>().swap(*v);   // giant layers: do not hold on to it
+  if ((size_t)T * ff * sizeof(float) > (64u << 20)) for (auto* v : {&da, &dxn2, &dO, &dqkv, &dxn1, &dx1, &dS, &dh3}) std::vector<float>().swap(*v);   // giant layers: do not hold on to it
 }
 
 // Cross-entropy of T positions against targets tg[0..T). Returns the SUM of per-position losses (double); if dlog != null also
@@ -276,7 +339,7 @@ struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2; };   // gradient buf
   return (float)(loss / T);
 }
 [[gnu::noinline]] inline void embed_backward(const Config& c, float* g_tok, float* g_pos, const int* tok, const float* dx, int T) {
-  for (int t = 0; t < T; t++) for (int j = 0; j < c.d; j++) { g_tok[(size_t)tok[t] * c.d + j] += dx[(size_t)t * c.d + j]; g_pos[(size_t)t * c.d + j] += dx[(size_t)t * c.d + j]; }
+  for (int t = 0; t < T; t++) for (int j = 0; j < c.d; j++) { g_tok[(size_t)tok[t] * c.d + j] += dx[(size_t)t * c.d + j]; if (g_pos) g_pos[(size_t)t * c.d + j] += dx[(size_t)t * c.d + j]; }
 }
 
 // ---- AdamW, shared by single-process training and by workers (one copy of the arithmetic => identical bits) ----
@@ -335,9 +398,9 @@ class Model {
     const int d = c.d, V = c.vocab;
     A.T = T; A.L.resize(c.layers);
     std::vector<float> x((size_t)T * d);
-    embed_forward(c, W("tok_emb"), W("pos_emb"), tok, T, x.data());
+    embed_forward(c, W("tok_emb"), c.llama() ? nullptr : W("pos_emb"), tok, T, x.data());
     for (int l = 0; l < c.layers; l++) {
-      LayerW w{W(lname(l, "norm1")), W(lname(l, "wqkv")), W(lname(l, "wo")), W(lname(l, "norm2")), W(lname(l, "w1")), W(lname(l, "w2"))};
+      LayerW w = layer_w(c, l, [&](const std::string& n) { return W(n); });
       layer_forward(c, w, x.data(), T, A.L[l]);
     }
     A.xl = x; A.xf.resize((size_t)T * d); A.rf.resize(T); A.logits.resize((size_t)T * V);
@@ -354,12 +417,12 @@ class Model {
     std::vector<float> dx((size_t)T * d);
     float loss = head_loss_backward(c, W("final_norm"), W("lm_head"), G("final_norm"), G("lm_head"), A.xl.data(), seq + 1, T, scale, dx.data());
     for (int l = c.layers - 1; l >= 0; l--) {
-      LayerW w{W(lname(l, "norm1")), W(lname(l, "wqkv")), W(lname(l, "wo")), W(lname(l, "norm2")), W(lname(l, "w1")), W(lname(l, "w2"))};
-      LayerG g{G(lname(l, "norm1")), G(lname(l, "wqkv")), G(lname(l, "wo")), G(lname(l, "norm2")), G(lname(l, "w1")), G(lname(l, "w2"))};
+      LayerW w = layer_w(c, l, [&](const std::string& n) { return W(n); });
+      LayerG g = layer_g(c, l, [&](const std::string& n) { return G(n); });
       layer_backward(c, w, g, A.L[l], dx.data(), T);
     }
     lap("backward total (incl. head)");
-    embed_backward(c, G("tok_emb"), G("pos_emb"), seq, dx.data(), T); lap("embed bwd");
+    embed_backward(c, G("tok_emb"), c.llama() ? nullptr : G("pos_emb"), seq, dx.data(), T); lap("embed bwd");
     return loss;
   }
 
@@ -400,9 +463,9 @@ class Model {
     const int d = c.d;
     if (kv.layers.size() != (size_t)c.layers) { if (pos != 0) throw std::runtime_error("KV cache missing"); kv.reset(c); }
     std::vector<float> x((size_t)n * d);
-    embed_forward(c, W("tok_emb"), W("pos_emb"), tok, n, x.data(), pos);
+    embed_forward(c, W("tok_emb"), c.llama() ? nullptr : W("pos_emb"), tok, n, x.data(), pos);
     for (int l = 0; l < c.layers; l++) {
-      LayerW w{W(lname(l, "norm1")), W(lname(l, "wqkv")), W(lname(l, "wo")), W(lname(l, "norm2")), W(lname(l, "w1")), W(lname(l, "w2"))};
+      LayerW w = layer_w(c, l, [&](const std::string& n) { return W(n); });
       if (pos > kv.layers[l].len) throw std::runtime_error("KV cache behind position");
       layer_forward_kv(c, w, x.data(), n, pos, kv.layers[l]);
     }

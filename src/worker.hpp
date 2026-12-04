@@ -977,7 +977,7 @@ class Worker {
       std::vector<int32_t> tok(n); memcpy(tok.data(), in.data(), in.size());
       for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range";
       auto ls = cache_.acquire(acq("emb"), ring, err); if (!ls) return acquire_err(err, "emb", epoch);
-      embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), tok.data(), n, x.data(), pos); i = 1;
+      embed_forward(cf, ls.ws->data("tok_emb"), cf.llama() ? nullptr : ls.ws->data("pos_emb"), tok.data(), n, x.data(), pos); i = 1;
     } else {
       if (in.size() != (size_t)n * d * 4) return "bad activation payload";
       memcpy(x.data(), in.data(), in.size());
@@ -998,7 +998,7 @@ class Worker {
       KVLayer* kv = sp ? &sp->layers[l] : &tmpkv;
       if (pos > kv->len) return "nocache " + std::to_string(kv->len);
       if (sp) { err = ensure_kv(*sp, l, cf); if (!err.empty()) return err; }
-      LayerW w{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))};
+      LayerW w = layer_w(cf, l, [&](const std::string& n) { return ws.data(n); });
       layer_forward_kv(cf, w, x.data(), n, pos, *kv);
     }
     out.assign((const char*)x.data(), x.size() * 4); return "";
@@ -1037,7 +1037,7 @@ class Worker {
       std::vector<int32_t> tok(total); memcpy(tok.data(), rows, rowbytes);
       for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range";
       auto ls = cache_.acquire(acq("emb"), ring, err); if (!ls) return acquire_err(err, "emb", epoch);
-      for (int k = 0; k < B; k++) embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[row0[k]], q[k].n, &x[(size_t)row0[k] * d], q[k].pos);
+      for (int k = 0; k < B; k++) embed_forward(cf, ls.ws->data("tok_emb"), cf.llama() ? nullptr : ls.ws->data("pos_emb"), &tok[row0[k]], q[k].n, &x[(size_t)row0[k] * d], q[k].pos);
       i = 1;
     } else {
       if (rowbytes != (size_t)total * d * 4) return "bad activation payload";
@@ -1065,7 +1065,7 @@ class Worker {
         err = ensure_kv(*ss[k], l, cf); if (!err.empty()) return err;
         refs[k] = SeqRef{q[k].n, q[k].pos, kv};
       }
-      LayerW w{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))};
+      LayerW w = layer_w(cf, l, [&](const std::string& n) { return ws.data(n); });
       layer_forward_kv_multi(cf, w, x.data(), refs);
     }
     out.assign((const char*)x.data(), x.size() * 4); return "";
@@ -1168,7 +1168,7 @@ class Worker {
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
     if (shard.size() < 2 || shard[0] != 'l' || !isdigit((unsigned char)shard[1])) return "";
     const int l = atoi(shard.c_str() + 1);
-    return ws.numel(lname(l, "w1")) == (size_t)cf.d * cf.ff && ws.numel(lname(l, "w2")) == (size_t)cf.ff * cf.d ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet)";
+    return ws.numel(lname(l, "w1")) == (size_t)cf.d * cf.ff && (!cf.llama() || ws.numel(lname(l, "w3")) == (size_t)cf.d * cf.ff) && ws.numel(lname(l, "w2")) == (size_t)cf.ff * cf.d ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet)";
   }
 
   // ====================== training ======================
@@ -1188,8 +1188,8 @@ class Worker {
     return "";
   }
   float* grad(const std::string& tensor, size_t n) { auto& v = tgrad_[tensor]; if (v.size() != n) v.assign(n, 0.f); return v.data(); }
-  static LayerW layer_weights(WeightStore& ws, int l) { return LayerW{ws.data(lname(l, "norm1")), ws.data(lname(l, "wqkv")), ws.data(lname(l, "wo")), ws.data(lname(l, "norm2")), ws.data(lname(l, "w1")), ws.data(lname(l, "w2"))}; }
-  LayerG layer_grads(WeightStore& ws, int l) { auto g = [&](const char* t) { std::string n = lname(l, t); return grad(n, ws.numel(n)); }; return LayerG{g("norm1"), g("wqkv"), g("wo"), g("norm2"), g("w1"), g("w2")}; }
+  static LayerW layer_weights(const Config& cf, WeightStore& ws, int l) { return layer_w(cf, l, [&](const std::string& n) { return ws.data(n); }); }
+  LayerG layer_grads(const Config& cf, WeightStore& ws, int l) { return layer_g(cf, l, [&](const std::string& n) { return grad(n, ws.numel(n)); }); }
   void clear_staged() {
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".next") fs::remove(e.path());
     std::lock_guard<std::mutex> lk(rmu_); std::error_code ec; if (!ramdir_.empty()) for (auto& e : fs::directory_iterator(ramdir_, ec)) if (e.path().extension() == ".next") fs::remove(e.path(), ec);
@@ -1230,7 +1230,7 @@ class Worker {
     std::string f[4]; { size_t a = 0; for (int i = 0; i < 4; i++) { const size_t b = i < 3 ? next.find('|', a) : std::string::npos; f[i] = next.substr(a, b == std::string::npos ? std::string::npos : b - a); a = b == std::string::npos ? next.size() : b + 1; } }
     if (f[0].empty() || f[3].empty()) return "bad chain description";
     const std::string line = (term ? "@" + std::to_string(term) + " " : "") + (lease.empty() ? "" : "~" + lease + " ") + "TCHAIN " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " +
-                             std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " + std::to_string(rid) + " " + std::to_string(g) + " " + std::to_string(h + 1) + " " + std::to_string(m) + " " + std::to_string(S) + " " +
+                             std::to_string(cf.ctx) + " " + ffs(cf) + " " + std::to_string(rid) + " " + std::to_string(g) + " " + std::to_string(h + 1) + " " + std::to_string(m) + " " + std::to_string(S) + " " +
                              std::to_string(T) + " " + std::to_string(scale_bits) + " " + f[3] + " " + after;
     const std::string pl = act + tgt;
     auto r = net::rpc(f[1], atoi(f[2].c_str()), line, &pl, 2000, 600000);   // the next hop does ITS forward, everything after it, and its backward; no lock of ours is held
@@ -1268,13 +1268,13 @@ class Worker {
     std::vector<float> outx((mode == 0 || !has_emb) ? rows * d : 0), losses(mode == 2 ? S : 0);
     for (int s = 0; s < S; s++) {
       std::vector<float> x((size_t)T * d);
-      if (has_emb) { auto ls = cache_.acquire("emb#t", ring, err); if (!ls) return err; embed_forward(cf, ls.ws->data("tok_emb"), ls.ws->data("pos_emb"), &tok[(size_t)s * T], T, x.data(), 0); }
+      if (has_emb) { auto ls = cache_.acquire("emb#t", ring, err); if (!ls) return err; embed_forward(cf, ls.ws->data("tok_emb"), cf.llama() ? nullptr : ls.ws->data("pos_emb"), &tok[(size_t)s * T], T, x.data(), 0); }
       else memcpy(x.data(), &xin[(size_t)s * T * d], (size_t)T * d * 4);
       std::vector<LayerAct> acts(mode == 0 ? 1 : k1 - k0);   // forward-only keeps nothing; backward modes keep this sequence's activations
       for (size_t k = k0; k < k1; k++) {
         auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
-        layer_forward(cf, layer_weights(*ls.ws, atoi(names[k].c_str() + 1)), x.data(), T, acts[mode == 0 ? 0 : k - k0]);
+        layer_forward(cf, layer_weights(cf, *ls.ws, atoi(names[k].c_str() + 1)), x.data(), T, acts[mode == 0 ? 0 : k - k0]);
       }
       if (mode == 0) { memcpy(&outx[(size_t)s * T * d], x.data(), (size_t)T * d * 4); continue; }
       std::vector<float> dx((size_t)T * d);
@@ -1287,9 +1287,9 @@ class Worker {
         auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
         int l = atoi(names[k].c_str() + 1);
-        layer_backward(cf, layer_weights(*ls.ws, l), layer_grads(*ls.ws, l), acts[k - k0], dx.data(), T);
+        layer_backward(cf, layer_weights(cf, *ls.ws, l), layer_grads(cf, *ls.ws, l), acts[k - k0], dx.data(), T);
       }
-      if (has_emb) embed_backward(cf, grad("tok_emb", (size_t)cf.vocab * d), grad("pos_emb", (size_t)cf.ctx * d), &tok[(size_t)s * T], dx.data(), T);
+      if (has_emb) embed_backward(cf, grad("tok_emb", (size_t)cf.vocab * d), cf.llama() ? nullptr : grad("pos_emb", (size_t)cf.ctx * d), &tok[(size_t)s * T], dx.data(), T);
       else memcpy(&outx[(size_t)s * T * d], dx.data(), (size_t)T * d * 4);
     }
     out.assign((const char*)losses.data(), losses.size() * 4); out.append((const char*)outx.data(), outx.size() * 4);
@@ -1331,7 +1331,7 @@ class Worker {
     std::string gpay; gpay.reserve(shard_numel(cf, shard) * 4);
     for (auto& sp : specs) { auto it = tgrad_.find(sp.name); if (it == tgrad_.end() || it->second.size() != spec_numel(sp)) return "no gradient for " + sp.name; gpay.append((const char*)it->second.data(), it->second.size() * 4); }
     unsigned b[5]; { const float f[5] = {h.lr, h.wd, h.b1, h.b2, h.clip_scale}; memcpy(b, f, 20); }
-    const std::string line = (lease.empty() ? "" : "~" + lease + " ") + "TSTAGEGRAD " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " + std::to_string(cf.ctx) + " " + std::to_string(cf.ff) + " " +
+    const std::string line = (lease.empty() ? "" : "~" + lease + " ") + "TSTAGEGRAD " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " + std::to_string(cf.ctx) + " " + ffs(cf) + " " +
                              shard + "@" + std::to_string(want_ver) + " " + std::to_string(step) + " " + std::to_string(b[0]) + " " + std::to_string(b[1]) + " " + std::to_string(b[2]) + " " + std::to_string(b[3]) + " " + std::to_string(b[4]);
     std::vector<std::string> res(reps.size()); std::vector<std::thread> th;
     for (size_t i = 0; i < reps.size(); i++) th.emplace_back([&, i] { auto r = net::rpc(reps[i].first, reps[i].second, line, &gpay, 2000, 120000); if (!r.ok) res[i] = reps[i].first + ":" + std::to_string(reps[i].second) + "(" + r.line + ")"; });
@@ -1438,12 +1438,12 @@ class Worker {
     }
     if (cmd == "WHO") { std::lock_guard<std::mutex> lk(lmu_); return reply("OK " + std::to_string(leader_term_) + " " + leader_host_ + ":" + std::to_string(leader_port_) + " " + leader_http_ + " " + swarm_id_); }
     if (cmd == "INIT") {   // INIT <shard> <seed> <model config> [<version> zero <optimizer step>]: the optional part creates a block grown into a running model
-      uint64_t seed; Config cf; is >> seed >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff;
+      uint64_t seed; Config cf; is >> seed >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf};
       long ver = 0, ostep = -1; std::string zero; is >> ver >> zero >> ostep;
       return status(init(shard, seed, cf, ver, zero == "zero", ostep), std::to_string(ver));
     }
     if (cmd == "GROWSTAGE") {   // GROWSTAGE <shard> <new version> <seed> <old config> <new config>: prepare this copy of the shard for the grown model (nothing changes yet)
-      long nv = 0; uint64_t seed = 0; Config oc, nc; is >> nv >> seed >> oc.vocab >> oc.d >> oc.layers >> oc.heads >> oc.ctx >> oc.ff >> nc.vocab >> nc.d >> nc.layers >> nc.heads >> nc.ctx >> nc.ff;
+      long nv = 0; uint64_t seed = 0; Config oc, nc; is >> nv >> seed >> oc.vocab >> oc.d >> oc.layers >> oc.heads >> oc.ctx >> FfTok{oc} >> nc.vocab >> nc.d >> nc.layers >> nc.heads >> nc.ctx >> FfTok{nc};
       std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); long ostep = -1; const std::string err = grow_stage(shard, nv, seed, oc, nc, ostep);
       return err.empty() ? reply("OK " + std::to_string(ostep)) : reply("ERR " + err);
     }
@@ -1505,7 +1505,7 @@ class Worker {
     if (cmd == "END") { end_session(strtoull(shard.c_str(), nullptr, 10)); return reply("OK"); }
     if (cmd == "RUN") {
       uint64_t sid = strtoull(shard.c_str(), nullptr, 10); int pos, n; Config cf; std::string list;
-      long epoch = -1; is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> epoch;   // epoch: the version of the model to compute with (absent: the live one)
+      long epoch = -1; is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> epoch;   // epoch: the version of the model to compute with (absent: the live one)
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
       try { err = run(cf, sid, pos, n, list, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
       { static const bool fault = [] { const char* e = getenv("SYNCZERO_TEST_FAULT"); return e && std::string(e) == "wrong_compute"; }(); if (fault && out.size() >= 4) out[0] ^= 1; }   // (tests: a node that computes wrongly - the lowest bit of the first float)
@@ -1514,7 +1514,7 @@ class Worker {
     }
     if (cmd == "RUNB") {
       Config cf; cf.vocab = atoi(shard.c_str()); int B = 0; std::string list;
-      long epoch = -1; is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> B >> epoch;
+      long epoch = -1; is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> B >> epoch;
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
       try { err = run_batch(cf, list, B, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1522,7 +1522,7 @@ class Worker {
     }
     if (cmd == "TFWD" || cmd == "TBWD" || cmd == "TSTEP") {
       Config cf; cf.vocab = atoi(shard.c_str()); std::string list; int S = 0, T = 0; unsigned sb = 0;
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> list >> S >> T; if (cmd == "TSTEP") is >> sb;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> S >> T; if (cmd == "TSTEP") is >> sb;
       float scale; memcpy(&scale, &sb, 4);
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
       try { err = train_chain(cmd == "TFWD" ? 0 : cmd == "TBWD" ? 1 : 2, cf, list, S, T, scale, payload, out); } catch (std::exception& e) { err = e.what(); }
@@ -1531,14 +1531,14 @@ class Worker {
     }
     if (cmd == "TCHAIN") {   // TCHAIN <vocab d layers heads ctx ff> <attempt> <group> <hop> <micro-batch> <S> <T> <scale bits> <this hop's shards@versions> <the hops after it | ->
       Config cf; cf.vocab = atoi(shard.c_str()); long rid = 0; int g = 0, h = 0, m = 0, S = 0, T = 0; unsigned sb = 0; std::string specs, rest;
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
       std::string out, err; try { err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, req_lease, specs, rest, payload, out); } catch (std::exception& e) { err = e.what(); }
       if (!err.empty() && err[0] != '@') err = "@" + o_.name + ": " + err;
       return err.empty() ? reply("OK", out) : reply("ERR " + err);
     }
     if (cmd == "TCHAIND") {   // TCHAIND <the TCHAIN arguments>: the same, but the payload only DESCRIBES the windows (one line per sequence) and this node fetches their bytes from the holders of the data shards
       Config cf; cf.vocab = atoi(shard.c_str()); long rid = 0; int g = 0, h = 0, m = 0, S = 0, T = 0; unsigned sb = 0; std::string specs, rest;
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> rid >> g >> h >> m >> S >> T >> sb >> specs >> rest;
       std::string in, out, err;
       try { if (S < 1 || T < 1 || T > cf.ctx) err = "bad batch shape"; else err = windows_input(S, T, payload, in); if (err.empty()) err = chain_hop(cf, rid, g, h, m, S, T, sb, req_term, req_lease, specs, rest, in, out); } catch (std::exception& e) { err = e.what(); }
       if (!err.empty() && err[0] != '@') err = "@" + o_.name + ": " + err;
@@ -1607,7 +1607,7 @@ class Worker {
     }
     if (cmd == "TSTAGE") {   // TSTAGE <cfg..> <shard@ver> <step> <lr> <wd> <b1> <b2> <clip (float bits)> [replica host:port ...]
       Config cf; cf.vocab = atoi(shard.c_str()); std::string spec; long step = 0; unsigned b[5] = {0, 0, 0, 0, 0};
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> spec >> step >> b[0] >> b[1] >> b[2] >> b[3] >> b[4];
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> spec >> step >> b[0] >> b[1] >> b[2] >> b[3] >> b[4];
       float f[5]; memcpy(f, b, 20); AdamHyper h{f[0], f[1], f[2], f[3], f[4], (int)step};
       std::vector<std::pair<std::string, int>> reps; std::string r; while (is >> r) { auto c = r.rfind(':'); if (c != std::string::npos) reps.emplace_back(r.substr(0, c), atoi(r.c_str() + c + 1)); }
       auto at = spec.find('@'); std::string sh_ = spec.substr(0, at), failed, err;
@@ -1616,7 +1616,7 @@ class Worker {
     }
     if (cmd == "TSTAGEGRAD") {   // TSTAGEGRAD <cfg..> <shard@ver> <step> <lr> <wd> <b1> <b2> <clip (float bits)> + the shard's gradient as payload: a replica computes the same update as the primary
       Config cf; cf.vocab = atoi(shard.c_str()); std::string spec; long step = 0; unsigned b[5] = {0, 0, 0, 0, 0};
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff >> spec >> step >> b[0] >> b[1] >> b[2] >> b[3] >> b[4];
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> spec >> step >> b[0] >> b[1] >> b[2] >> b[3] >> b[4];
       float f[5]; memcpy(f, b, 20); AdamHyper h{f[0], f[1], f[2], f[3], f[4], (int)step};
       const auto at = spec.find('@'); std::string err;
       try { err = stage_from_gradient(cf, spec.substr(0, at), atol(spec.c_str() + at + 1), step, h, payload); } catch (std::exception& e) { err = e.what(); }

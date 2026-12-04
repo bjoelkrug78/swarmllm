@@ -23,9 +23,9 @@ inline Config grown_config(const Config& c, const GrowSpec& g) { Config n = c; n
 
 // One tensor of a block that already existed, in the model grown to nc.ff (`name` = its name there, `ov` = the old tensor).
 inline std::vector<float> grow_block_tensor(const Config& oc, const Config& nc, const std::string& name, const std::string& part, const std::vector<float>& ov, bool weights, uint64_t seed) {
-  if (nc.ff == oc.ff || (part != "w1" && part != "w2")) return ov;
+  if (nc.ff == oc.ff || (part != "w1" && part != "w2" && part != "w3")) return ov;
   std::vector<float> v((size_t)nc.d * nc.ff, 0.f);
-  if (part == "w1") {   // [d, ff]: extra columns, random for weights, zero for moments
+  if (part == "w1" || part == "w3") {   // [d, ff]: extra columns, random for weights, zero for moments
     if (weights) init_tensor(nc, name, v.data(), v.size(), seed);
     for (int r = 0; r < oc.d; r++) std::copy(ov.begin() + (size_t)r * oc.ff, ov.begin() + (size_t)(r + 1) * oc.ff, v.begin() + (size_t)r * nc.ff);
   } else std::copy(ov.begin(), ov.end(), v.begin());   // w2 [ff, d]: extra rows at the end stay zero

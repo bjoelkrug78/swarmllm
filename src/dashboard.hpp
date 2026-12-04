@@ -92,7 +92,7 @@ function render(s){
   var dd=s.data||{};if(dd.shards>0)c.appendChild(card('corpus in the swarm',hs(dd.bytes),dd.shards+' chunks, '+dd.copies_min+'+ copies each'+(dd.under_replicated?' ('+dd.under_replicated+' being copied)':'')+(dd.lost?' - '+dd.lost+' LOST':'')));
   var md=s.model||{},tt=s.totals||{},au=s.audit||{},nowT=Date.now(),trRate=0;
   if(prevT&&tt.trained_tokens>=prevT.v&&nowT>prevT.t)trRate=(tt.trained_tokens-prevT.v)/((nowT-prevT.t)/1000);prevT={t:nowT,v:tt.trained_tokens||0};
-  if(md.params>0)c.appendChild(card('network size',hm(md.params)+' parameters',md.layers+' layers, d='+md.d_model+' · version '+md.version));
+  if(md.params>0)c.appendChild(card('network size',hm(md.params)+' parameters',md.layers+' layers, d='+md.d_model+(md.arch==='llama'?' · llama blocks':'')+' · version '+md.version));
   if(tt.trained_tokens>=0)c.appendChild(card('trained on',hm(tt.trained_tokens)+' tokens',trRate>0?hm(trRate)+' tokens/s now':'idle'));
   if(tt.requests>=0)c.appendChild(card('answered',hm(tt.served_new_tokens||0)+' tokens',(tt.requests||0)+' requests · '+(tt.serve_tok_s_60s||0).toFixed(1)+' tokens/s over the last minute'));
   if(au.runs>0||(au.distrusted&&au.distrusted.length))c.appendChild(card('audits',au.runs+' runs',(au.mismatches||0)+' mismatches'+((au.distrusted||[]).length?' · distrusted: '+au.distrusted.join(', '):'')));

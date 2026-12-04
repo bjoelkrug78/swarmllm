@@ -50,7 +50,7 @@ class Cluster {
       std::ofstream(root + "/node" + std::to_string(i) + "/node.txt") << "quota_bytes " << q << "\n";
     }
     std::ofstream f(root + "/cluster.txt");
-    f << "config " << c.vocab << ' ' << c.d << ' ' << c.layers << ' ' << c.heads << ' ' << c.ctx << ' ' << c.ff << "\nnodes " << n_nodes << "\n";
+    f << "config " << c.vocab << ' ' << c.d << ' ' << c.layers << ' ' << c.heads << ' ' << c.ctx << ' ' << ffs(c) << "\nnodes " << n_nodes << "\n";
   }
 
   // ram = true: read each node's weights into private memory instead of mapping the file. A mapped file is written back by the OS
@@ -60,7 +60,7 @@ class Cluster {
   void open(const std::string& r, bool ram = false) {
     ram_resident = ram; root = r; std::ifstream f(root + "/cluster.txt"); std::string k; int n = 0;
     while (f >> k) {
-      if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
+      if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> FfTok{cfg};
       else if (k == "nodes") f >> n;
     }
     if (n <= 0) throw std::runtime_error("bad cluster manifest in " + root);

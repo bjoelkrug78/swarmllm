@@ -28,6 +28,10 @@ using namespace swarm;
 static std::vector<std::string> A;
 static std::string opt(const char* k, const char* def) { for (size_t i = 0; i + 1 < A.size(); i++) if (A[i] == k) return A[i + 1]; return def; }
 static std::string opt(const char* k, const std::string& def) { return opt(k, def.c_str()); }
+static int arch_opt() {   // --arch classic|llama (0|1): the block architecture of a new swarm
+  const std::string a = opt("--arch", "classic"); if (a == "classic" || a == "0") return 0; if (a == "llama" || a == "1") return 1;
+  fprintf(stderr, "--arch: classic (learned positions, GELU) or llama (rotary positions, SwiGLU), not '%s'\n", a.c_str()); exit(2);
+}
 static double optd(const char* k, double def) { return atof(opt(k, std::to_string(def).c_str()).c_str()); }
 static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
 static std::string resolve_http(const std::string& given);   // (below: the leader's API address, from any node's, or found on the network)
@@ -112,7 +116,7 @@ static int cmd_backup() {
     std::vector<std::string> vd; for (auto& d : drives) vd.push_back(volume_dir(d, name));
     const bool hashes = has_flag("--verify"); backup::Check c = backup::check(vd, hashes, [](const std::string& s) { printf("  %s\n", s.c_str()); });
     if (c.id.empty()) { for (auto& p : c.problems) fprintf(stderr, "  %s\n", p.c_str()); return 1; }
-    std::istringstream cs(c.h.config); Config cf; cs >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> cf.ff;
+    std::istringstream cs(c.h.config); Config cf; cs >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf};
     char when[40] = ""; time_t t = (time_t)c.h.created; struct tm tmv; if (os::local_time(t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
     printf("backup %s of swarm %.8s, made %s: model d=%d, %d layers, %d heads, context %d, ff %d (%zu parameters), version %ld, optimizer step %ld%s%s\n", c.id.c_str(), c.h.swarm_id.c_str(), when, cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, count_params(cf), c.h.version, c.h.step,
            c.h.weights_only ? ", weights only" : ", with the Adam state", c.h.corpus ? ", with the corpus" : "");
@@ -128,10 +132,10 @@ static int cmd_backup() {
   const std::string http = resolve_http(opt("--master", ""));
   std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config"); if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
-  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num();
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0);
   if (st.get("health").s == "red") throw std::runtime_error("the model is not complete (health RED): wake the swarm first - start more nodes");
   backup::Header h; h.id = net::random_id().substr(0, 16); h.swarm_id = st.get("master").get("swarm_id").s; h.created = (long)time(nullptr); h.replication = (int)st.get("replication").num(2); h.weights_only = weights_only; h.corpus = corpus;
-  h.config = std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff);
+  h.config = std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + ffs(c);
   std::vector<std::string> given; for (auto& d : drives) given.push_back(d);
   backup::Writer w(h, name, given, maxv, [&](int n) -> std::string {   // the volume is full: ask for the next drive (when there is somebody to ask)
     if (!os::is_tty(0)) return ""; fprintf(stderr, "\nvolume %d is full. Connect the next drive and type its directory (q to stop): ", n - 1); fflush(stderr);
@@ -185,7 +189,7 @@ static int cmd_restore() {
   std::vector<std::string> vd; for (auto& d : drives) vd.push_back(volume_dir(d, name));
   backup::Check c = backup::check(vd, true, [](const std::string& s) { printf("  %s\n", s.c_str()); });
   if (!c.complete) { for (auto& p : c.problems) fprintf(stderr, "  PROBLEM: %s\n", p.c_str()); fprintf(stderr, "this is not the whole backup (or it is damaged): give every drive of it\n"); return 1; }
-  std::istringstream cs(c.h.config); Config bc; cs >> bc.vocab >> bc.d >> bc.layers >> bc.heads >> bc.ctx >> bc.ff;
+  std::istringstream cs(c.h.config); Config bc; cs >> bc.vocab >> bc.d >> bc.layers >> bc.heads >> bc.ctx >> FfTok{bc};
   const std::string http = resolve_http(opt("--master", "")); Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
   if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff) {
@@ -240,7 +244,7 @@ static int cmd_push(const std::string& local_dir, const std::string& master_http
   const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
   if ((int)cj.get("vocab").num() != c.vocab || (int)cj.get("d").num() != c.d || (int)cj.get("layers").num() != c.layers || (int)cj.get("heads").num() != c.heads || (int)cj.get("ctx").num() != c.ctx || (int)cj.get("ff").num() != c.ff)
-    throw std::runtime_error("model config mismatch: cluster " + cj.dump() + " vs local vocab=" + std::to_string(c.vocab) + " d=" + std::to_string(c.d) + " layers=" + std::to_string(c.layers) + " heads=" + std::to_string(c.heads) + " ctx=" + std::to_string(c.ctx) + " ff=" + std::to_string(c.ff));
+    throw std::runtime_error("model config mismatch: cluster " + cj.dump() + " vs local vocab=" + std::to_string(c.vocab) + " d=" + std::to_string(c.d) + " layers=" + std::to_string(c.layers) + " heads=" + std::to_string(c.heads) + " ctx=" + std::to_string(c.ctx) + " ff=" + ffs(c));
   { auto ltk = load_tokenizer(tokenizer_file(local_dir)); const Json& tj = st.get("master").get("tokenizer"); const std::string have = ltk ? ltk->hash() : "", want = tj.is_null() ? "" : tj.get("hash").s;   // a model and a swarm read the same tokens, or not at all
     if (have != want) throw std::runtime_error(want.empty() ? "this model has a tokenizer, the swarm's model is byte-level" : have.empty() ? "the swarm's model reads tokens (tokenizer " + want.substr(0, 16) + ") and " + local_dir + " has no tokenizer.bpe: it would not mean the same" : "this model's tokenizer (" + have.substr(0, 16) + ") is not the swarm's (" + want.substr(0, 16) + ")"); }
   std::map<std::string, std::pair<std::string, int>> addr;   // alive nodes
@@ -403,7 +407,7 @@ static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0f
 static int cmd_pull(const std::string& local_dir, const std::string& master_http) {
   Json st = Json::parse(http_call(master_http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
-  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num();
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0);
   if (!std::filesystem::exists(local_dir + "/cluster.txt")) Cluster::create(local_dir, c, 1);
   if (!st.get("master").get("tokenizer").is_null()) { const std::string txt = http_call(master_http, "GET", "/tokenizer"); std::ofstream(tokenizer_file(local_dir), std::ios::binary) << txt; }   // a model that reads tokens comes with its tokenizer
   Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver());
@@ -434,7 +438,7 @@ static bool print_hibernation(const std::string& dir) {
   std::string k, swarm_id, args; bool intent = false; long version = -1; int shards = 0, R = 0; Config c;
   { std::ifstream g(dir + "/swarm.id"); g >> swarm_id; }
   while (f >> k) {
-    if (k == "config") f >> c.vocab >> c.d >> c.layers >> c.heads >> c.ctx >> c.ff; else if (k == "replication") f >> R;
+    if (k == "config") f >> c.vocab >> c.d >> c.layers >> c.heads >> c.ctx >> FfTok{c}; else if (k == "replication") f >> R;
     else if (k == "swarm_id") { std::string s; f >> s; if (swarm_id.empty()) swarm_id = s; }
     else if (k == "train_intent") { std::string r; std::getline(f, r); args = intent::normalize(r); intent = true; }
     else if (k == "shard") { std::string n; int created = 0; long v = 0; f >> n >> created >> v; shards++; version = std::max(version, v); }
@@ -527,7 +531,7 @@ static void print_cluster(const Json& s) {
       printf("AUDIT   %ld audits (one every %.0f s: all holders of a shard compute the same input, the answers are compared), %ld wrong answers, %ld disputes%s%s\n", (long)au.get("runs").num(), au.get("interval_s").num(), (long)au.get("mismatches").num(), (long)au.get("disputes").num(), dl.empty() ? "" : (" | DISTRUSTED (the owner may forgive: ctl forgive NODE): " + dl).c_str(), au.get("last").s.empty() ? "" : (" | last: " + au.get("last").s).c_str()); } }
   { const auto& md = s.get("model"); const auto& cf = s.get("config"); const auto& tt = s.get("totals"); const auto& tr = s.get("training"); const auto& nt = s.get("network");   // how big the network is, what it has done in total, how fast it works now
     auto big = [](double v) { char b[32]; if (v >= 1e9) snprintf(b, sizeof b, "%.2f B", v / 1e9); else if (v >= 1e6) snprintf(b, sizeof b, "%.2f M", v / 1e6); else if (v >= 1e3) snprintf(b, sizeof b, "%.1f K", v / 1e3); else snprintf(b, sizeof b, "%.0f", v); return std::string(b); };
-    if (!md.is_null() && md.get("params").num() > 0) printf("MODEL   %s parameters (%d layers, d %d, ctx %d, vocab %d), %s per copy | %d of %d nodes alive, %d threads, disk quota %s\n", big(md.get("params").num()).c_str(), (int)md.get("layers").num(), (int)md.get("d_model").num(), (int)cf.get("ctx").num(), (int)cf.get("vocab").num(),
+    if (!md.is_null() && md.get("params").num() > 0) printf("MODEL   %s parameters (%d layers, d %d, ctx %d, vocab %d%s), %s per copy | %d of %d nodes alive, %d threads, disk quota %s\n", big(md.get("params").num()).c_str(), (int)md.get("layers").num(), (int)md.get("d_model").num(), (int)cf.get("ctx").num(), (int)cf.get("vocab").num(), md.get("arch").s == "llama" ? ", llama blocks" : "",
         hs(md.get("bytes").num()).c_str(), (int)nt.get("nodes_alive").num(), (int)nt.get("nodes_total").num(), (int)nt.get("threads_configured").num(), nt.get("disk_quota_unlimited_nodes").b ? "unlimited+" : hs(nt.get("disk_quota_bytes").num()).c_str());
     if (!tt.is_null()) {
       printf("TOTALS  trained on %s tokens in all (%s steps in the last run) | served %ld requests: %s prompt + %s generated tokens\n", big(tt.get("trained_tokens").num()).c_str(), big(tr.get("step").num()).c_str(), (long)tt.get("requests").num(), big(tt.get("served_prompt_tokens").num()).c_str(), big(tt.get("served_new_tokens").num()).c_str());
@@ -909,7 +913,7 @@ int main(int argc, char** argv) {
     if (A[0] == "probe") return cmd_probe();
     if (A[0] == "chat") return cmd_chat();
     if (A[0] == "cluster-init") {
-      Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+      Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); c.arch = arch_opt();
       std::string owner_pk; std::filesystem::create_directories(opt("--dir", ""));
       if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", opt("--dir", "") + "/owner.key"));
       const std::string tokt = tokenizer_option(c);
@@ -1042,7 +1046,7 @@ int main(int argc, char** argv) {
           if (is_new) {   // nothing there: create it. (A random pause and one more look first: two nodes started together must not both create the swarm.)
             static std::mt19937 rng{std::random_device{}()}; std::this_thread::sleep_for(std::chrono::milliseconds(std::uniform_int_distribution<int>(0, 2000)(rng)));
             if (!beacon::discover(2.5, false).empty()) continue;   // somebody else created it meanwhile: the loop above now tells this node so
-            Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+            Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); c.arch = arch_opt();
             const int R = (int)optd("--replication", 2);
             std::string owner_pk; std::filesystem::create_directories(wo.dir);
             if (!has_flag("--no-owner")) owner_pk = make_owner_key(opt("--owner-key-out", wo.dir + "/owner.key"));
@@ -1149,7 +1153,7 @@ int main(int argc, char** argv) {
   try {
     if (cmd == "init") {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4);
-      c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);
+      c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d); c.arch = arch_opt();
       std::unique_ptr<bpe::Tokenizer> tk; const std::string tkf = opt("--tokenizer", "");   // a model with a tokenizer has its vocabulary: the tokenizer's symbols
       if (!tkf.empty()) { tk = load_tokenizer(tkf, true); c.vocab = tk->vocab(); }
       int nodes = (int)optd("--nodes", 1);

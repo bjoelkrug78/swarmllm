@@ -7,7 +7,7 @@
 //   * an update: before the folders are swapped, the NEW program is asked which formats it reads (`synczero version` prints a line "formats: state S node N proto P"); a release that cannot read what is on disk is
 //     refused (a downgrade over data that a newer release has changed)
 // An OLDER format is migrated by the newer program at its start: first a copy of every file the migration touches is kept (migrations/N-from-to-to/), then the files are changed, then the FORMAT file; if the
-// release is rolled back (src/update.hpp), the copy is put back first, so that the older program can read its data again. No migration exists yet (every format is 1); the machinery is tested with a made-up one.
+// release is rolled back (src/update.hpp), the copy is put back first, so that the older program can read its data again. The state is format 2 only for a swarm of arch 1 (an older program refuses it; a swarm of the original architecture stays format 1 and no file is migrated). No migration of a directory exists yet (node format 1); the machinery is tested with a made-up one.
 #pragma once
 #include <cstdlib>
 #include <filesystem>
@@ -21,7 +21,9 @@ namespace swarm::formats {
 namespace fs = std::filesystem;
 
 inline int env_int(const char* name, int dflt) { const char* e = getenv(name); return e && *e ? atoi(e) : dflt; }
-inline int kState() { return env_int("SYNCZERO_TEST_STATE_FORMAT", 1); }    // master.txt (the replicated state of the swarm)
+inline int kState() { return env_int("SYNCZERO_TEST_STATE_FORMAT", 2); }    // master.txt (the replicated state of the swarm): the newest format this program reads. Format 2: the config carries an architecture (arch 1, Llama-style blocks)
+// The format a state is WRITTEN in: the oldest one that can say everything in it, so that a swarm of the original architecture can still be read by older programs (tests: the env switch says it).
+inline int state_write_format(int arch) { return getenv("SYNCZERO_TEST_STATE_FORMAT") ? kState() : (arch ? 2 : 1); }
 inline int kNode() { return env_int("SYNCZERO_TEST_NODE_FORMAT", 1); }      // a node's data directory
 inline int kProto() { return env_int("SYNCZERO_TEST_PROTO", 1); }           // the heartbeat and the commands between nodes
 inline int kMinProto() { return env_int("SYNCZERO_TEST_MIN_PROTO", 1); }    // the oldest protocol this program still talks to
