@@ -18,7 +18,7 @@ PORT=17610
 echo "== 1) a node meant to be reached from outside asks for its ports"
 $T node --dir $D/n1 --disk 1G --ram 256M --threads 2 --port $PORT --control-port $((PORT+1)) --advertise localhost --new --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --replication 1 > $D/n1.log 2>&1 & NP[1]=$!
 for i in $(seq 1 60); do [ -s $D/n1/api.port ] && break; sleep 1; done; API=127.0.0.1:$(cat $D/n1/api.port 2>/dev/null)
-for i in $(seq 1 30); do grep -q "AddPortMapping" $D/gateway.log 2>/dev/null && [ "$(grep -c AddPortMapping $D/gateway.log)" -ge 2 ] && break; sleep 1; done
+for i in $(seq 1 30); do grep "AddPortMapping" $D/gateway.log 2>/dev/null | grep -q "<NewExternalPort>$((PORT+1))</NewExternalPort>" && break; sleep 1; done   # (the worker port is asked for first, at start, and again with the control port by the renewing thread)
 grep -q "the router forwards port $PORT (UPnP): this node is reachable at 127.0.0.1:$PORT" $D/n1.log && ok "the node says: '$(grep -m1 'router forwards' $D/n1.log | cut -c1-140)'" || bad "no 'router forwards' line: $(grep -i router $D/n1.log | head -2)"
 grep "AddPortMapping" $D/gateway.log | grep -q "<NewExternalPort>$PORT</NewExternalPort>.*<NewInternalClient>192.168.1.50</NewInternalClient>" && ok "the router was asked for the worker port $PORT (internal client 192.168.1.50)" || bad "no mapping for the worker port"
 grep "AddPortMapping" $D/gateway.log | grep -q "<NewExternalPort>$((PORT+1))</NewExternalPort>" && ok "and for the control port $((PORT+1))" || bad "no mapping for the control port"
