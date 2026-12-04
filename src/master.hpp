@@ -1158,8 +1158,11 @@ class Master {
   }
 
   Json trainer_list_locked() { Json a = Json::array(); for (auto& [id, pk] : trainers_) a.push(Json::object().set("node", id).set("label", net::disp(id)).set("pk", pk)); return a; }
-  Json status() {
-    std::lock_guard<std::mutex> lk(mu_);
+  // /status lists at most SYNCZERO_STATUS_NODES nodes (default 300: dead ones first up to a third of it, then alive ones); the totals count them all. At 100,000 nodes the full list is 97 MB and takes 3 s to make while the
+  // leader's state is locked (tests/bench_scale.cpp): a dashboard that polls every second must not ask for that. /status/full lists every node.
+  static size_t status_nodes_cap() { const char* e = getenv("SYNCZERO_STATUS_NODES"); const long v = e ? atol(e) : 300; return v > 0 ? (size_t)v : 300; }
+  Json status(bool full = false) {
+    std::lock_guard<std::mutex> lk(mu_); const size_t ncap = status_nodes_cap(); size_t listed_alive = 0, listed_dead = 0;
     size_t total_quota = 0, model_bytes = 0; bool unlimited = false; int nalive = 0;
     Json nj = Json::array(), sj = Json::array(); bool any_lost = false, any_deg = false;
     size_t net_used = 0, net_ramq = 0, net_ramu = 0, net_fs_free = 0, net_fs_total = 0; int net_threads = 0; size_t net_hw = 0; std::set<std::string> machines, filesystems;
@@ -1168,6 +1171,8 @@ class Master {
         net_used += n.used; net_ramq += n.ram_quota; net_ramu += n.ram_weights + n.ram_kv; net_threads += n.threads;
         if (machines.insert(n.host).second) net_hw += n.cores;                                              // hardware threads: count each machine once
         if (filesystems.insert(n.host + "#" + std::to_string(n.fs_id)).second) { net_fs_free += n.fs_free; net_fs_total += n.fs_total; } }   // free space: each distinct filesystem once
+      if (!full && nodes.size() > ncap) { if (a ? listed_alive >= ncap : listed_dead >= std::max<size_t>(1, ncap / 3)) continue; }   // (over the cap: not listed, but counted above)
+      (a ? listed_alive : listed_dead)++;
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
       Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
       nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("address", n.host + ":" + std::to_string(n.port)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("availability", std::round(n.avail * 1000) / 1000).set("rtt_ms", rtt_json(n)).set("located", n.has_loc).set("lat", n.has_loc ? n.lat : 0.0).set("lon", n.has_loc ? n.lon : 0.0).set("place", n.place).set("address", n.host + ":" + std::to_string(n.port))
@@ -1180,12 +1185,12 @@ class Master {
     }
     for (auto& shard : shard_names(cfg)) {
       Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);
-      Json copies = Json::array(); int fresh = 0;
+      Json copies = Json::array(); int fresh = 0, ncopies = 0;
       for (auto& [nm, n] : nodes) { auto it = n.shards.find(shard); if (it == n.shards.end()) continue; bool f = alive(n) && it->second >= s.version; fresh += f;
-        copies.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("version", it->second).set("alive", alive(n)).set("fresh", f)); }
+        if (full || copies.a.size() < 24) copies.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("version", it->second).set("alive", alive(n)).set("fresh", f)); ncopies++; }   // (a shard held by thousands of nodes lists 24 of them; "copies_total" counts all)
       const char* h = !s.created ? "pending" : fresh >= R ? "ok" : fresh >= 1 ? "degraded" : "lost";
       any_lost |= (s.created && fresh == 0); any_deg |= (!s.created || fresh < R);
-      sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies", copies));
+      sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies_total", ncopies).set("copies", copies));
     }
     Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
@@ -1198,7 +1203,7 @@ class Master {
     perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);
     Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff).set("arch", cfg.arch).set("kv_heads", cfg.kv_heads());
     Json net = Json::object();
-    net.set("nodes_alive", nalive).set("nodes_total", nodes.size()).set("machines", machines.size()).set("threads_configured", net_threads).set("hw_threads_total", net_hw)
+    net.set("nodes_alive", nalive).set("nodes_total", nodes.size()).set("nodes_listed", listed_alive + listed_dead).set("machines", machines.size()).set("threads_configured", net_threads).set("hw_threads_total", net_hw)
         .set("disk_quota_bytes", total_quota).set("disk_quota_unlimited_nodes", unlimited).set("disk_used_bytes", net_used)
         .set("ram_quota_bytes", net_ramq).set("ram_in_use_bytes", net_ramu)
         .set("machine_fs_free_bytes", net_fs_free).set("machine_fs_total_bytes", net_fs_total)
@@ -1272,6 +1277,7 @@ class DistBackend : public Backend {
     g_served.version = ses.version; g_served.moved = ses.moves;
   }
   Json status() override { return m_.status(); }
+  Json status_full() override { return m_.status(true); }
   const bpe::Tokenizer* tokenizer() override { return m_.tokenizer(); }
   Admission admit(const Headers& h, int prompt_tokens, int max_tokens) override { return m_.admit_request(h, prompt_tokens, max_tokens); }
   void settle(const Admission& a, int prompt_tokens, int new_tokens) override { m_.settle_request(a, prompt_tokens, new_tokens); }

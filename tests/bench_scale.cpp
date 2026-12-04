@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
   auto t0 = std::chrono::steady_clock::now(); m.pass(); const double tp = secs(t0);
   t0 = std::chrono::steady_clock::now(); m.pass(); const double tp2 = secs(t0);
   t0 = std::chrono::steady_clock::now(); std::string js; js = m.status().dump(); const double ts = secs(t0);
+  if (getenv("BENCH_KEYS")) { Json st = m.status(); if (st.t == Json::Obj) for (auto& kv : st.o) printf("  /status key %-14s %9.1f KB\n", kv.first.c_str(), kv.second.dump().size() / 1e3); }
   printf("N=%d nodes, C=%d chunks x %d copies: repair pass %.3f s (second: %.3f s), status JSON %.3f s (%.1f MB)\n", N, C, R, tp, tp2, ts, js.size() / 1e6);
   std::filesystem::remove_all(dir); return 0;
 }

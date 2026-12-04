@@ -78,7 +78,7 @@ function render(s){
   var m=s.master||{},n=s.network||{},p=s.perf||{};
   $('title').textContent='synczero'+(m.name?' · '+m.name:'');
   var h=$('health');h.textContent=(s.maintenance?'MAINTENANCE':(s.health||'?'));h.className='badge '+(s.maintenance?'yellow':(s.health||''));
-  $('sub').textContent='replication R='+s.replication+' · master '+(m.address||'?')+' · up '+dur(m.uptime_s)+' · rss '+hs(m.rss_bytes);
+  $('sub').textContent='replication R='+s.replication+' · master '+(m.address||'?')+' · up '+dur(m.uptime_s)+' · rss '+hs(m.rss_bytes)+(n.nodes_listed&&n.nodes_listed<n.nodes_total?' · listing '+n.nodes_listed+' of '+n.nodes_total+' nodes':'');
   var c=$('cards');c.textContent='';
   var lf=s.life||{};if(lf.state)c.appendChild(card('the model',lf.state==='awake'?'awake':'waking',(lf.train_intent?'trains by itself: '+(lf.training==='auto'?'running':lf.training==='waiting'?'waiting':lf.training):'training: '+lf.training)+(lf.note?' · '+lf.note:'')));
   c.appendChild(card('nodes alive',n.nodes_alive+' / '+n.nodes_total,n.machines+' machine(s)'));

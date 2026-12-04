@@ -196,6 +196,7 @@ class Server {
     { std::string out; int code = 200; if (be_.admin(method, path, body, hdr, out, code)) return respond(fd, code, out); }
     if (method == "GET" && path == "/metrics") { std::string h = be_.metrics(); if (!h.empty()) return respond(fd, 200, h, "text/plain; version=0.0.4; charset=utf-8"); }
     if (method == "GET" && (path == "/ui" || path == "/")) { std::string h = be_.ui(); if (!h.empty()) return respond(fd, 200, h, "text/html; charset=utf-8"); }
+    if (method == "GET" && path == "/status/full") return respond(fd, 200, be_.status_full().dump());
     if (method == "GET" && (path == "/status" || path == "/health")) return respond(fd, 200, be_.status().dump());
     if (method == "GET" && path == "/v1/models") {
       Json d = Json::array(); d.push(Json::object().set("id", name_).set("type", "model").set("object", "model").set("display_name", name_));

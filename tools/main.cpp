@@ -1164,8 +1164,8 @@ int main(int argc, char** argv) {
         for (;;) { Json w; try { w = Json::parse(http_call(addr, "GET", "/status")); } catch (std::exception& e) { printf("\033[H\033[2Jcannot reach %s: %s\n", addr.c_str(), e.what()); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }
           printf("\033[H\033[2J"); print_cluster(w); fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(1)); }
       }
-      Json s = Json::parse(http_call(addr, "GET", "/status"));
-      if (what == "health") puts(s.get("health").s.c_str()); else print_cluster(s);
+      Json s = Json::parse(http_call(addr, "GET", has_flag("--all") ? "/status/full" : "/status"));   // (a big swarm's /status lists a few hundred nodes: --all lists them all)
+      if (what == "health") puts(s.get("health").s.c_str()); else { print_cluster(s); const Json& nt = s.get("network"); if (nt.get("nodes_total").num() > nt.get("nodes_listed").num() && nt.get("nodes_listed").num() > 0) printf("(%d of %d nodes are listed here: `synczero ctl status --all` lists every one)\n", (int)nt.get("nodes_listed").num(), (int)nt.get("nodes_total").num()); }
       return 0;
     }
   } catch (std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }

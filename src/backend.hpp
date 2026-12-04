@@ -33,6 +33,7 @@ struct Backend {
   // Append up to max_new sampled bytes after `toks`; emit(byte) returns false to stop. May throw.
   virtual void generate(std::vector<int> toks, int max_new, float temp, int top_k, std::mt19937_64& rng, const std::function<bool(int)>& emit) = 0;
   virtual Json status() = 0;
+  virtual Json status_full() { return status(); }   // every node listed (a big swarm's /status lists a few hundred)
   virtual std::string describe() = 0;
   virtual std::string ui() { return ""; }   // optional HTML page served at /ui
   virtual std::string metrics() { return ""; }   // optional Prometheus text served at /metrics
