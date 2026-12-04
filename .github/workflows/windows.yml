@@ -39,3 +39,7 @@ jobs:
           echo "::error title=windows diag::${msg}"
           msg=$(cat out/test_errors.txt out/main_errors.txt 2>/dev/null | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=windows program::${msg}"
+      - name: verdict (the job fails when the program or a test did not compile)
+        if: always()
+        run: |
+          if ! grep -q "^main.cpp exit 0" out/log.txt || grep -q "did not compile" out/log.txt; then echo "::error title=windows verdict::the program or a test did not compile - see the annotations above"; exit 1; fi
