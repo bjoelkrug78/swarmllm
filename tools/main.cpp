@@ -35,6 +35,8 @@ static int arch_opt() {   // --arch classic|llama (0|1): the block architecture 
 static double optd(const char* k, double def) { return atof(opt(k, std::to_string(def).c_str()).c_str()); }
 static void apply_arch(Config& c) {   // --arch and --kv-heads of a new swarm (they cannot be changed afterwards)
   c.arch = arch_opt(); const int kv = (int)optd("--kv-heads", 0);
+  bool given_ff = false; for (auto& a : A) if (a == "--ff") given_ff = true;
+  if (c.llama() && !given_ff) c.ff = ((8 * c.d / 3) + 31) / 32 * 32;   // SwiGLU has three MLP matrices: 8/3 d gives the parameters of the classic 4 d
   if (c.heads <= 0 || c.d % c.heads) { fprintf(stderr, "--d %d is not a multiple of --heads %d\n", c.d, c.heads); exit(2); }
   if (c.llama() && (c.d / c.heads) % 2) { fprintf(stderr, "--arch llama needs an even head size (d / heads = %d): rotary positions rotate pairs\n", c.d / c.heads); exit(2); }
   if (kv > 0) {
@@ -863,7 +865,10 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
     else if (what[0] == 'c' || what[0] == 'C') {
       printf("\nThe model starts small and grows by itself as the swarm gets more room. Its shape (it can be left as it is):\n");
       const std::string d = ask("  width of the model (d)", "128"), layers = ask("  layers", "4"), heads = ask("  attention heads (must divide the width)", "4"), ctx = ask("  context length", "128"), rep = ask("  copies of every piece (replication)", "2");
-      a.push_back("--new"); for (auto& kv : std::vector<std::pair<const char*, std::string>>{{"--d", d}, {"--layers", layers}, {"--heads", heads}, {"--ctx", ctx}, {"--replication", rep}}) { a.push_back(kv.first); a.push_back(kv.second); }
+      const std::string arch = ask("  block architecture: llama (rotary positions, SwiGLU, like today's open models) or classic", "llama"); const int hn = atoi(heads.c_str());
+      const std::string kvh = arch == "llama" ? ask("  key/value heads (fewer than the attention heads: less memory per conversation; must divide them)", hn > 1 && hn % 2 == 0 ? std::to_string(hn / 2) : heads) : "";
+      a.push_back("--new"); for (auto& kv : std::vector<std::pair<const char*, std::string>>{{"--d", d}, {"--layers", layers}, {"--heads", heads}, {"--ctx", ctx}, {"--replication", rep}, {"--arch", arch}}) { a.push_back(kv.first); a.push_back(kv.second); }
+      if (!kvh.empty() && kvh != heads) { a.push_back("--kv-heads"); a.push_back(kvh); }
       printf("\nThe swarm's OWNER KEY will be written to %s/owner.key: whoever holds that file can train, push to and administer the swarm. Keep a copy somewhere safe.\n", dir.c_str());
     }
   }
@@ -956,7 +961,7 @@ int main(int argc, char** argv) {
       } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     }
     if (A[0] == "logrotate") {   // synczero logrotate FILE...: each file longer than SYNCZERO_LOG_MAX (default 64M) is copied to FILE.1 (older: .2 ...; SYNCZERO_LOG_KEEP, default 3) and truncated in place - for logs of programs that hold them open (nohup ... >> FILE)
-      int n = 0; for (size_t i = 1; i < A.size(); i++) if (logrotate::rotate_if_big(A[i])) { printf("rotated %s\n", A[i].c_str()); n++; } return 0; }
+      for (size_t i = 1; i < A.size(); i++) if (logrotate::rotate_if_big(A[i])) printf("rotated %s\n", A[i].c_str()); return 0; }
     if (A[0] == "link") {   // synczero link --host PUBLIC_HOST --port WORKER_PORT [--dir NODE_DIR]: the join link of THIS node as a seed - hand it to whoever should join: they check that the node they reach has this node's key
       const std::string host = opt("--host", ""), dir = opt("--dir", auth::home_dir() + "/.synczero/worker"); const int port = (int)optd("--port", 0); crypto::KeyPair k;
       if (host.empty() || port <= 0) { fprintf(stderr, "usage: synczero link --host PUBLIC_HOST --port WORKER_PORT [--dir NODE_DIR]\n  PUBLIC_HOST: what you gave the node as --advertise; WORKER_PORT: its --port; the node's key is in NODE_DIR/node.key\n"); return 2; }
@@ -1276,12 +1281,14 @@ int main(int argc, char** argv) {
     if (cmd == "eval") {   // synczero eval MODEL_DIR --data FILE_OR_DIR [--windows 200]: how well does the model predict text it has not seen? Evenly spaced windows over all of it; bits per byte, whatever the tokenizer
       std::string data = load_corpus(opt("--data", "")); const int T = cl.cfg.ctx, nwin = std::max(1, (int)optd("--windows", 200)); const size_t span = tk ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;
       if (data.size() < 2 * span) { fprintf(stderr, "need --data with at least %zu bytes\n", 2 * span); return 1; }
-      std::vector<int> s(T + 1); double nats = 0, bytes = 0, toks = 0; const size_t room = data.size() - span - 1;
+      std::vector<int> s(T + 1); const size_t room = data.size() - span - 1;
+      auto pass = [&](const char* what) { double nats = 0, bytes = 0, toks = 0;
       for (int i = 0; i < nwin; i++) { const size_t st = nwin > 1 ? room * i / (nwin - 1) : 0;
         if (tk) { const size_t cov = bpe::window_tokens(*tk, std::string_view(data).substr(st ? st - 1 : 0, span), st > 0, (size_t)T + 1, s); bytes += (double)(cov - tk->bytes_of[s[0]].size()); }
         else { for (int k = 0; k <= T; k++) s[k] = (unsigned char)data[st + k]; bytes += T; }
         nats += m.fwd_bwd(s.data(), T, 0.f) * T; toks += T; }
-      printf("%d windows of %d tokens (%.0f bytes of text, %.2f bytes per token): loss %.4f nats per token = %.4f bits per byte (perplexity %.2f per token)\n", nwin, T, bytes, bytes / toks, nats / toks, nats / bytes / std::log(2.0), std::exp(nats / toks));
+      printf("%s%d windows of %d tokens (%.0f bytes of text, %.2f bytes per token): loss %.4f nats per token = %.4f bits per byte (perplexity %.2f per token)\n", what, nwin, T, bytes, bytes / toks, nats / toks, nats / bytes / std::log(2.0), std::exp(nats / toks)); };
+      if (has_flag("--compare-int8")) { pass("float32: "); m.enable_int8(); pass("int8:    "); } else pass("");
       return 0;
     }
     if (cmd == "serve") { LocalBackend be(m, cl, tk.get()); Server(be, opt("--name", "synczero-0")).run(opt("--host", "127.0.0.1"), (int)optd("--port", 8080)); return 0; }

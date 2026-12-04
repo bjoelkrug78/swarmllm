@@ -14,7 +14,7 @@ Release page: https://github.com/bjoelkrug78/synczero/releases - take the file f
 
 The seed never uses more than you say (the defaults are 8 GB of disk and 1 GB of memory; asking for more needs `--force-quota`, as in the command below). Threads: `--threads 16` (say how many of the computer's you give it), memory `--ram 16G`, disk `--disk 1T` (the swarm's corpus and the model live here; a model of 135 million parameters is 0.5 GB, the corpus can be as large as the disk).
 
-The shape of the model is fixed when the swarm is created (its width cannot grow later, its depth can): for a general text model of about 135 million parameters `--d 768 --layers 12 --heads 12 --ff 3072 --ctx 512`, with a tokenizer made for general text (README, "Towards a general model: the recipe", step 1: `--tokenizer general.bpe`). To try the whole thing first on a small scale, leave the tokenizer out and use `--d 128 --layers 4 --heads 4 --ctx 128 --ff 512` (a byte-level model).
+The shape of the model is fixed when the swarm is created (its width cannot grow later, its depth can): for a general text model of about 135 million parameters `--arch llama --d 768 --layers 12 --heads 12 --kv-heads 4 --ff 2048 --ctx 512` (the block of today's open models: rotary positions, SwiGLU, and grouped-query attention, which makes the memory of a conversation a third), with a tokenizer made for general text (README, "Towards a general model: the recipe", step 1: `--tokenizer general.bpe`). To try the whole thing first on a small scale, leave the tokenizer out and use `--arch llama --d 128 --layers 4 --heads 4 --ctx 128` (a byte-level model).
 
 ## 3. Ports, if others should join over the internet
 
@@ -25,7 +25,7 @@ The router forwards three TCP ports to this computer: **7100** (the node itself,
 ```
 ./synczero node --new --always-on --force-quota --threads 16 --ram 16G --disk 1T \
     --advertise seed.example.org --port 7100 --control-port 7000 --http-port 7080 \
-    --d 768 --layers 12 --heads 12 --ff 3072 --ctx 512 --tokenizer general.bpe --replication 2
+    --arch llama --d 768 --layers 12 --heads 12 --kv-heads 4 --ff 2048 --ctx 512 --tokenizer general.bpe --replication 2
 ```
 Without `--advertise` and the three ports it runs on this computer only (nobody else can join), which is fine for a first try. The owner key is written to `<data dir>/owner.key` (the data dir is `~/.synczero/worker` unless you give `--dir`): **back it up, and give it to nobody** - whoever holds it can change the swarm. To start it again after a restart, and to keep it running as a service, the arguments go into `~/.synczero/node.conf` (one argument per line; the first line is `node`; `./synczero setup` writes such a file from its questions): then `./synczero` with no arguments starts that node, and `./synczero service install` makes it start by itself and come back after a crash.
 
@@ -49,6 +49,7 @@ Look: `./synczero ctl status` (the MODEL, TOTALS, RATES lines: size, tokens trai
 ## 7. What happens by itself
 
 - **Updates:** when you put a newer release into the swarm (download its `.tar.gz`, then `./synczero release push synczero-vX.Y.Z-linux-x86_64.tar.gz`, with your owner key; `scripts/release-push.sh vX.Y.Z` does the download too) every node installs it, one at a time; a release that does not work is taken back by the node, and the rollout stops.
+- **Answers from int8 copies:** every node quantizes its shards in the background and, when every shard has such a copy, the leader serves from them: the matrix products of an answer run 3 to 5 times faster and the serving copies take a quarter of the RAM (`ctl status`: `serving: int8 weights ...`). Training and the audits stay in float32. `./synczero ctl serve int8 off` serves in float32 again; `./synczero eval DIR --data FILE --compare-int8` shows what the quantizing costs in quality (run it on your model once it has trained for a while).
 - **Copies:** every shard of the model and every chunk of the text lives on more than one node when there are more nodes (`--replication`), and a node that is away for long has its pieces rebuilt elsewhere.
 - **Backups to a drive you can unplug:** `./synczero backup /path/to/drive` (README, "Backups").
 
