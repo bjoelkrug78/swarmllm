@@ -4,6 +4,7 @@
 # into the swarm. Checked: 1) the swarm's model is better afterwards (held-out loss) and both replicas of every shard agree (a consistent pull); 2) arrivals were logged with staleness; 3) an island whose key the coordinator does
 # not know is refused, and an island that expects another coordinator key does not join; 4) every arrival is kept as a file (--keep-deltas).
 export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47570} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17700} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17780} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_INT8=1
+export SYNCZERO_SECURE=always   # (on one machine a connection is plain unless told otherwise; the allow-list needs the key of the other end, which only the secure channel gives)
 CP=${CP:-17790}
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/synczero_islands}; fail=0; NP=(); CPID=""
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
@@ -30,7 +31,7 @@ $T island --key $D/kA --id wrongpin --coordinator 127.0.0.1:$CP --coordinator-ke
 grep -q "cannot join" $D/pin.out && ok "an island that expects another coordinator key does not join" || bad "the key pin did not hold: $(tail -2 $D/pin.out)"
 $T island --key $D/kA --id friend --coordinator 127.0.0.1:$CP --coordinator-key $OWNERKEY --data $D/text.txt --rounds 1 --local-steps 2 > $D/friend.out 2>&1
 grep -q "pushed" $D/friend.out && ok "the allowed island with the right pin trains and pushes" || bad "the friend was not served: $(tail -2 $D/friend.out)"
-for i in $(seq 1 60); do kill -0 $CPID 2>/dev/null || break; sleep 1; done
+kill $CPID 2>/dev/null; sleep 2   # (it waited for one more arrival: the first coordinator has done its job)
 echo "== 1) two islands, a coordinator, a published model"
 $T islands serve --master $API --islands 2 --port $CP --allow-any --max-arrivals 12 --publish-every 0 --dir $D/work --keep-deltas $D/deltas > $D/coord.log 2>&1 & CPID=$!
 for i in $(seq 1 90); do grep -q "listening on port" $D/coord.log && break; sleep 1; done
