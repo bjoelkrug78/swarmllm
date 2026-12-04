@@ -41,7 +41,7 @@ namespace swarm {
 class Master {
  public:
   struct Node { std::string name, host; std::map<std::string, double> rtt; std::string ver, place;   // rtt: milliseconds from this node to each peer, as this node measured them
-    bool staged = false, rejected = false, distrusted = false, has_loc = false; double lat = 0, lon = 0;   // ver: the release this node runs; staged: it holds the owner's newest package; lat, lon, place: where it says it is
+    bool staged = false, rejected = false, distrusted = false, has_loc = false, want_data = false; unsigned long long data_hash = 0; size_t data_bytes = 0; double data_full_t = 0; /* data_hash, data_bytes: running sums over `data` (data::inv_hash); want_data: ask this node for its whole chunk list; data_full_t: when it last sent it */ double lat = 0, lon = 0;   // ver: the release this node runs; staged: it holds the owner's newest package; lat, lon, place: where it says it is
               int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; bool always_on = false; std::string numc, pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; int trainer = 0; };   // trainer: 0 = no owner key on this node, 1 = it can run the swarm's trainer, 2 = it does; data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
@@ -149,6 +149,8 @@ class Master {
   // Erasure coding of the corpus (src/erasure.hpp, docs/DESIGN.md "Surviving churn"): K chunks and the M parity chunks made from them are a GROUP; each of the K + M blocks is stored ONCE, on different nodes, and
   // any K of them give all of them back. Parity chunks are chunks (named like them, from the same counter) but are not part of the corpus: they are not in `data_`, the trainer never reads them.
   struct Group { int k = 0, m = 0; size_t len = 0; std::vector<std::string> names; };   // names: K data chunks, then M parity chunks; len: the length every block is padded to (the longest data chunk)
+  std::atomic<unsigned long> inv_hellos_{0}, inv_fulls_{0};   // heartbeats received / of them with the node's whole chunk list (status: data.heartbeats, data.full_lists)
+  std::map<std::string, std::string> placed_;   // chunk name -> the node data_place chose for it, until the commit
   std::vector<Group> groups_; std::unordered_map<std::string, size_t> group_of_; std::map<std::string, data::Shard> parity_; std::map<std::string, double> lost_seen_;
   double rebuild_grace_s() const { const char* e = getenv("SYNCZERO_REBUILD_GRACE_S"); return e ? atof(e) : 120.0; }   // a block whose only copy is on a node that is away is rebuilt only after this long (a node that comes back costs nothing)
   void index_groups() { group_of_.clear(); for (size_t i = 0; i < groups_.size(); i++) for (auto& n : groups_[i].names) group_of_[n] = i; }
@@ -189,6 +191,8 @@ class Master {
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  static void nd_set(Node& n, const std::string& nm, size_t sz) { auto it = n.data.find(nm); if (it != n.data.end()) { n.data_hash -= data::inv_hash(nm, it->second); n.data_bytes -= it->second; it->second = sz; } else n.data[nm] = sz; n.data_hash += data::inv_hash(nm, sz); n.data_bytes += sz; }   // every change of a node's chunk table goes through these two: the sum stays right
+  static void nd_del(Node& n, const std::string& nm) { auto it = n.data.find(nm); if (it == n.data.end()) return; n.data_hash -= data::inv_hash(nm, it->second); n.data_bytes -= it->second; n.data.erase(it); }
   static bool alive(const Node& n) { return now() - n.last < 4.0 && !n.distrusted; }   // (a node that an audit caught giving wrong answers does not count: nothing is placed on it, no route uses it)
   static constexpr double kTrainerFreshS = 45;   // a trainer that has not reported (every few seconds, also while a step is running) for this long is gone
   static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SYNCZERO_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
@@ -287,20 +291,27 @@ class Master {
         else if (numerics_ != numc) { static double lw = 0; if (now() - lw > 10) { log("refused a node whose build computes differently (%s, the swarm's is %s)", numc.c_str(), numerics_.c_str()); lw = now(); }
           net::send_msg(c, "ERR numerics: this swarm computes with arithmetic version " + numerics_ + " and this node's build computes " + numc + ": its results would differ in the last bits. Use the same release of synczero as the other nodes (synczero version says which one a build is)"); return; }
       }
-      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; n.distrusted = distrust_.count(name) > 0; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data.clear(); n.data_placed = 0;
+      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; n.distrusted = distrust_.count(name) > 0; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
-      std::istringstream ps(payload); std::string s; long v;
+      std::istringstream ps(payload); std::string s; long v; long long adv_hash = -1, adv_count = -1; bool got_full = false;
       while (ps >> s >> v) {
+        if (s == "datainv") { adv_hash = v; continue; }   // the node's chunk inventory as one number, and how many chunks: the whole list only comes when the leader asked for it
+        if (s == "datacount") { adv_count = v; continue; }
+        if (s == "datafull") { got_full = true; n.data.clear(); n.data_hash = 0; n.data_bytes = 0; continue; }   // (the list follows)
         if (s.rfind("rtt/", 0) == 0) { n.rtt[s.substr(4)] = v / 1000.0; continue; }   // "rtt/<peer> <microseconds>": how long a request to that peer took
-        if (s.rfind("data/", 0) == 0) { if (data::valid_name(s.substr(5))) n.data[s.substr(5)] = (size_t)v; continue; }   // "data/name size": a chunk of the corpus
+        if (s.rfind("data/", 0) == 0) { if (got_full && data::valid_name(s.substr(5))) nd_set(n, s.substr(5), (size_t)v); continue; }   // "data/name size": a chunk of the corpus
         if (const auto at = s.find('@'); at != std::string::npos) { n.sets[s.substr(0, at)].insert(v); continue; }   // "shard@version": a published snapshot set, not the live copy
         auto it = sh.find(s); if (it == sh.end()) continue;
         n.shards[s] = v; if (!it->second.created) { it->second.created = true; dirty_ = true; }
         if (v > it->second.version) { it->second.version = v; dirty_ = true; }
-      } }
+      }
+      inv_hellos_++; if (got_full) { n.data_full_t = now(); inv_fulls_++; }
+      if (adv_count >= 0) {   // does the leader's picture of this node's chunks match the node's own? If not, ask for the list - at most every 10 s (a difference that does not go away must not make the node send 250,000 lines a second)
+        const bool same = adv_hash >= 0 && (long long)(n.data_hash & data::kInvMask) == adv_hash && (long long)n.data.size() == adv_count;
+        n.want_data = !same && (n.data_full_t == 0 || now() - n.data_full_t >= 10.0); } }
     std::string pl, head;
     { std::lock_guard<std::mutex> lk(mu_);   // the reply tells the worker who leads, who else is in the swarm (for elections) and, if it is behind, the durable state
-      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_ + " " + (tok_ ? tok_->hash().substr(0, 16) : "-") + " " + (upd_.empty() ? std::string("-") : upd_.sha512.substr(0, 16)) + " " + (grant_update(name) ? "1" : "0");   // (the words after the swarm: the tokenizer's hash, "-" for a byte-level model; the owner's release (hash) and whether it is THIS node's turn to install it) (the last word: the tokenizer's hash, "-" for a byte-level model)
+      head = "OK " + std::to_string(term_) + " " + std::to_string(seq_) + " " + ctl_adv_ + ":" + std::to_string(port_) + " " + http_adv_ + ":" + std::to_string(http_port_) + " " + swarm_id_ + " " + (tok_ ? tok_->hash().substr(0, 16) : "-") + " " + (upd_.empty() ? std::string("-") : upd_.sha512.substr(0, 16)) + " " + (grant_update(name) ? "1" : "0") + " " + (nodes[name].want_data ? "1" : "0");   // (the words after the swarm: the tokenizer's hash, "-" for a byte-level model; the owner's release (hash) and whether it is THIS node's turn to install it) (the last word: the tokenizer's hash, "-" for a byte-level model)
       std::ostringstream o; std::vector<const Node*> v; for (auto& [id, n] : nodes) if (now() - n.last < 600) v.push_back(&n);
       o << "R " << v.size() << "\n"; for (auto* n : v) o << n->name << ' ' << n->host << ' ' << n->port << ' ' << (n->elig ? 1 : 0) << ' ' << (alive(*n) ? 1 : 0) << "\n";
       if (wseq < seq_) o << "S\n" << state_blob_;
@@ -331,16 +342,20 @@ class Master {
         for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.shards.find(s); if (it == n.shards.end()) continue; if (vv >= 0 && it->second != vv) same = false; vv = it->second; v.push_back({nm, n.host, n.port, trusted_node(n)}); }
         if (v.size() >= 2 && same && sh[s].created && vv == sh[s].version) { shard = s; hs = v; audit_next_ = (audit_next_ + k + 1) % names.size(); break; } }
       if (shard.empty()) return; audit_t_ = t; }
+    if (hs.size() > 6) {   // a shard on 600 nodes is not asked of 600: a sample of six, the trusted ones first (the rest of the shards and the next audits come round to the others)
+      std::mt19937 rng((unsigned)(t * 1000)); std::shuffle(hs.begin(), hs.end(), rng); std::stable_partition(hs.begin(), hs.end(), [](const H& h) { return h.trusted; }); hs.resize(6); }
     const int n = 4; std::string payload;   // the input: tokens for the embedding, else n x d floats from a fixed formula
     if (shard == "emb") { for (int i = 0; i < n; i++) { int32_t tok = (int32_t)(((long)i * 37 + 11) % std::max(1, c.vocab)); payload.append((const char*)&tok, 4); } }
     else { const int cnt = n * c.d; for (int i = 0; i < cnt; i++) { float f = (float)(((uint32_t)i * 2654435761u >> 8) & 0xffff) / 65536.0f - 0.5f; payload.append((const char*)&f, 4); } }
-    std::map<std::string, std::string> hash_of; std::map<std::string, std::vector<std::string>> by_hash;
-    for (auto& h : hs) {
+    std::map<std::string, std::string> hash_of; std::map<std::string, std::vector<std::string>> by_hash; std::vector<std::string> hres(hs.size()); std::vector<size_t> hidx(hs.size()); for (size_t i = 0; i < hidx.size(); i++) hidx[i] = i;
+    par_each(hidx, [&](size_t i) {   // (all at once: a holder that does not answer must not hold up the others)
+      const H& h = hs[i];
       const uint64_t sid = 0x5A0D170000000000ull | (++audit_sid_);
       const net::Reply r = rpcm(h.host, h.port, "RUN " + std::to_string(sid) + " 0 " + std::to_string(n) + " " + std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + std::to_string(c.ff) + " " + shard, &payload, 1000, 30000);
       rpcm(h.host, h.port, "END " + std::to_string(sid), nullptr, 500, 2000);
-      if (!r.ok || r.line.rfind("OK", 0) != 0) continue;   // (no answer, or an error: not a wrong answer - nothing is judged)
-      const std::string hh = crypto::sha512_hex(r.payload).substr(0, 32); hash_of[h.name] = hh; by_hash[hh].push_back(h.name); }
+      if (!r.ok || r.line.rfind("OK", 0) != 0) return;   // (no answer, or an error: not a wrong answer - nothing is judged)
+      hres[i] = crypto::sha512_hex(r.payload).substr(0, 32); });
+    for (size_t i = 0; i < hs.size(); i++) if (!hres[i].empty()) { hash_of[hs[i].name] = hres[i]; by_hash[hres[i]].push_back(hs[i].name); }
     std::lock_guard<std::mutex> lk(mu_); audit_.runs++;
     if (by_hash.size() < 2) { if (hash_of.size() < 2) audit_.skipped++; audit_.last = "shard " + shard + ": " + std::to_string(hash_of.size()) + " holders answered, " + (by_hash.size() == 1 ? "all the same" : "too few to compare"); return; }
     // who is right?
@@ -353,6 +368,14 @@ class Master {
       distrust_.insert(w); auto it = nodes.find(w); if (it != nodes.end()) it->second.distrusted = true; audit_.mismatches++; dirty_ = true;
       audit_.last = "shard " + shard + ": node " + net::disp(w) + " gave another answer than the others - DISTRUSTED";
       log("AUDIT of %s: node %s computed a different answer than %s (trusted or majority): it is DISTRUSTED - nothing is placed on it, no route uses it (the owner can forgive: ctl forgive)", shard.c_str(), net::disp(w).c_str(), by_hash[ref].empty() ? "the others" : net::disp(by_hash[ref][0]).c_str()); }
+  }
+  // Runs f on every element, up to `maxthreads` at a time (the repair actions of one pass: each waits for a node - up to a second for a connection, minutes for a copy of a shard - and one dead node must not hold up the rest).
+  template <class V, class F> static void par_each(V& v, F f, int maxthreads = 0) {
+    if (maxthreads <= 0) { const char* e = getenv("SYNCZERO_REPAIR_THREADS"); maxthreads = e ? std::max(1, atoi(e)) : 8; }
+    if (v.size() <= 1) { for (auto& x : v) f(x); return; }
+    std::atomic<size_t> next{0}; const int nt = (int)std::min<size_t>((size_t)maxthreads, v.size()); std::vector<std::thread> th;
+    for (int i = 0; i < nt; i++) th.emplace_back([&] { for (size_t k; (k = next++) < v.size();) f(v[k]); });
+    for (auto& t : th) t.join();
   }
   void pass() {
     std::vector<Act> acts; std::vector<DAct> dacts; Config c; uint64_t sd;
@@ -420,12 +443,17 @@ class Master {
       // The corpus: every chunk of the manifest should be on R live nodes. A chunk never changes, so a copy of the right size is a good copy. (Repair does not wait for
       // training: it reads files that training does not touch.)
       { std::set<std::string> in_manifest; DataStats ds; ds.shards = data_.size(); ds.min_copies = data_.empty() ? 0 : 1 << 30;
+        // WHO HOLDS WHAT, once per pass: chunk -> the live nodes that have it (and the size they have). Looking a chunk up in every node's table made a pass cost nodes x chunks (1,000 nodes x 100,000 chunks: 2.7 s with the
+        // leader's lock held); with this index it costs the number of copies (docs/DESIGN.md, "Scale-out control plane").
+        std::unordered_map<std::string, std::vector<std::pair<Node*, size_t>>> held; held.reserve(data_.size() + parity_.size());
+        for (auto& [x, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) held[dn].push_back({&n, sz});
+        auto holders_of = [&](const std::string& nm, size_t sz) { std::vector<Node*> v; auto it = held.find(nm); if (it != held.end()) for (auto& [n, s] : it->second) if (s == sz) v.push_back(n); return v; };
         // A chunk (or parity block) of an erasure group is stored ONCE; the group's blocks must be on different nodes; a block that has no live copy is rebuilt from K others (after a grace period).
         std::map<std::pair<size_t, std::string>, int> gplan;   // (group, node) -> blocks of the group that THIS pass already sends there (two blocks must not be sent to one node, or the next pass moves them again)
         auto grouped_step = [&](const std::string& nm, size_t sz, const std::string& hs) {
           const size_t gi = group_of_.at(nm); const Group& g = groups_[gi]; std::map<std::string, int> mem; int alive_blocks = 0;
-          for (auto& bn : g.names) { bool any = false; for (auto& [x, n] : nodes) if (alive(n) && n.data.count(bn)) { mem[x]++; any = true; } if (any) alive_blocks++; }
-          std::vector<Node*> have; for (auto& [x, n] : nodes) { if (!alive(n)) continue; auto it = n.data.find(nm); if (it != n.data.end() && it->second == sz) have.push_back(&n); }
+          for (auto& bn : g.names) { auto hi = held.find(bn); if (hi != held.end() && !hi->second.empty()) { for (auto& [n, s] : hi->second) mem[n->name]++; alive_blocks++; } }
+          std::vector<Node*> have = holders_of(nm, sz);
           // Where a block goes: a node that holds no other block of the group; for a REBUILD, when every live node holds one already (a group of 6 blocks and 4 nodes left), the node that holds the fewest - redundancy first,
           // spreading second (the blocks are moved apart again when more nodes are there).
           auto target = [&](bool strict) -> Node* { Node* best = nullptr; int bm = 1 << 30; for (auto& [x, n] : nodes) { if (!alive(n) || n.data.count(nm)) continue; const int mm = mem[x] + gplan[{gi, x}]; if (strict && mm > 0) continue;
@@ -443,7 +471,7 @@ class Master {
         for (auto& d : data_) {
           in_manifest.insert(d.name); ds.bytes += d.size;
           if (group_of_.count(d.name)) { ds.groups = groups_.size(); grouped_step(d.name, d.size, d.hash); continue; }
-          std::vector<Node*> have; for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.data.find(d.name); if (it != n.data.end() && it->second == d.size) have.push_back(&n); }
+          std::vector<Node*> have = holders_of(d.name, d.size);
           ds.min_copies = std::min(ds.min_copies, (int)have.size());
           if (have.empty()) { ds.lost++; continue; }   // lost, or waiting for a node to return
           // An always-on node keeps a copy of EVERY chunk, as it keeps every shard of the model (above): the seed can then go on TRAINING alone when it wakes the swarm, not only answer.
@@ -476,7 +504,7 @@ class Master {
       if (!q && quorum_) log("QUORUM LOST (%d of %d electable nodes alive): no repair actions until it is back", up, tot);
       quorum_ = q; }
     if (!quorum_) { acts.clear(); dacts.clear(); }
-    for (auto& a : acts) {
+    par_each(acts, [&](auto& a) {
       Node tn, sn; std::string grown; uint64_t seed_used = sd;
       { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source];
         const Sh& g = sh[a.shard]; if (a.kind == "INIT" && g.zero) { seed_used = g.gseed; grown = " " + std::to_string(g.version) + " zero " + std::to_string(g.ostep); } }
@@ -486,28 +514,28 @@ class Master {
       else if (a.kind == "FETCH") r = rpcm(tn.host, tn.port, "FETCH " + a.shard + " " + sn.host + " " + std::to_string(sn.port), nullptr, 1000, 180000);
       else r = rpcm(tn.host, tn.port, "DROP " + a.shard);
       std::lock_guard<std::mutex> lk(mu_);
-      if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), r.line.c_str()); continue; }
+      if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), r.line.c_str()); return; }
       if (a.kind == "DROP") { nodes[a.target].shards.erase(a.shard); log("DROP %s from %s (surplus)", a.shard.c_str(), a.target.c_str()); }
       else { long v = atol(r.line.c_str() + 2); nodes[a.target].shards[a.shard] = v; if (a.kind == "INIT") { sh[a.shard].created = true; sh[a.shard].zero = false; dirty_ = true; }
              log("%s %s -> %s%s%s", a.kind.c_str(), a.shard.c_str(), a.target.c_str(), a.source.empty() ? "" : " from ", a.source.c_str()); }
-    }
-    for (auto& a : dacts) {
+        });
+    par_each(dacts, [&](auto& a) {
       Node tn, sn; { std::lock_guard<std::mutex> lk(mu_); tn = nodes[a.target]; if (!a.source.empty()) sn = nodes[a.source]; }
       std::string rb_payload, rb_line;   // DREBUILD: the group's live blocks and who holds them
       if (a.kind == "DREBUILD") { std::lock_guard<std::mutex> lk(mu_); auto gi = group_of_.find(a.name);
         if (gi != group_of_.end()) { const Group& g = groups_[gi->second]; int idx = 0;
           for (size_t i = 0; i < g.names.size(); i++) { const std::string& bn = g.names[i]; if (bn == a.name) idx = (int)i; size_t bsz = 0; std::string bh;
-            if (i < (size_t)g.k) { const auto it = data_size_.find(bn); if (it == data_size_.end()) continue; bsz = it->second; for (auto& d : data_) if (d.name == bn) { bh = d.hash; break; } } else { const auto it = parity_.find(bn); if (it == parity_.end()) continue; bsz = it->second.size; bh = it->second.hash; }
+            if (i < (size_t)g.k) { const auto it = data_size_.find(bn); if (it == data_size_.end()) return; bsz = it->second; for (auto& d : data_) if (d.name == bn) { bh = d.hash; break; } } else { const auto it = parity_.find(bn); if (it == parity_.end()) return; bsz = it->second.size; bh = it->second.hash; }
             std::string hold; for (auto& [x, n] : nodes) if (alive(n)) { auto it = n.data.find(bn); if (it != n.data.end() && it->second == bsz) hold += (hold.empty() ? "" : ",") + n.host + ":" + std::to_string(n.port); }
             if (!hold.empty()) rb_payload += std::to_string(i) + " " + bn + " " + std::to_string(bsz) + " " + bh + " " + hold + "\n"; }
           rb_line = "DREBUILD " + a.name + " " + std::to_string(idx) + " " + std::to_string(g.k) + " " + std::to_string(g.m) + " " + std::to_string(g.len) + " " + std::to_string(a.size) + " " + a.hash; } }
       const net::Reply r = a.kind == "DREBUILD" ? (rb_line.empty() ? net::Reply() : rpcm(tn.host, tn.port, rb_line, &rb_payload, 1000, 300000)) : a.kind == "DFETCH" ? rpcm(tn.host, tn.port, "DFETCH " + a.name + " " + sn.host + " " + std::to_string(sn.port) + " " + std::to_string(a.size) + " " + a.hash, nullptr, 1000, 180000) : rpcm(tn.host, tn.port, "DDROP " + a.name);
       std::lock_guard<std::mutex> lk(mu_);
-      if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.name.c_str(), net::disp(a.target).c_str(), r.line.c_str()); continue; }
-      if (a.kind == "DDROP") { nodes[a.target].data.erase(a.name); log("DDROP %s from %s", a.name.c_str(), net::disp(a.target).c_str()); }
-      else if (a.kind == "DREBUILD") { nodes[a.target].data[a.name] = a.size; lost_seen_.erase(a.name); log("DREBUILD %s on %s (from the other blocks of its group)", a.name.c_str(), net::disp(a.target).c_str()); }
-      else { nodes[a.target].data[a.name] = a.size; log("DFETCH %s -> %s from %s", a.name.c_str(), net::disp(a.target).c_str(), net::disp(a.source).c_str()); }
-    }
+      if (!r.ok) { log("%s %s on %s FAILED: %s", a.kind.c_str(), a.name.c_str(), net::disp(a.target).c_str(), r.line.c_str()); return; }
+      if (a.kind == "DDROP") { nd_del(nodes[a.target], a.name); log("DDROP %s from %s", a.name.c_str(), net::disp(a.target).c_str()); }
+      else if (a.kind == "DREBUILD") { nd_set(nodes[a.target], a.name, a.size); lost_seen_.erase(a.name); log("DREBUILD %s on %s (from the other blocks of its group)", a.name.c_str(), net::disp(a.target).c_str()); }
+      else { nd_set(nodes[a.target], a.name, a.size); log("DFETCH %s -> %s from %s", a.name.c_str(), net::disp(a.target).c_str(), net::disp(a.source).c_str()); }
+        });
     audit_pass(c);
     std::lock_guard<std::mutex> lk(mu_); update_budget_locked(); if (now() - save_t_ > 120) { save_t_ = now(); dirty_ = true; }   // (the state is also saved every couple of minutes: it carries how long each node has been around)
     if (totals_dirty_.exchange(false)) dirty_ = true;
@@ -829,12 +857,13 @@ class Master {
     std::lock_guard<std::mutex> lk(mu_); Node* best = nullptr; double bl = 1e300;   // the node whose quota holds the least corpus so far gets the next chunk: the first copies spread out (the other copies are made by the repair)
     for (auto& [nm, n] : nodes) {
       if (!alive(n)) continue; if (n.quota && (double)n.quota - n.used - n.pending < (double)bytes) continue;
-      size_t held = n.data_placed; for (auto& kv : n.data) held += kv.second;
+      const size_t held = n.data_placed + n.data_bytes;
       const double load = (double)held / (n.quota ? (double)n.quota : 1e12); if (load < bl) { bl = load; best = &n; }
     }
     if (!best) { code = 507; return Json::object().set("ok", false).set("message", "no live node has room for a chunk of " + std::to_string(bytes) + " bytes"); }
     best->pending += bytes; best->data_placed += bytes; dirty_ = true;
-    return Json::object().set("ok", true).set("name", data::shard_name(next_data_++)).set("node", best->name).set("host", best->host).set("port", best->port);
+    const std::string cname = data::shard_name(next_data_++); if (placed_.size() > 200000) placed_.clear(); placed_[cname] = best->name;   // (remembered until the commit: then the node's chunk table here is brought up to date without asking the node for its whole list)
+    return Json::object().set("ok", true).set("name", cname).set("node", best->name).set("host", best->host).set("port", best->port);
   }
   // POST /admin/data/commit {"shards":[{"name","size","hash"},...]}: these chunks (already stored on the node data_place named) are now part of the corpus, after the existing ones
   Json data_commit(const Json& b, int& code) {
@@ -846,7 +875,7 @@ class Master {
       add.push_back(d);
     }
     if (add.empty()) { code = 400; return Json::object().set("ok", false).set("message", "nothing to commit"); }
-    for (auto& d : add) { data_.push_back(d); data_size_[d.name] = d.size; } dirty_ = true; size_t total = 0; for (auto& d : data_) total += d.size;
+    for (auto& d : add) { data_.push_back(d); data_size_[d.name] = d.size; auto pi = placed_.find(d.name); if (pi != placed_.end()) { auto ni = nodes.find(pi->second); if (ni != nodes.end()) nd_set(ni->second, d.name, d.size); placed_.erase(pi); } } dirty_ = true; size_t total = 0; for (auto& d : data_) total += d.size;
     log("corpus: %zu chunk(s) added, now %zu chunks, %zu bytes", add.size(), data_.size(), total);
     return Json::object().set("ok", true).set("shards", data_.size()).set("bytes", total);
   }
@@ -877,7 +906,7 @@ class Master {
       std::vector<data::Shard> par; { std::istringstream rs(r.payload); std::string ln; while (std::getline(rs, ln)) { std::istringstream ls(ln); data::Shard d; if (ls >> d.name >> d.size >> d.hash && data::valid_name(d.name) && d.size == p.len && d.hash.size() == 32) par.push_back(d); } }
       if ((int)par.size() != m) { failed++; log("DENCODE on %s answered with %zu of %d parity chunks", net::disp(p.coder.name).c_str(), par.size(), m); continue; }
       std::lock_guard<std::mutex> lk(mu_); Group g; g.k = k; g.m = m; g.len = p.len; g.names = p.names;
-      for (auto& d : par) { parity_[d.name] = d; g.names.push_back(d.name); nodes[p.coder.name].data[d.name] = d.size; parity += d.size; }
+      for (auto& d : par) { parity_[d.name] = d; g.names.push_back(d.name); nd_set(nodes[p.coder.name], d.name, d.size); parity += d.size; }
       groups_.push_back(g); index_groups(); dirty_ = true; made++; chunks += p.names.size();
       log("corpus: %d chunks and %d parity chunks (%zu bytes each) are an erasure group; the repair loop spreads them over different nodes", k, m, p.len); }
     code = 200; return Json::object().set("ok", true).set("groups", made).set("failed", failed).set("chunks", chunks).set("parity_bytes", parity)
@@ -1122,7 +1151,7 @@ class Master {
       bj.set("capacity", rates_.total).set("capacity_estimated", rates_.estimated).set("train_reserve", policy_.train_reserve).set("serve_capacity", rates_.serve)
         .set("sum_of_budgets", rates_.sum()).set("load", ledger_.load_rate_now(now())).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("nodes", nl); }
     size_t data_total = 0; for (auto& d : data_) data_total += d.size;
-    Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans).set("erasure_groups", groups_.size()).set("parity_bytes", dstats_.parity_bytes).set("rebuilding", dstats_.rebuilding);
+    Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans).set("heartbeats", (long)inv_hellos_.load()).set("full_lists", (long)inv_fulls_.load()).set("erasure_groups", groups_.size()).set("parity_bytes", dstats_.parity_bytes).set("rebuilding", dstats_.rebuilding);
     { size_t stored = 0; for (auto& [x, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) stored += sz; dj.set("stored_bytes", stored); if (!groups_.empty()) dj.set("erasure_k", groups_[0].k).set("erasure_m", groups_[0].m); }
     { Json srcs = Json::array(); for (auto& s : sources_) srcs.push(Json::parse(s)); dj.set("sources", srcs); }
     any_deg |= dstats_.under > 0 || dstats_.lost > 0;   // a corpus that is not fully replicated is a degraded swarm

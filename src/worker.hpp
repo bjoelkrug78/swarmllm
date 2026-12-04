@@ -302,7 +302,7 @@ class Worker {
   }
 
   void on_leader_reply(const net::Reply& r) {   // "OK <term> <state version> <control host:port> <http host:port> <swarm>" + roster + maybe state
-    std::istringstream is(r.line); std::string ok, ctl, http, sw, tkh, uph, go; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw >> tkh >> uph >> go;
+    std::istringstream is(r.line); std::string ok, ctl, http, sw, tkh, uph, go, wd; unsigned long term = 0, seq = 0; is >> ok >> term >> seq >> ctl >> http >> sw >> tkh >> uph >> go >> wd; if (wd == "1") send_full_ = true;   // (wd: the leader's list of this node's chunks does not match: send the whole list)
     std::lock_guard<std::mutex> lk(lmu_);
     if (term < leader_term_) return;   // an old leader that still answers
     adv_tok_ = tkh.empty() ? "-" : tkh; upd_go_ = go == "1";   // (go: the leader says it is this node's turn to install the release it holds)
@@ -816,15 +816,25 @@ class Worker {
       struct stat sb{}; if (::stat(e.path().string().c_str(), &sb) == 0 && sb.st_nlink > 1 && !seen.insert({sb.st_dev, sb.st_ino}).second) continue;
       t += e.file_size();
     }
-    std::error_code ec; for (auto& e : fs::directory_iterator(o_.dir + "/data", ec)) if (e.is_regular_file(ec)) t += e.file_size(ec);   // chunks of the corpus (data shards)
+    data_ensure(); { std::lock_guard<std::mutex> lk(dmu_); t += data_bytes_; }   // chunks of the corpus (data shards): the running sum, not a scan of the directory
     return t;
   }
   // ---- the corpus: data shards (src/data.hpp) --------------------------------------------------------------------------------------------------------------------
   std::string data_file(const std::string& name) const { return o_.dir + "/data/" + name + ".dat"; }   // (callers check data::valid_name first: the name becomes a file name)
+  // The inventory of the corpus chunks on this disk, kept in memory and changed one chunk at a time (store_data, DDROP): the heartbeat used to scan the directory and send the whole list every second - for a node with a
+  // terabyte of 4 MB chunks (250,000 of them) that is 250,000 file checks and 7 MB a second. Now it carries one number (data::inv_hash summed), and the list only when the leader asks for it. The directory is
+  // read again every SYNCZERO_DATA_RESCAN_S seconds (600) to notice what changed behind this program's back (a file deleted by hand, a disk that lost a chunk).
+  std::mutex dmu_; std::map<std::string, size_t> data_inv_; uint64_t data_hash_ = 0; size_t data_bytes_ = 0; double data_scan_t_ = 0; std::atomic<bool> send_full_{true};
+  void data_scan_locked() {
+    data_inv_.clear(); data_hash_ = 0; data_bytes_ = 0; std::error_code ec;
+    for (auto& e : fs::directory_iterator(o_.dir + "/data", ec)) if (e.is_regular_file(ec) && e.path().extension() == ".dat") { const std::string nm = e.path().stem().string(); const size_t sz = (size_t)e.file_size(ec); data_inv_[nm] = sz; data_hash_ += data::inv_hash(nm, sz); data_bytes_ += sz; }
+    data_scan_t_ = now_s();
+  }
+  void data_ensure() { std::lock_guard<std::mutex> lk(dmu_); const char* e = getenv("SYNCZERO_DATA_RESCAN_S"); const double every = e ? std::max(1.0, atof(e)) : 600.0; if (data_scan_t_ == 0 || now_s() - data_scan_t_ > every) { const uint64_t before = data_hash_; data_scan_locked(); if (before != data_hash_) send_full_ = true; } }
+  void data_added(const std::string& nm, size_t sz) { std::lock_guard<std::mutex> lk(dmu_); if (data_scan_t_ == 0) return; auto it = data_inv_.find(nm); if (it != data_inv_.end()) { data_hash_ -= data::inv_hash(nm, it->second); data_bytes_ -= it->second; it->second = sz; } else data_inv_[nm] = sz; data_hash_ += data::inv_hash(nm, sz); data_bytes_ += sz; }
+  void data_removed(const std::string& nm) { std::lock_guard<std::mutex> lk(dmu_); auto it = data_inv_.find(nm); if (it == data_inv_.end()) return; data_hash_ -= data::inv_hash(nm, it->second); data_bytes_ -= it->second; data_inv_.erase(it); }
   std::map<std::string, size_t> present_data() {
-    std::map<std::string, size_t> r; std::error_code ec;
-    for (auto& e : fs::directory_iterator(o_.dir + "/data", ec)) if (e.is_regular_file(ec) && e.path().extension() == ".dat") r[e.path().stem().string()] = (size_t)e.file_size(ec);
-    return r;
+    data_ensure(); std::lock_guard<std::mutex> lk(dmu_); return data_inv_;
   }
   bool read_data(const std::string& name, size_t off, size_t len, std::string& out) {   // a range of a chunk; false if this node has no such bytes
     if (!data::valid_name(name) || len == 0 || len > (64u << 20)) return false;
@@ -838,7 +848,7 @@ class Worker {
     if (data::content_hash(bytes) != hash) return "data hash mismatch (the chunk was damaged on the way)";
     std::lock_guard<std::mutex> lk(mu_); std::error_code ec; const size_t had = fs::exists(data_file(name), ec) ? (size_t)fs::file_size(data_file(name), ec) : 0;
     if (o_.disk_quota && used() - had + bytes.size() > o_.disk_quota) return "quota exceeded";
-    return write_atomic(data_file(name), bytes);
+    const std::string werr = write_atomic(data_file(name), bytes); if (werr.empty()) data_added(name, bytes.size()); return werr;
   }
   // The windows of a chained step, as the trainer described them (one line per sequence, src/data.hpp): fetched from the nodes that hold the data shards - this node's
   // own disk first - and turned into what the first hop takes: int32 tokens, then int32 targets.
@@ -1053,7 +1063,9 @@ class Worker {
     { std::lock_guard<std::mutex> lk(mu_);
       for (auto& sn : present_shards()) { long v = disk_version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }   // serving truth: the disk copies (the RAM training state is for the trainer: TVER)
       for (auto& [sn, st, v] : snap_list()) pl += sn + "@" + std::to_string(v) + " " + std::to_string(v) + "\n";   // published epochs: "shard@version"
-      for (auto& [dn, sz] : present_data()) pl += "data/" + dn + " " + std::to_string(sz) + "\n";   // chunks of the corpus: "data/name size"
+      { data_ensure(); std::lock_guard<std::mutex> dl(dmu_);   // the corpus: always one number (and how many chunks), the whole list only if the leader asked for it ("data/name size" per chunk, after a "datafull" line)
+        pl += "datainv " + std::to_string((unsigned long long)(data_hash_ & data::kInvMask)) + "\ndatacount " + std::to_string(data_inv_.size()) + "\n";
+        if (send_full_.exchange(false)) { pl += "datafull 1\n"; for (auto& [dn, sz] : data_inv_) pl += "data/" + dn + " " + std::to_string(sz) + "\n"; } }
       { std::lock_guard<std::mutex> rl(rttmu_); for (auto& [peer, us] : rtt_us_) pl += "rtt/" + peer + " " + std::to_string((long)us) + "\n"; }
       u = used(); }
     kvb = kv_bytes_.load();
@@ -1466,7 +1478,7 @@ class Worker {
       std::string block; if (idx < K) { block = data_blocks[(size_t)idx]; block.resize(size); } else { std::vector<std::string> par; if (!erasure::encode(K, M, data_blocks, par)) return reply("ERR encode failed"); block = par[(size_t)(idx - K)]; }
       const std::string err = store_data(shard, hash, block); return err.empty() ? reply("OK rebuilt") : reply("ERR " + err);
     }
-    if (cmd == "DDROP") { if (!data::valid_name(shard)) return reply("ERR bad data name"); std::error_code ec; fs::remove(data_file(shard), ec); return reply("OK"); }
+    if (cmd == "DDROP") { if (!data::valid_name(shard)) return reply("ERR bad data name"); std::error_code ec; fs::remove(data_file(shard), ec); data_removed(shard); return reply("OK"); }
     if (cmd == "FETCH") {
       std::string h; int p; is >> h >> p;
       auto r = net::rpc(h, p, "GET " + shard, nullptr, 2000, 120000);

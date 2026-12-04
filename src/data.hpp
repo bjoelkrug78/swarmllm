@@ -23,6 +23,13 @@ inline bool valid_name(const std::string& s) {   // names become file names on w
   return true;
 }
 
+// The inventory of a node's chunks, in one number: the SUM of a hash of every (name, size) pair, modulo 2^64 - so it can be kept up to date by adding and subtracting one chunk at a time, and a node and the leader that
+// agree on it agree on the whole list (docs/DESIGN.md, "Scale-out control plane"). The heartbeat carries this number; the whole list only travels when the two differ.
+inline uint64_t inv_hash(const std::string& name, size_t size) {
+  uint64_t h = 1469598103934665603ull; for (char c : name) { h ^= (uint8_t)c; h *= 1099511628211ull; } h ^= 0xff; h *= 1099511628211ull;
+  for (int i = 0; i < 8; i++) { h ^= (uint8_t)(size >> (8 * i)); h *= 1099511628211ull; } h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 32; return h;
+}
+constexpr uint64_t kInvMask = (1ull << 62) - 1;   // (what travels as a number in the heartbeat's text)
 struct Shard { std::string name; size_t size = 0; std::string hash; };
 struct Segment { std::string shard; size_t off = 0, len = 0; std::vector<std::string> holders; };   // holders: "host:port" of workers that have the shard
 
