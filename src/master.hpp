@@ -71,15 +71,25 @@ class Master {
     if (upd_.empty()) return false; auto it = nodes.find(name); if (it == nodes.end()) return false; const Node& n = it->second;
     if (n.ver.empty() || !n.staged || !update::version_newer(upd_.version, n.ver)) return false;   // nothing to do, or not ready (the package is not on the node yet)
     for (auto& [nm, o] : nodes) if (alive(o) && o.rejected) { if (upd_paused_ != upd_.sha512) { upd_paused_ = upd_.sha512; log("update to %s is PAUSED: node %s rolled it back (the new program did not work there); nobody else installs it", upd_.version.c_str(), net::disp(nm).c_str()); } return false; }
-    for (auto& [nm, o] : nodes) if (nm != name && alive(o) && o.probation) { if (upd_waiting_ != nm + upd_.sha512) { upd_waiting_ = nm + upd_.sha512; log("update to %s: node %s runs it on probation: the next node waits until that one is confirmed (or has rolled it back)", upd_.version.c_str(), net::disp(nm).c_str()); } return false; }   // staged rollout: one node at a time, and the next only after the last has PROVED itself
+    // WAVES: how many nodes may be installing the release at once. The first node goes alone; every node that has proved itself (it runs the release and has left its probation) lets one more node in, so the waves
+    // double (1, 1, 2, 4, 8, ...), capped at a share of the swarm (SYNCZERO_UPDATE_WAVE_FRAC, default 10%). Always-on nodes - the reliable ones - go first: until three nodes are confirmed, a node that is not
+    // always-on waits while an always-on node is still behind (a bad release shows up there, not on a volunteer's laptop). A rollback anywhere pauses everything (above), as before.
+    const double t = now(); int confirmed = 0, inflight = 0, total = 0, behind_always = 0;
+    for (auto& [nm, o] : nodes) {
+      if (!alive(o) || o.ver.empty()) continue; total++;
+      if (!update::version_newer(upd_.version, o.ver)) { if (!o.probation) confirmed++; else if (nm != name) inflight++; }   // runs the release: confirmed, or still on probation
+      else if (nm != name) { auto g = upd_inflight_.find(nm); if (g != upd_inflight_.end() && t - g->second < 150) inflight++; else if (o.staged && o.always_on) behind_always++; }   // granted a moment ago: on its way
+    }
+    const bool mine = upd_inflight_.count(name) && t - upd_inflight_[name] < 150;   // (already granted: stays granted while it installs)
+    { const char* e = getenv("SYNCZERO_UPDATE_WAVE_FRAC"); const double frac = e ? std::max(0.0, atof(e)) : 0.10; const int cap = std::max(1, (int)std::ceil(frac * total)); const int limit = std::min(cap, std::max(1, confirmed));
+      if (!mine && inflight >= limit) { if (upd_waiting_ != std::to_string(inflight) + "/" + std::to_string(limit) + upd_.sha512) { upd_waiting_ = std::to_string(inflight) + "/" + std::to_string(limit) + upd_.sha512; log("update to %s: %d node(s) are installing or on probation, the wave allows %d (%d confirmed of %d): the next node waits", upd_.version.c_str(), inflight, limit, confirmed, total); } return false; }
+      if (!mine && confirmed < 3 && !n.always_on && behind_always > 0) return false; }   // (the reliable nodes first)
     if (!numerics_.empty() && upd_.numerics != numerics_) return false;                           // another arithmetic class: only the owner may decide that (the nodes hold back too)
-    const double t = now();
-    if (!upd_grant_.empty() && upd_grant_ != name && t - upd_grant_t_ < 150) { auto g = nodes.find(upd_grant_); if (g != nodes.end() && alive(g->second) && update::version_newer(upd_.version, g->second.ver)) return false; }   // another node is on its way
     if (name == host_node_) {   // the leader's node goes last: after the others that CAN update (they hold the package) - a node that opted out, or that has failed three times, is not waited for - and not in the first 30 s
       if (t - std::max(upd_since_, started_) < 30) return false;
       for (auto& [nm, o] : nodes) if (nm != name && alive(o) && o.staged && !o.ver.empty() && update::version_newer(upd_.version, o.ver) && upd_grants_[nm] < 3) return false; }
     if (upd_grant_ != name) { upd_grant_ = name; upd_grants_[name]++; log("update to %s: it is the turn of node %s", upd_.version.c_str(), net::disp(name).c_str()); }
-    upd_grant_t_ = t; return true;
+    upd_grant_t_ = t; upd_inflight_[name] = t; return true;
   }
   Json update_json() const {
     if (upd_.empty()) return Json();
@@ -98,7 +108,7 @@ class Master {
     { std::lock_guard<std::mutex> lk(mu_); if (owner_pk_.empty()) return fail(400, "a swarm without an owner key cannot take updates (nobody could sign them)"); if (!m.verify(owner_pk_)) return fail(403, "the manifest is not signed by this swarm's owner key"); }
     if (!m.matches(pkg)) return fail(400, "the package is not the one the manifest names (size or SHA-512 differ)");
     { std::ofstream o(dir_ + "/update.pkg.tmp", std::ios::binary); o << pkg; if (!o) return fail(500, "cannot write the package"); } os::rename(dir_ + "/update.pkg.tmp", dir_ + "/update.pkg");
-    std::string note; { std::lock_guard<std::mutex> lk(mu_); upd_ = m; upd_grant_.clear(); upd_grants_.clear(); upd_since_ = now(); dirty_ = true; log("update: release %s (%s, arithmetic %s, %.1f MB) is in the swarm; the nodes install it one at a time", m.version.c_str(), m.platform.c_str(), m.numerics.c_str(), pkg.size() / 1e6);
+    std::string note; { std::lock_guard<std::mutex> lk(mu_); upd_ = m; upd_grant_.clear(); upd_grants_.clear(); upd_inflight_.clear(); upd_since_ = now(); dirty_ = true; log("update: release %s (%s, arithmetic %s, %.1f MB) is in the swarm; the nodes install it in waves (1, 1, 2, 4, ...)", m.version.c_str(), m.platform.c_str(), m.numerics.c_str(), pkg.size() / 1e6);
       if (!numerics_.empty() && m.numerics != numerics_) note = "its arithmetic class (" + m.numerics + ") is not the swarm's (" + numerics_ + "): the nodes will NOT install it by themselves"; }
     return Json::object().set("ok", true).set("version", m.version).set("message", note.empty() ? "in the swarm: the nodes install it one at a time, the node that hosts the leader last" : note);
   }
@@ -188,7 +198,7 @@ class Master {
   std::map<std::string, std::string> trainers_;                 // node id -> public key of a node the owner has allowed to train (replicated state; see auth.hpp)
   std::map<std::string, std::string> bound_pk_;                 // node id -> the public key it is bound to (first heartbeat wins; in the replicated state: nobody can take over an ID)
   std::map<std::string, std::pair<long, double>> known_;        // node id -> (first seen, availability) from the replicated state, so a new leader does not forget how long nodes have been around
-  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_; update::Manifest upd_; double avail_tau_s_ = 259200, avail_t_ = 0; std::string upd_grant_, upd_paused_, upd_waiting_; double upd_grant_t_ = 0, upd_since_ = 0; std::map<std::string, int> upd_grants_;   // upd_: the release the owner has put into the swarm; upd_grant_: the node that is installing it now
+  BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_; update::Manifest upd_; double avail_tau_s_ = 259200, avail_t_ = 0; std::string upd_grant_, upd_paused_, upd_waiting_; std::map<std::string, double> upd_inflight_; double upd_grant_t_ = 0, upd_since_ = 0; std::map<std::string, int> upd_grants_;   // upd_: the release the owner has put into the swarm; upd_grant_: the node that is installing it now
   // host_node_: the node whose child process this master is ("" = a dedicated master)
   auth::LeaseCache leases_; std::mutex tokmu_; std::unordered_map<std::string, long> tok_ok_;   // verified node tokens (a signature check costs ~2 ms)
   std::atomic<bool> maintenance_{false};   // model out of service while its weights are being replaced
