@@ -12,10 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: build, test, measure
         run: |
+          set +e
           mkdir -p out; : > out/log.txt
           {
-            echo "=== machine"; uname -m; lscpu | grep -E "Model name|^CPU\(s\)|Flags" | cut -c1-200; g++ --version | head -1
-            echo "=== build"; cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSWARM_NATIVE=OFF > out/cmake.log 2>&1 && cmake --build build -j"$(nproc)" > out/make.log 2>&1; echo "build exit $?"; grep -E "error" out/make.log | head -20 | cut -c1-220
+            echo "=== machine"; uname -m; lscpu | grep -E "Model name|^CPU\(s\)" | cut -c1-100; g++ --version | head -1
+            echo "=== build"; cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSWARM_NATIVE=OFF > out/cmake.log 2>&1; echo "cmake exit $?"; tail -3 out/cmake.log; cmake --build build -j"$(nproc)" > out/make.log 2>&1; echo "build exit $?"; grep -E "error|Error" out/make.log | head -20 | cut -c1-220
             echo "=== unit tests"; (cd build && ctest 2>&1 | tail -15)
             echo "=== arithmetic"; ./build/synczero version 2>&1 | head -6
             echo "=== reference run"; head -c 40000 README.md > out/check.txt; ./build/synczero init out/m --nodes 1 --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --seed 3 > /dev/null 2>&1; ./build/synczero train out/m --data out/check.txt --steps 25 --batch 4 --lr 3e-3 --log-every 100000 > /dev/null 2>&1; echo "weights: $(./build/synczero sum out/m | cut -d' ' -f1)"
