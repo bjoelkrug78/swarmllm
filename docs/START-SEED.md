@@ -41,7 +41,7 @@ prints `synczero://seed.example.org:7100/<the seed's key>`. Whoever has it joins
 ```
 pip install pyarrow
 scripts/corpus_feed.py --dry-run          # what there is, how big, which licenses
-scripts/corpus_feed.py                    # feeds Wikipedia 1 : FineWeb-Edu 3 as long as there is room; Ctrl+C stops it, running it again goes on
+scripts/corpus_feed.py                    # (tested against the real Hugging Face on 2026-12-04: listings, licenses, pieces of both sources, provenance, resuming) feeds Wikipedia 1 : FineWeb-Edu 3 as long as there is room; Ctrl+C stops it, running it again goes on
 ./synczero ctl train on --batch 64 --lr 6e-4 --grow       # a standing run: it goes on for ever and picks up new text by itself
 ```
 Look: `./synczero ctl status` (the MODEL, TOTALS, RATES lines: size, tokens trained, speed), the dashboard at `http://127.0.0.1:7080/ui`, `./synczero probe data/probes/general.jsonl` (how far the model has come), `./synczero ask "The capital of France is" --max-tokens 20`. Training takes the computer's idle time: while requests are being answered it slows down to a quarter.
@@ -51,6 +51,7 @@ Look: `./synczero ctl status` (the MODEL, TOTALS, RATES lines: size, tokens trai
 - **Updates:** when you put a newer release into the swarm (download its `.tar.gz`, then `./synczero release push synczero-vX.Y.Z-linux-x86_64.tar.gz`, with your owner key; `scripts/release-push.sh vX.Y.Z` does the download too) every node installs it, one at a time; a release that does not work is taken back by the node, and the rollout stops.
 - **Answers from int8 copies:** every node quantizes its shards in the background and, when every shard has such a copy, the leader serves from them: the matrix products of an answer run 3 to 5 times faster and the serving copies take a quarter of the RAM (`ctl status`: `serving: int8 weights ...`). Training and the audits stay in float32. `./synczero ctl serve int8 off` serves in float32 again; `./synczero eval DIR --data FILE --compare-int8` shows what the quantizing costs in quality (run it on your model once it has trained for a while).
 - **Copies:** every shard of the model and every chunk of the text lives on more than one node when there are more nodes (`--replication`), and a node that is away for long has its pieces rebuilt elsewhere.
-- **Backups to a drive you can unplug:** `./synczero backup /path/to/drive` (README, "Backups").
+- **Backups to a drive you can unplug:** add `--backup-dir /mnt/drive --backup-every 24 --backup-keep 3` to the node's arguments (README, "Backups"): the seed then backs itself up every day, verifies each backup, and keeps the newest three. The drive must not be the one the model lives on. `./synczero backup /path/to/drive` makes one by hand.
+- **Watching it:** `http://127.0.0.1:7080/metrics` in the Prometheus text format (health, nodes, tokens trained and answered, loss, corpus, int8) for Grafana or `curl`; the dashboard is at `/ui`.
 
 If something looks wrong: `./synczero ctl status` first, then the node's log (the terminal, or `~/.synczero/service.log` when it runs as a service).

@@ -32,6 +32,7 @@ print("  block l0: %d bytes as float32, %d bytes as int8 (%.2fx); all copies of 
 sys.exit(0 if f/max(g,1)>2.5 and all(len(v)==1 for v in by.values()) else 1)
 PY
 [ $? = 0 ] && ok "int8 copies are small and identical across replicas" || bad "int8 copy size or identity"
+curl -s $M/metrics | grep -q "^synczero_serving_int8 1" && ok "GET /metrics (Prometheus text): synczero_serving_int8 is 1" || bad "/metrics does not say int8: $(curl -s $M/metrics | grep serving_int8)"
 echo "== 2) the swarm answers like a local int8 model of the same weights"
 $T pull $D/pulled --master $M > $D/pull.log 2>&1 || bad "pull failed: $(tail -1 $D/pull.log)"
 $T serve $D/pulled --int8 --port 18081 > $D/serve8.log 2>&1 & PIDS="$PIDS $!"; $T serve $D/pulled --port 18082 > $D/servef.log 2>&1 & PIDS="$PIDS $!"; sleep 1.5

@@ -74,6 +74,7 @@ struct WorkerOpts {
   int port = 0, master_port = net::default_ctl_port(), threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool no_inbound = false;
+  std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
   bool autoupdate = true;   // install the owner's newer releases by itself (--no-autoupdate; SYNCZERO_AUTOUPDATE=off)
   std::string location;     // where this node says it is: LAT,LON[,NAME] (--location); coordinates are rounded to 0.1 degree (about 11 km)
@@ -123,7 +124,7 @@ class Worker {
     int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
     o_.port = net::bound_port(ls);
-    init_election(); init_write_budget(); measure_speed(); supervise_trainer();
+    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_backups();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
@@ -506,7 +507,53 @@ class Worker {
       }
     }).detach();
   }
-  void stop_trainer_for_shutdown(int wait_s) {   // the trainer ends with a final snapshot, while this node (and the others) still work
+  // ---- scheduled backups (README, "Backups"; `synczero backup`) -------------------------------------------------------------------------------------------------------------------
+  // On the node that holds the owner key (the seed): every --backup-every hours (default 24) it runs `synczero backup DRIVE... --name synczero-backup-<date>` as a child process (the swarm's own training is paused
+  // while the model is copied and goes on by itself), then `backup --verify` reads everything back against its hashes. Only a backup that verified lets the oldest ones go: the newest --backup-keep (default 3)
+  // stay on every drive. A failed one is tried again after an hour. Its output goes to <node dir>/backup.log; <node dir>/backup.last holds the time of the last good one.
+  std::atomic<long> backup_pid_{0};
+  static std::vector<std::string> split_commas(const std::string& t) { std::vector<std::string> v; std::string cur; for (char c : t) { if (c == ',') { if (!cur.empty()) v.push_back(cur); cur.clear(); } else cur += c; } if (!cur.empty()) v.push_back(cur); return v; }
+  int backup_run(const std::vector<std::string>& args, const std::string& logf) {
+    const std::string exe = os::exe_path(); if (exe.empty()) return -1;
+    std::vector<std::string> v = {"synczero"}; v.insert(v.end(), args.begin(), args.end());
+    const long pid = os::spawn(exe, v, {logf, true}); if (pid <= 0) return -1; backup_pid_ = pid; int rc = -1;
+    while (!os::reap(pid, &rc)) std::this_thread::sleep_for(std::chrono::milliseconds(500)); backup_pid_ = 0; return rc;
+  }
+  static int prune_backups(const std::vector<std::string>& drives, int keep) {
+    int gone = 0; for (auto& d : drives) { std::error_code ec; std::vector<std::string> names;
+      for (auto& e : fs::directory_iterator(d, ec)) { const std::string n = e.path().filename().string(); if (n.rfind("synczero-backup-", 0) == 0 && e.is_directory(ec)) names.push_back(n); }
+      std::sort(names.begin(), names.end(), std::greater<std::string>());   // (the names are dates: newest first)
+      for (size_t i = (size_t)keep; i < names.size(); i++) { fs::remove_all(d + "/" + names[i], ec); if (!ec) gone++; } }
+    return gone;
+  }
+  void supervise_backups() {
+    if (o_.backup_dir.empty()) return;
+    std::thread([this] {
+      const std::string okey = o_.dir + "/owner.key", stamp = o_.dir + "/backup.last", logf = o_.dir + "/backup.log", me = net::disp(o_.name);
+      if (!fs::exists(okey)) { fprintf(stderr, "[worker %s] --backup-dir: this node does not hold the owner key (%s), which a backup needs: no backups are made here\n", me.c_str(), okey.c_str()); return; }
+      const std::vector<std::string> drives = split_commas(o_.backup_dir); const double every = std::max(0.0005, o_.backup_every_h) * 3600; double retry_at = 0;
+      fprintf(stderr, "[worker %s] scheduled backups: every %.4g h to %s (keeping the newest %d), verified after each\n", me.c_str(), o_.backup_every_h, o_.backup_dir.c_str(), o_.backup_keep); fflush(stderr);
+      for (;;) {
+        for (int i = 0; i < (every < 600 ? 10 : 120); i++) { { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) return; } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+        const double wall = (double)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        double last = 0; { std::ifstream f(stamp); f >> last; }
+        if (wall - last < every || wall < retry_at) continue;
+        std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) continue;
+        char nm[64]; const time_t tt = (time_t)wall; struct tm tmv; os::local_time(tt, &tmv); strftime(nm, sizeof nm, "synczero-backup-%Y%m%d-%H%M%S", &tmv);
+        std::vector<std::string> a = {"backup"}; a.insert(a.end(), drives.begin(), drives.end()); a.insert(a.end(), {"--name", nm, "--master", http, "--owner-key", okey}); if (o_.backup_corpus) a.push_back("--corpus");
+        fprintf(stderr, "[worker %s] backup %s: started (training is paused while the model is copied)\n", me.c_str(), nm); fflush(stderr);
+        int rc = backup_run(a, logf); bool good = false;
+        if (rc == 0) {   // (the drives are used one after the other, as each fills: verify the ones that hold a volume of this backup)
+          std::vector<std::string> v = {"backup", "--verify"}; for (auto& d : drives) if (fs::exists(d + "/" + nm + "/volume.txt")) v.push_back(d); v.insert(v.end(), {"--name", nm}); good = v.size() > 3 && backup_run(v, logf) == 0; }
+        if (good) { { std::ofstream f(stamp + ".tmp"); f << (long)wall << "\n"; } os::rename(stamp + ".tmp", stamp); const int gone = prune_backups(drives, std::max(1, o_.backup_keep)); retry_at = 0;
+          fprintf(stderr, "[worker %s] backup %s: done and verified%s\n", me.c_str(), nm, gone ? (", " + std::to_string(gone) + " older one(s) removed").c_str() : ""); }
+        else { retry_at = wall + 3600; fprintf(stderr, "[worker %s] backup %s FAILED (exit %d; see %s): the older backups are kept, next try in an hour\n", me.c_str(), nm, rc, logf.c_str()); }
+        fflush(stderr);
+      }
+    }).detach();
+  }
+  void stop_trainer_for_shutdown(int wait_s) {
+    { const long b = backup_pid_.load(); if (b > 0) os::stop(b); }   // a backup that is running ends with the node   // the trainer ends with a final snapshot, while this node (and the others) still work
     pid_t child; { std::lock_guard<std::mutex> lk(trmu_); shutting_down_ = true; child = trainer_pid_; }
     if (child <= 0) return;
     os::stop(child); fprintf(stderr, "[worker %s] stopping: the trainer ends with a final snapshot first\n", net::disp(o_.name).c_str()); fflush(stderr);

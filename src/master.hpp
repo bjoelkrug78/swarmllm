@@ -32,6 +32,7 @@
 #include "crypto.hpp"
 #include "data.hpp"
 #include "intent.hpp"
+#include "metrics.hpp"
 #include "numerics.hpp"
 #include "shards.hpp"
 #include "route.hpp"
@@ -1246,6 +1247,7 @@ class DistBackend : public Backend {
   Admission admit(const Headers& h, int prompt_tokens, int max_tokens) override { return m_.admit_request(h, prompt_tokens, max_tokens); }
   void settle(const Admission& a, int prompt_tokens, int new_tokens) override { m_.settle_request(a, prompt_tokens, new_tokens); }
   std::string ui() override { return dashboard_html(m_.status().dump()); }
+  std::string metrics() override { return metrics::prometheus(m_.status()); }
   std::string describe() override { char b[160]; snprintf(b, sizeof b, "(distributed master, %zu params)", count_params(m_.cfg)); return b; }
   bool admin(const std::string& method, const std::string& path, const std::string& body, const Headers& headers, std::string& out, int& code) override {
     if (path.rfind("/admin/", 0) == 0 && !m_.owner_pk().empty()) {   // every change to the swarm is the owner's: a signed request, once - except the calls of a training run, which a node the owner allowed to train may sign too

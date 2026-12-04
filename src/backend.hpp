@@ -35,6 +35,7 @@ struct Backend {
   virtual Json status() = 0;
   virtual std::string describe() = 0;
   virtual std::string ui() { return ""; }   // optional HTML page served at /ui
+  virtual std::string metrics() { return ""; }   // optional Prometheus text served at /metrics
   // The swarm's tokenizer, if the model has one (src/bpe.hpp): the server turns text into token ids and token ids back into bytes with it. nullptr: a byte-level model (an id is a byte).
   virtual const bpe::Tokenizer* tokenizer() { return nullptr; }
   // Optional admin routes (e.g. POST /admin/replication). Return true if handled.

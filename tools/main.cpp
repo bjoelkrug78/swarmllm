@@ -45,6 +45,7 @@ static void apply_arch(Config& c) {   // --arch and --kv-heads of a new swarm (t
     c.kvh = kv == c.heads ? 0 : kv;
   }
 }
+static std::string arch_args(const Config& c) { return c.llama() ? std::string(" --arch llama") + (c.kvh > 0 && c.kvh != c.heads ? " --kv-heads " + std::to_string(c.kvh) : std::string()) : std::string(); }   // for the `node --new` line that describes a shape
 static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
 static std::string resolve_http(const std::string& given);   // (below: the leader's API address, from any node's, or found on the network)
 
@@ -134,7 +135,7 @@ static int cmd_backup() {
            c.h.weights_only ? ", weights only" : ", with the Adam state", c.h.corpus ? ", with the corpus" : "");
     printf("  %d volume(s), %zu files, %s%s\n", c.volumes ? c.volumes : (int)vd.size(), c.items, hs((double)c.bytes).c_str(), c.complete ? " - COMPLETE" : "");
     for (auto& p : c.problems) printf("  PROBLEM: %s\n", p.c_str());
-    if (c.complete) printf("  into a swarm of this shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d ... and then synczero restore %s\n", cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, drives[0].c_str());
+    if (c.complete) printf("  into a swarm of this shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d%s ... and then synczero restore %s\n", cf.d, cf.layers, cf.heads, cf.ctx, cf.ff, arch_args(cf).c_str(), drives[0].c_str());
     return c.complete ? 0 : 1;
   }
   if (drives.empty()) { fprintf(stderr, "usage: synczero backup DRIVE [DRIVE...] [--max-volume-bytes N] [--corpus] [--weights-only] [--name DIR] [--master HOST:PORT]\n  DRIVE: a directory on a drive you can unplug (more of them if the model does not fit on one: the backup goes on on the next)\n"); return 2; }
@@ -204,8 +205,8 @@ static int cmd_restore() {
   std::istringstream cs(c.h.config); Config bc; cs >> bc.vocab >> bc.d >> bc.layers >> bc.heads >> bc.ctx >> FfTok{bc};
   const std::string http = resolve_http(opt("--master", "")); Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
-  if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff) {
-    fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff); return 1; }
+  if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff || (int)cj.get("arch").num(0) != bc.arch || (cj.get("kv_heads").num(0) != 0 && (int)cj.get("kv_heads").num(0) != bc.kv_heads())) {
+    fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d%s ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, arch_args(bc).c_str()); return 1; }
   { std::string bt; for (auto& m : c.manifest) if (m.kind == "meta" && m.name == "tokenizer.bpe") { auto f = c.files.find("meta/tokenizer.bpe"); if (f != c.files.end()) backup::read_file(f->second, bt); }
     bpe::Tokenizer btk; const std::string have = !bt.empty() && bpe::Tokenizer::parse(bt, btk) ? btk.hash() : "", want = st.get("master").get("tokenizer").is_null() ? "" : st.get("master").get("tokenizer").get("hash").s;
     if (have != want) {
@@ -1038,6 +1039,7 @@ int main(int argc, char** argv) {
           mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jaddr + " (a relay: it needs no open port)").c_str());
           if (!has_flag("--direct")) { wo.relay = jaddr; wo.relay_key = seedkey; wo.eligible = false; }
         } }
+      wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
       wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
