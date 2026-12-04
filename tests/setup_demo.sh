@@ -33,6 +33,7 @@ c
 4
 32
 2
+classic
 y
 ANS
 HOME=$D/home1 $T setup < $D/answers1.txt > $D/setup1.log 2>&1 & P1=$!; PIDS="$PIDS $P1"
