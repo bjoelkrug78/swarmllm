@@ -1,11 +1,11 @@
 #!/bin/bash
 # The full regression, on a FROZEN COPY of the committed tree (so that editing the working copy while it runs cannot change what is tested): build, every unit test (ctest), then every demo in tests/ one after
 # the other (they use fixed ports: never two at once, never next to another swarm), plus the variants with the Llama-style blocks. About 80 minutes. Results: $REG/results.txt (one line per run), logs in $REG/logs.
-#   tests/regression.sh            all of it           REG=/tmp/dir  where it works      ONLY="growth_demo dtrain_demo"  only these demos
+#   tests/regression.sh            all of it           CXX=/path/to/clang++  the compiler (default: clang++)   REG=/tmp/dir  where it works      ONLY="growth_demo dtrain_demo"  only these demos
 SRC=$(cd "$(dirname "$0")/.." && pwd); REG=${REG:-/tmp/synczero_regression}; R=$REG/src
 rm -rf "$REG"; mkdir -p "$R" "$REG/logs"; git -C "$SRC" archive HEAD | tar -x -C "$R" || exit 1; git -C "$SRC" rev-parse HEAD > "$REG/commit"
 res() { echo "$1" | tee -a "$REG/results.txt"; }
-cd "$R" && mkdir build && cd build && (cmake .. -DCMAKE_BUILD_TYPE=Release > "$REG/logs/cmake.log" 2>&1 && make -j8 > "$REG/logs/make.log" 2>&1) || { res "FAIL build"; echo done >> "$REG/results.txt"; exit 1; }
+cd "$R" && mkdir build && cd build && (cmake .. -DCMAKE_CXX_COMPILER="${CXX:-$(command -v clang++ || command -v g++)}" > "$REG/logs/cmake.log" 2>&1 && make -j8 > "$REG/logs/make.log" 2>&1) || { res "FAIL build"; echo done >> "$REG/results.txt"; exit 1; }
 res "build ok ($(cat "$REG/commit" | cut -c1-8))"
 S=$(date +%s); ctest --output-on-failure > "$REG/logs/ctest.log" 2>&1; n=$(grep -o "[0-9]* tests failed" "$REG/logs/ctest.log" | head -1)
 tail -3 "$REG/logs/ctest.log" | grep -q "100% tests passed" && res "PASS unit tests ($(grep -c 'Passed' "$REG/logs/ctest.log") of them, $(( $(date +%s) - S )) s)" || res "FAIL unit tests ($n) see logs/ctest.log"
