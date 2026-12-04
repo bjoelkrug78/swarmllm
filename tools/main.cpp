@@ -677,6 +677,31 @@ static int cmd_ask() {
   const int rc = stream_text(addr, chat, in, (int)optd("--max-tokens", 200), optd("--temperature", 0.8), [](const std::string& s) { fputs(s.c_str(), stdout); fflush(stdout); });
   puts(""); return rc;
 }
+// synczero probe FILE.jsonl [--node HOST:PORT] [--log FILE] [--quiet] [--max-tokens N]: how far has the model come? Every line of FILE is a JSON object {"prompt": TEXT, "expect": [WORDS], "max_tokens": N}; the model continues the
+// prompt as plain text (greedy, the raw completion endpoint: nothing is treated differently for a "question") and the probe is HIT if the continuation contains any of the words (case does not matter). A probe without
+// "expect" is only shown. Prints the hits and the share; --log appends a line (time, node, hits, total) to a file, to follow the progress of a run. data/probes/general.jsonl has facts, simple language, the plain
+// chat shape ("User: ... Assistant:") and questions after a context - all of it just text to continue.
+static int cmd_probe() {
+  const std::string file = A.size() > 1 && A[1].rfind("--", 0) != 0 ? A[1] : ""; if (file.empty()) { fprintf(stderr, "usage: synczero probe FILE.jsonl [--node HOST:PORT] [--log FILE] [--quiet]\n"); return 2; }
+  std::ifstream in(file); if (!in) { fprintf(stderr, "cannot read %s\n", file.c_str()); return 1; } const std::string addr = resolve_api(); const bool quiet = has_flag("--quiet");
+  auto lower = [](std::string x) { for (auto& c : x) c = (char)tolower((unsigned char)c); return x; };
+  std::string line; int total = 0, scored = 0, hits = 0; std::map<std::string, std::pair<int, int>> by_kind;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue; Json p; try { p = Json::parse(line); } catch (std::exception&) { fprintf(stderr, "not JSON: %s\n", line.substr(0, 60).c_str()); return 1; }
+    const std::string prompt = p.get("prompt").s; if (prompt.empty()) continue; const int mt = (int)p.get("max_tokens").num(optd("--max-tokens", 24)); std::string out;
+    Json pj; pj.t = Json::Str; pj.s = prompt; if (stream_text(addr, false, pj, mt, 0.0, [&](const std::string& s) { out += s; }) != 0) return 1;
+    total++; std::vector<std::string> exp; if (p.get("expect").t == Json::Str) exp.push_back(p.get("expect").s); else for (auto& e : p.get("expect").a) exp.push_back(e.s);
+    bool hit = false; const std::string lo = lower(out); for (auto& e : exp) if (!e.empty() && lo.find(lower(e)) != std::string::npos) hit = true;
+    const std::string kind = p.get("kind").s.empty() ? "other" : p.get("kind").s;
+    if (!exp.empty()) { scored++; hits += hit; by_kind[kind].second++; by_kind[kind].first += hit; }
+    if (!quiet) { std::string a = prompt, b = out; for (auto& c : a) if (c == '\n') c = '|'; for (auto& c : b) if (c == '\n') c = '|'; if (a.size() > 60) a = "..." + a.substr(a.size() - 57); if (b.size() > 50) b.resize(50);
+      printf("  %s  %-62s -> %s\n", exp.empty() ? "  " : hit ? "ok" : "--", a.c_str(), b.c_str()); }
+  }
+  std::string kinds; for (auto& [k, v] : by_kind) kinds += (kinds.empty() ? "" : ", ") + k + " " + std::to_string(v.first) + "/" + std::to_string(v.second);
+  printf("probes: %d of %d hit (%.0f%%)%s%s   [%d shown without a check]\n", hits, scored, scored ? 100.0 * hits / scored : 0.0, kinds.empty() ? "" : " - ", kinds.c_str(), total - scored);
+  if (has_flag("--log")) {} const std::string lf = opt("--log", ""); if (!lf.empty()) { std::ofstream o(lf, std::ios::app); o << "{\"time\":" << (long)auth::unix_now() << ",\"node\":\"" << addr << "\",\"file\":\"" << file << "\",\"hits\":" << hits << ",\"scored\":" << scored << "}\n"; }
+  return 0;
+}
 // synczero chat [--max-tokens 200] [--temperature 0.8] [--node HOST:PORT]: a conversation in the terminal (/quit, /reset, /temp T, /max N).
 static int cmd_chat() {
   const std::string addr = resolve_api(); Json messages = Json::array(); double temp = optd("--temperature", 0.8); int maxt = (int)optd("--max-tokens", 200); const bool tty = os::is_tty(0);
@@ -880,6 +905,7 @@ int main(int argc, char** argv) {
       printf("%s\n", auth::make_node_token(k, id, (long)(optd("--days", 30) * 86400)).c_str()); return 0;
     }
     if (A[0] == "ask" || A[0] == "complete") return cmd_ask();
+    if (A[0] == "probe") return cmd_probe();
     if (A[0] == "chat") return cmd_chat();
     if (A[0] == "cluster-init") {
       Config c; c.d = (int)optd("--d", 64); c.layers = (int)optd("--layers", 4); c.heads = (int)optd("--heads", 4); c.ctx = (int)optd("--ctx", 64); c.ff = (int)optd("--ff", 4 * c.d);

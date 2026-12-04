@@ -1,0 +1,44 @@
+{"prompt": "The capital of France is", "expect": ["Paris"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The capital of Germany is", "expect": ["Berlin"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The capital of Italy is", "expect": ["Rome"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The capital of Japan is", "expect": ["Tokyo"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The capital of Spain is", "expect": ["Madrid"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The capital of the United Kingdom is", "expect": ["London"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The largest planet in the Solar System is", "expect": ["Jupiter"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The chemical symbol for gold is", "expect": ["Au"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "Water is made of hydrogen and", "expect": ["oxygen"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The Earth orbits the", "expect": ["Sun"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The author of Hamlet is William", "expect": ["Shakespeare"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The first president of the United States was George", "expect": ["Washington"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The speed of light is about 300,000 kilometres per", "expect": ["second"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The Pacific is the largest", "expect": ["ocean"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The longest river in Africa is the", "expect": ["Nile"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "Albert Einstein developed the theory of", "expect": ["relativity"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The currency of Japan is the", "expect": ["yen"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The Eiffel Tower is in", "expect": ["Paris", "France"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "Mount Everest is the highest", "expect": ["mountain"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "A triangle has three", "expect": ["sides"], "max_tokens": 16, "kind": "fact"}
+{"prompt": "The opposite of hot is", "expect": ["cold"], "max_tokens": 8, "kind": "language"}
+{"prompt": "The opposite of up is", "expect": ["down"], "max_tokens": 8, "kind": "language"}
+{"prompt": "One, two, three, four,", "expect": ["five"], "max_tokens": 8, "kind": "language"}
+{"prompt": "Monday, Tuesday,", "expect": ["Wednesday"], "max_tokens": 8, "kind": "language"}
+{"prompt": "January, February,", "expect": ["March"], "max_tokens": 8, "kind": "language"}
+{"prompt": "2 + 2 =", "expect": ["4"], "max_tokens": 8, "kind": "language"}
+{"prompt": "10 - 3 =", "expect": ["7"], "max_tokens": 8, "kind": "language"}
+{"prompt": "3 x 3 =", "expect": ["9"], "max_tokens": 8, "kind": "language"}
+{"prompt": "The plural of child is", "expect": ["children"], "max_tokens": 8, "kind": "language"}
+{"prompt": "A, B, C, D,", "expect": ["E"], "max_tokens": 8, "kind": "language"}
+{"prompt": "User: What is the capital of France?\nAssistant:", "expect": ["Paris"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: What is 2 + 2?\nAssistant:", "expect": ["4", "four"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: What colour is the sky on a clear day?\nAssistant:", "expect": ["blue"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: Who wrote Hamlet?\nAssistant:", "expect": ["Shakespeare"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: What is the opposite of hot?\nAssistant:", "expect": ["cold"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: Name a fruit.\nAssistant:", "expect": ["apple", "banana", "orange", "pear", "grape"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: Say hello.\nAssistant:", "expect": ["Hello", "Hi", "hello"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "User: How many days are in a week?\nAssistant:", "expect": ["7", "seven"], "max_tokens": 24, "kind": "chat"}
+{"prompt": "Paris is the capital of France. Berlin is the capital of Germany. Rome is the capital of Italy.\nUser: What is the capital of Germany?\nAssistant:", "expect": ["Berlin"], "max_tokens": 24, "kind": "context"}
+{"prompt": "Anna has three apples and gives one to Ben.\nUser: How many apples does Anna have now?\nAssistant:", "expect": ["two", "2"], "max_tokens": 24, "kind": "context"}
+{"prompt": "The cat sat on the mat. The dog slept under the table.\nUser: Where did the cat sit?\nAssistant:", "expect": ["mat"], "max_tokens": 24, "kind": "context"}
+{"prompt": "Once upon a time", "max_tokens": 40, "kind": "story"}
+{"prompt": "The little robot looked at the stars and", "max_tokens": 40, "kind": "story"}
+{"prompt": "In the beginning", "max_tokens": 40, "kind": "story"}

@@ -7,6 +7,7 @@
 #   scripts/organism.sh data           put the text into the swarm (once)
 #   scripts/organism.sh train [ARGS]   switch the swarm's own training on (ARGS: ctl train on's: --batch 384 --lr 1e-3 --dp 6 ...)
 #   scripts/organism.sh status         where it stands: step, loss, speed, nodes
+#   scripts/organism.sh probe          the model's progress as one number: data/probes/general.jsonl (facts, language, the plain chat shape, questions after a context), each prompt continued as plain text
 #   scripts/organism.sh sample [TEXT]  ask the model for a story
 #   scripts/organism.sh eval           bits per byte of the model on text it never saw (the TinyStories validation file)
 #   scripts/organism.sh monitor [S]    every S seconds (default 600) append step, loss, a story and now and then the held-out score to progress.log   (run it with nohup ... &)
@@ -90,6 +91,8 @@ train)
   say "ctl train on $args"; $T ctl train on $args; sleep 5; $T ctl status | grep -E '^(LIFE|TRAINING)' | cut -c1-200;;
 status)
   $T ctl status 2>&1 | grep -E '^(cluster|MASTER|LIFE|TRAINING|TOKENS|DATA|SOURCES|NETWORK)' | cut -c1-220;;
+probe)   # how far has the model come? plain prompts (facts, language, the chat shape, questions after a context) and the words a good continuation contains; one number, appended to $ORG_DIR/probes.jsonl
+  $T probe "$HERE/data/probes/general.jsonl" --node "$(api1)" --log "$ORG_DIR/probes.jsonl" "$@";;
 sample)
   $T ask "${1:-Once upon a time}" --max-tokens 120 --temperature 0.7 --node "$(api1)";;
 eval)
@@ -102,6 +105,7 @@ monitor)
     ts=$(date '+%F %T'); tl=$(trainline | sed 's/^TRAINING *//' | cut -c1-110); story=$($T ask "Once upon a time" --max-tokens 50 --temperature 0.7 --node "$(api1)" 2>/dev/null | tr '\n' ' ' | cut -c1-200)
     { echo "$ts  $tl"; echo "    story: $story"; } >> "$ORG_DIR/progress.log"
     n=$((n + 1)); if [ $((n % 6)) = 1 ]; then ev=$("$0" eval 2>/dev/null | tail -1 | cut -c1-200); echo "    held-out: $ev" >> "$ORG_DIR/progress.log"; fi
+    if [ $((n % 6)) = 1 ]; then pr=$("$0" probe --quiet 2>/dev/null | tail -1 | cut -c1-200); echo "    probes: $pr" >> "$ORG_DIR/progress.log"; fi
     sleep "$every"; done;;
 backup|backup-all)
   d=${1:-$ORG_BACKUP/$(date +%F-%H%M)}; mkdir -p "$d"; extra=""; [ "$cmd" = backup-all ] && extra="--corpus"
