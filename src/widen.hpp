@@ -12,9 +12,14 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "grow.hpp"
+#include <map>
+#include "model.hpp"
+#include "shards.hpp"
 
 namespace swarm {
+
+using TensorMap = std::map<std::string, std::vector<float>>;   // tensors by name (also declared in grow.hpp: the same type)
+constexpr float kWidenNoise = 0.01f;   // relative noise that lets the copies of a channel part (the grown model is then nearly, not exactly, the old one)
 
 inline Config widened_config(const Config& c, int k) { Config n = c; n.d = c.d * k; n.heads = c.heads * k; if (c.kvh > 0) n.kvh = c.kvh * k; return n; }
 
@@ -28,31 +33,31 @@ inline std::vector<float> tile2(const std::vector<float>& o, size_t R, size_t C,
 }
 }  // namespace detail
 
-// All tensors of the widened model, from the old ones by name. weights = false: Adam's moments (no scaling, no noise).
-inline TensorMap widen_tensors(const Config& oc, int k, const TensorMap& old, bool weights, float noise = 0.f, uint64_t seed = 1) {
+// ONE tensor of the widened model (`name` as in the new model, `ov` the old tensor). weights = false: Adam's moments (no scaling, no noise). The noise of a tensor depends on its name and the seed only,
+// so a shard widened on its own gets the same values as the whole model widened at once.
+inline std::vector<float> widen_tensor(const Config& oc, int k, const std::string& name, const std::vector<float>& ov, bool weights, float noise = kWidenNoise, uint64_t seed = 1) {
   if (k < 2) throw std::runtime_error("the width grows by a factor of 2 or more");
-  const Config nc = widened_config(oc, k); TensorMap out; const float inv = weights ? 1.f / (float)k : 1.f; uint64_t rng = seed * 0x2545F4914F6CDD1Dull + 7;
-  const size_t d = oc.d, kvd = oc.kvd();
-  for (auto& s : model_specs(nc)) {
-    const std::string& name = s.name; const std::vector<float>& ov = old.at(name); std::vector<float> v;
-    const std::string part = name.find('.') == std::string::npos ? name : name.substr(name.find('.') + 1);
-    bool matrix = true;
-    if (name == "tok_emb") v = detail::tile2(ov, oc.vocab, d, 1, k, 1.f);
-    else if (name == "pos_emb") v = detail::tile2(ov, oc.ctx, d, 1, k, 1.f);
-    else if (part == "norm1" || part == "norm2" || name == "final_norm") { v = detail::tile2(ov, 1, d, 1, k, 1.f); matrix = false; }
-    else if (name == "lm_head") v = detail::tile2(ov, d, oc.vocab, k, 1, inv);
-    else if (part == "wqkv") {   // [d][d + 2 kvd] = [q | k | v], each part tiled across; rows tiled down and divided by k
-      const size_t W = d + 2 * kvd, NW = (d + 2 * kvd) * k; v.assign(d * k * NW, 0.f);
-      for (size_t r = 0; r < d * k; r++) { size_t o = 0, n = 0; for (size_t w : {d, kvd, kvd}) { for (size_t c = 0; c < w * k; c++) v[r * NW + n + c] = ov[(r % d) * W + o + (c % w)] * inv; o += w; n += w * k; } }
-    }
-    else if (part == "wo") v = detail::tile2(ov, d, d, k, k, inv);
-    else if (part == "w1" || part == "w3") v = detail::tile2(ov, d, oc.ff, k, 1, inv);
-    else if (part == "w2") v = detail::tile2(ov, oc.ff, d, 1, k, 1.f);
-    else throw std::runtime_error("widen: unknown tensor " + name);
-    if (v.size() != spec_numel(s)) throw std::runtime_error("widen: tensor " + name + " has an unexpected size");
-    if (weights && matrix && noise > 0) for (auto& x : v) x *= 1.f + noise * ((float)(detail::widen_mix(rng) >> 40) / 8388608.f - 1.f);   // u in [-1, 1)
-    out[name] = std::move(v);
+  const float inv = weights ? 1.f / (float)k : 1.f; const size_t d = oc.d, kvd = oc.kvd(); std::vector<float> v;
+  const std::string part = name.find('.') == std::string::npos ? name : name.substr(name.find('.') + 1); bool matrix = true;
+  if (name == "tok_emb") v = detail::tile2(ov, oc.vocab, d, 1, k, 1.f);
+  else if (name == "pos_emb") v = detail::tile2(ov, oc.ctx, d, 1, k, 1.f);
+  else if (part == "norm1" || part == "norm2" || name == "final_norm") { v = detail::tile2(ov, 1, d, 1, k, 1.f); matrix = false; }
+  else if (name == "lm_head") v = detail::tile2(ov, d, oc.vocab, k, 1, inv);
+  else if (part == "wqkv") {   // [d][d + 2 kvd] = [q | k | v], each part tiled across; rows tiled down and divided by k
+    const size_t W = d + 2 * kvd, NW = (d + 2 * kvd) * k; v.assign(d * k * NW, 0.f);
+    for (size_t r = 0; r < d * k; r++) { size_t o = 0, n = 0; for (size_t w : {d, kvd, kvd}) { for (size_t c = 0; c < w * k; c++) v[r * NW + n + c] = ov[(r % d) * W + o + (c % w)] * inv; o += w; n += w * k; } }
   }
+  else if (part == "wo") v = detail::tile2(ov, d, d, k, k, inv);
+  else if (part == "w1" || part == "w3") v = detail::tile2(ov, d, oc.ff, k, 1, inv);
+  else if (part == "w2") v = detail::tile2(ov, oc.ff, d, 1, k, 1.f);
+  else throw std::runtime_error("widen: unknown tensor " + name);
+  if (weights && matrix && noise > 0) { uint64_t rng = seed * 0x2545F4914F6CDD1Dull + 7; for (char ch : name) rng = rng * 1099511628211ull + (unsigned char)ch; for (auto& x : v) x *= 1.f + noise * ((float)(detail::widen_mix(rng) >> 40) / 8388608.f - 1.f); }   // u in [-1, 1)
+  return v;
+}
+// All tensors of the widened model, from the old ones by name.
+inline TensorMap widen_tensors(const Config& oc, int k, const TensorMap& old, bool weights, float noise = 0.f, uint64_t seed = 1) {
+  const Config nc = widened_config(oc, k); TensorMap out;
+  for (auto& s : model_specs(nc)) { out[s.name] = widen_tensor(oc, k, s.name, old.at(s.name), weights, noise, seed); if (out[s.name].size() != spec_numel(s)) throw std::runtime_error("widen: tensor " + s.name + " has an unexpected size"); }
   return out;
 }
 

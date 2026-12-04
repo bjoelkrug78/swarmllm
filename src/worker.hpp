@@ -1285,7 +1285,7 @@ class Worker {
   std::string grow_stage(const std::string& shard, long newver, uint64_t seed, const Config& oc, const Config& nc, long& ostep) {
     if (ram_active_) return "the training state is in RAM: finish the training run first";
     if (version(shard) != newver - 1) return "shard " + shard + " is at version " + std::to_string(version(shard)) + ", expected " + std::to_string(newver - 1);
-    const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = block && nc.ff != oc.ff;
+    const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = nc.d != oc.d || (block && nc.ff != oc.ff);
     ostep = -1; std::string o = fs::exists(path(shard, ".opt")) ? read_nocache(path(shard, ".opt")) : "";
     if (o.size() >= 24) { uint64_t tt; memcpy(&tt, o.data() + 8, 8); ostep = (long)tt; }
     std::string err;

@@ -590,9 +590,9 @@ static void print_status(Cluster& cl) {
 // grow SRC DST: write a NEW model directory that computes exactly what SRC computes but has more layers and/or a wider MLP. With --ckpt the
 // checkpoint of a training run is grown as well (weights, Adam moments, step), so `train` can continue on the grown model.
 static int cmd_grow(const std::string& src, const std::string& dst) {
-  GrowSpec g; g.add_layers = (int)optd("--add-layers", 0); g.at = (int)optd("--at", -1); g.new_ff = (int)optd("--ff", 0);
+  GrowSpec g; g.add_layers = (int)optd("--add-layers", 0); g.at = (int)optd("--at", -1); g.new_ff = (int)optd("--ff", 0); g.widen = (int)optd("--widen", 0);
   const uint64_t seed = (uint64_t)optd("--seed", 1); const std::string ck = opt("--ckpt", ""), out_ck = opt("--out-ckpt", "");
-  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff)) { fprintf(stderr, "usage: synczero grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
+  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff && !g.widen)) { fprintf(stderr, "usage: synczero grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--widen K] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
   if (!ck.empty() && out_ck.empty()) { fprintf(stderr, "--ckpt needs --out-ckpt (where the grown checkpoint goes)\n"); return 1; }
   if (std::filesystem::exists(dst + "/cluster.txt")) { fprintf(stderr, "%s already holds a model: grow writes a NEW directory\n", dst.c_str()); return 1; }
   Cluster cl; cl.open(src, true);   // RAM-resident: the source is never modified
@@ -1199,7 +1199,7 @@ int main(int argc, char** argv) {
       if (what == "forgive" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/forgive", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }   // the owner trusts a node again that an audit had distrusted
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
-        const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
+        const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"widen\":" + std::to_string((int)optd("--widen", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
         Json r = Json::parse(auth::admin_call(addr, "/admin/grow", body)); puts(r.get("message").s.c_str()); return r.get("ok").b ? 0 : 1;
       }
       if (what == "watch") {   // live view: refresh every second (Ctrl-C to quit)

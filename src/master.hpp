@@ -35,6 +35,7 @@
 #include "metrics.hpp"
 #include "numerics.hpp"
 #include "shards.hpp"
+#include "widen.hpp"
 #include "route.hpp"
 #include "update.hpp"
 
@@ -751,12 +752,13 @@ class Master {
   // every block shard. One fresh copy of each existing shard is prepared (GROWSTAGE) and only when ALL are ready are they committed, so a failure
   // before that changes nothing; every shard goes up one version (the other replicas fall behind and are repaired by the usual FETCH). The model is out
   // of service (503) meanwhile. Not covered: a leader change or a worker crash in the middle of the commit phase (run it again).
-  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg) {
-    if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + ffs(cfg) + ")"; return false; }
+  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0) {
+    if (widen) { if (widen < 2 || widen > 8 || add_layers || new_ff) { msg = "--widen K (2..8) multiplies the width (d, heads) and is done on its own, not together with --add-layers or --ff"; return false; } }
+    else if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + ffs(cfg) + ")"; return false; }
     if (new_ff == cfg.ff) new_ff = 0;
     if (maintenance_ || training_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
     if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
-    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff;
+    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen);
     if (!consistent(msg)) return false;
     { std::string m2; set_maintenance(true, m2); }
     long V = 0; std::vector<std::pair<std::string, Node>> holders; std::string why;
@@ -787,10 +789,10 @@ class Master {
       for (auto& [shard, n] : staged) { sh[shard].version = newver; nodes[n.name].shards[shard] = newver; }
       for (int l = oc.layers; l < nc.layers; l++) { Sh& g = sh["l" + std::to_string(l)]; g.created = false; g.version = newver; g.zero = true; g.gseed = gseed; g.ostep = ostep; }
       save(); }
-    log("GROW: %d new block(s), ff %d -> %d, every shard now at version %ld (optimizer step %ld)", add_layers, oc.ff, nc.ff, newver, ostep);
+    log("GROW: %d new block(s), ff %d -> %d, d %d -> %d, every shard now at version %ld (optimizer step %ld)", add_layers, oc.ff, nc.ff, oc.d, nc.d, newver, ostep);
     for (int i = 0; i < 300; i++) { std::string m2; if (consistent(m2)) break; std::this_thread::sleep_for(std::chrono::milliseconds(200)); }   // the reconciler creates the new blocks
     if (!set_maintenance(false, msg)) { msg = "grown, but the model is not back in service yet: " + msg; return false; }
-    msg = "grown to " + std::to_string(nc.layers) + " layers, ff " + ffs(nc) + "; every shard at version " + std::to_string(newver) + " (replicas are being repaired)";
+    msg = "grown to " + std::to_string(nc.layers) + " layers, d " + std::to_string(nc.d) + ", ff " + ffs(nc) + "; every shard at version " + std::to_string(newver) + " (replicas are being repaired)";
     return true;
   }
   void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
@@ -1336,7 +1338,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/grow") {
-      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
