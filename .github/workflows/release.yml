@@ -6,18 +6,13 @@
 # Releases page and press "Publish release" when you are happy. "Run workflow" on the Actions page builds the packages without a release (they are kept as an artifact for 90 days).
 # What is built: Linux x86-64 - three builds of the program (AVX-512, AVX2 + FMA, any x86-64) and a launcher that runs the one that suits the CPU; glibc 2.28 or later (every Linux of 2018 and
 # after). All of them compute the same bits (src/fmath.hpp): the package script checks that they train the same weights. The job below runs in an AlmaLinux 8 container ON PURPOSE: a program
-# built on a newer distribution needs that distribution's glibc. The arm64 job and the macOS job are for trying those platforms by hand (nothing is known to work there yet); Windows is not built:
-# the code needs a port first (see the design chapter).
+# built on a newer distribution needs that distribution's glibc. The arm64 package is a completely static program built with musl on Alpine (Raspberry Pi 64-bit, Termux); the macOS job is for trying that platform by hand (nothing is known to work there yet).
 name: release
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
-      try_arm64:
-        description: 'also try the Linux arm64 build (never run so far: it needs an arm64 runner, which a private repository may not have)'
-        type: boolean
-        default: false
       try_macos:
         description: 'also try the macOS build (not working yet: it is where the port is tried)'
         type: boolean
@@ -65,17 +60,19 @@ jobs:
         with:
           name: windows-x86_64
           path: dist/*.zip*
-  linux-arm64:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.try_arm64 }}
+  linux-arm64:   # a completely static program (musl, built on Alpine): runs on a Raspberry Pi 3/4/5/Zero 2 with a 64-bit OS, on any 64-bit ARM Linux, and - in a terminal - on Android (Termux)
     runs-on: ubuntu-24.04-arm
-    container: almalinux:8
-    continue-on-error: true
+    container: alpine:3.20
+    continue-on-error: true   # (the first releases with an arm64 package: a failure here does not stop the others; its self-test says whether this CPU computes the same bits)
     steps:
-      - run: dnf install -y gcc-toolset-14-gcc-c++ gcc-toolset-14-libstdc++-devel gcc cmake git tar gzip findutils
+      - name: compiler and tools
+        run: apk add --no-cache bash g++ cmake make git tar gzip binutils coreutils linux-headers findutils
       - uses: actions/checkout@v4
-      - run: |
-          source /opt/rh/gcc-toolset-14/enable
-          CXX=g++ scripts/package-release.sh "${GITHUB_REF_NAME}" linux-arm64
+      - name: build, test, package
+        run: SWARM_STATIC=1 CXX=g++ scripts/package-release.sh "${GITHUB_REF_NAME}" linux-arm64
+      - name: what was built
+        run: |
+          ls -l dist; mkdir /tmp/check && tar xzf dist/*.tar.gz -C /tmp/check && /tmp/check/*/synczero version; file /tmp/check/*/synczero 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: linux-arm64
@@ -92,8 +89,8 @@ jobs:
           name: macos-arm64
           path: dist/*.tar.gz*
   release:
-    needs: [linux-x86_64, windows-x86_64]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.linux-x86_64.result == 'success' }}   # (the Windows package is added when it was made)
+    needs: [linux-x86_64, windows-x86_64, linux-arm64]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.linux-x86_64.result == 'success' }}   # (the Windows and arm64 packages are added when they were made)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

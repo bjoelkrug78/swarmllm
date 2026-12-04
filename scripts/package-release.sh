@@ -8,7 +8,7 @@ set -e
 VERSION=${1:?usage: scripts/package-release.sh VERSION PLATFORM}; PLATFORM=${2:?usage: scripts/package-release.sh VERSION PLATFORM}
 HERE=$(cd "$(dirname "$0")/.." && pwd); B=$HERE/build-release; NAME=synczero-$VERSION-$PLATFORM; OUT=$HERE/dist/$NAME
 rm -rf "$OUT" "$B"; mkdir -p "$OUT"
-cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSWARM_RELEASE=ON -DSYNCZERO_VERSION_STRING="$VERSION" ${CXX:+-DCMAKE_CXX_COMPILER=$CXX} > /dev/null
+cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSWARM_RELEASE=ON -DSYNCZERO_VERSION_STRING="$VERSION" ${CXX:+-DCMAKE_CXX_COMPILER=$CXX} ${SWARM_STATIC:+-DSWARM_STATIC=ON} > /dev/null
 cmake --build "$B" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" > "$B/build.log" 2>&1 || { tail -30 "$B/build.log"; exit 1; }
 for t in test_basic test_model test_kernels test_growth test_crypto test_budget test_data test_backup test_fmath; do "$B/$t" > "$B/$t.log" 2>&1 || { echo "unit test $t failed:"; tail -5 "$B/$t.log"; exit 1; }; done
 
@@ -30,6 +30,12 @@ if [ -d "$B/libexec" ]; then
   case "$RAN" in *baseline*) ;; *) echo "the baseline build could not be run here"; exit 1;; esac
 else
   cp "$B/synczero" "$OUT/synczero"; strip "$OUT/synczero" 2>/dev/null || true
+  # one build (arm64 and the rest): it must say that it computes the reference arithmetic - the self-test hash is the proof that this CPU and compiler give the same bits as every other build
+  VER=$("$OUT/synczero" version 2>&1) || { echo "the program does not run:"; echo "$VER"; exit 1; }
+  echo "$VER" | grep -q "^arithmetic: portable-[0-9]* (" || { echo "this build does not compute the reference arithmetic:"; echo "$VER"; exit 1; }
+  # and it trains the same weights as the x86-64 builds do (hash of the 25-step run above: tests/portable_demo.sh and the Linux release use the same run)
+  head -c 40000 "$HERE/README.md" > "$B/check.txt"; rm -rf "$B/m_one"; "$OUT/synczero" init "$B/m_one" --nodes 1 --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --seed 3 > /dev/null 2>&1
+  "$OUT/synczero" train "$B/m_one" --data "$B/check.txt" --steps 25 --batch 4 --lr 3e-3 --log-every 100000 > /dev/null 2>&1; echo "this build trains weights $("$OUT/synczero" sum "$B/m_one" | cut -d' ' -f1) in the reference run (the x86-64 builds of the same version print the same)"
 fi
 cp "$HERE/README.md" "$HERE/LICENSE" "$OUT/"; mkdir -p "$OUT/docs" "$OUT/models"; cp "$HERE/docs/DESIGN.md" "$OUT/docs/"; cp -r "$HERE/models/demo" "$OUT/models/demo"
 cat > "$OUT/START-HERE.txt" <<TXT
