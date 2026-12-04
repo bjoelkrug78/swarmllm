@@ -4,14 +4,15 @@
 export SYNCZERO_BEACON=off SYNCZERO_NO_UPNP=1
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_torn}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; K=${K:-6}; STEPS=${STEPS:-12}; CPIDS=""
-rm -rf "$D"; mkdir -p "$D"; trap 'kill $CPIDS 2>/dev/null' EXIT; cat $HERE/src/*.hpp > $D/corpus.txt
+wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }   # RAM state of workers this demo killed
+rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $CPIDS 2>/dev/null; wipe_ram' EXIT; cat $HERE/src/*.hpp > $D/corpus.txt
 fp() { $T sum $1 | cut -d' ' -f1; }
 cluster() {  # name, skip-spec
-  kill $CPIDS 2>/dev/null; for p in $CPIDS; do for i in $(seq 1 100); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; done; sleep 1; CPIDS=""
+  kill $CPIDS 2>/dev/null; for p in $CPIDS; do for i in $(seq 1 100); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; done; sleep 1; wipe_ram; CPIDS=""
   $T cluster-init --dir $D/$1/master $DIMS --replication 2 --seed 1 > /dev/null; export SYNCZERO_OWNER_KEY=$D/$1/master/owner.key
   $T master --dir $D/$1/master --port ${SYNCZERO_CTL_PORT:-7000} --http ${SYNCZERO_HTTP_PORT:-7080} > $D/$1.master.log 2>&1 & CPIDS="$CPIDS $!"; sleep 0.4
   for i in 1 2 3 4; do SYNCZERO_TEST_SKIP_COMMIT="$2" $T worker --name w0$i --dir $D/$1/w0$i --port $((7100+i)) --master 127.0.0.1:${SYNCZERO_CTL_PORT:-7000} --threads 2 > $D/$1.w0$i.log 2>&1 & CPIDS="$CPIDS $!"; done
-  for i in $(seq 1 120); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1
+  for i in $(seq 1 120); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; $T ctl $M status 2>&1 | head -14 | cut -c1-170; return 1
 }
 DT() { $T dtrain --master $M --data $D/corpus.txt --batch 4 --lr 3e-3 --log-every 1 "$@"; }
 echo "== reference: the same two runs (to step $K, then on to $STEPS) with nothing torn"
