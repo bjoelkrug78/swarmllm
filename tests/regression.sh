@@ -14,7 +14,7 @@ run() {   # run NAME [ENV=VALUE ...]   (script tests/NAME.sh)
   if env "$@" timeout 2400 bash "$R/tests/$name.sh" > "$log" 2>&1; then res "PASS $tag ($(( $(date +%s) - t0 )) s)"; else res "FAIL $tag ($(( $(date +%s) - t0 )) s) see $log"; fi
 }
 for f in "$R"/tests/*_demo.sh; do n=$(basename "$f" .sh); [ -n "$ONLY" ] && ! echo " $ONLY " | grep -q " $n " && continue; run "$n"; done
-if [ -z "$ONLY" ]; then   # the same checks with the Llama-style blocks (RoPE, SwiGLU, grouped-query attention)
+if [ -z "$ONLY" ] || [ -n "$VARIANTS" ]; then   # (VARIANTS=1: also with ONLY) the same checks with the Llama-style blocks (RoPE, SwiGLU, grouped-query attention)
   run growth_demo ARCH=llama; run growth_demo ARCH=llama KVH=2; run dtrain_demo ARCH=llama KVH=2 STEPS=60
 fi
 f=$(grep -c "^FAIL" "$REG/results.txt"); p=$(grep -c "^PASS" "$REG/results.txt"); res "SUMMARY: $p passed, $f failed (commit $(cut -c1-8 "$REG/commit"))"; echo done >> "$REG/results.txt"
