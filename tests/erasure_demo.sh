@@ -8,14 +8,14 @@ HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tm
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]ynczero.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 trap cleanup EXIT
-rm -rf "$D"; mkdir -p "$D/corpus"; head -c 100000 "$HERE/README.md" > $D/corpus/a.txt; head -c 100000 "$HERE/docs/DESIGN.md" > $D/corpus/b.txt; head -c 94900 "$HERE/src/master.hpp" > $D/corpus/c.txt   # (24 chunks of 12K: whole groups of 4, so that no chunk keeps just two plain copies, which two killed nodes could take together)
+rm -rf "$D"; mkdir -p "$D/corpus"; head -c 100000 "$HERE/README.md" > $D/corpus/a.txt; head -c 100000 "$HERE/docs/DESIGN.md" > $D/corpus/b.txt; head -c 94900 "$HERE/src/master.hpp" > $D/corpus/c.txt   # (24 chunks of 12288 bytes - not "12K", which is 12000: whole groups of 4, so that no chunk keeps just two plain copies, which two killed nodes could take together)
 jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 status() { curl -s -m 5 http://$API/status; }
 for i in 1 2 3 4 5 6; do $T node --dir $D/n$i --disk 1G --ram 256M --threads 2 $( [ $i = 1 ] && echo "--new --d 64 --heads 4 --layers 2 --ctx 32 --ff 256 --replication 2" ) > $D/n$i.log 2>&1 & NP[$i]=$!; [ $i = 1 ] && sleep 5; done
 for i in $(seq 1 60); do [ -s $D/n1/api.port ] && break; sleep 1; done; API=127.0.0.1:$(cat $D/n1/api.port); export SYNCZERO_OWNER_KEY=$D/n1/owner.key
 for i in $(seq 1 90); do [ "$($T ctl $API health 2>/dev/null)" = green ] && [ "$(status | jget "sum(1 for x in d['nodes'] if x['state']=='alive')")" = 6 ] && break; sleep 1; done
 [ "$($T ctl $API health)" = green ] && ok "six nodes, green" || { bad "not green"; exit 1; }
-$T data add $D/corpus --chunk 12K > $D/add.log 2>&1; NCH=$(status | jget "d['data']['shards']"); for i in $(seq 1 90); do [ "$(status | jget "d['data']['copies_min']")" -ge 2 ] 2>/dev/null && [ "$(status | jget "d['data']['under_replicated']")" = 0 ] && break; sleep 1; done
+$T data add $D/corpus --chunk 12288 > $D/add.log 2>&1; NCH=$(status | jget "d['data']['shards']"); for i in $(seq 1 90); do [ "$(status | jget "d['data']['copies_min']")" -ge 2 ] 2>/dev/null && [ "$(status | jget "d['data']['under_replicated']")" = 0 ] && break; sleep 1; done
 SZ=$(status | jget "d['data']['bytes']"); ST0=$(status | jget "d['data']['stored_bytes']"); ok "corpus: $SZ bytes in $NCH chunks, every chunk twice: $ST0 bytes on the disks ($(python3 -I -c "print('%.2fx' % ($ST0/$SZ))"))"
 readback() { $T data cat 2>/dev/null | sha256sum | cut -c1-16; }
 WANT=$(readback); [ "$($T data cat 2>/dev/null | wc -c)" = "$SZ" ] && ok "the corpus reads back whole: $SZ bytes (the files, with a line end between them)" || bad "readback has $($T data cat 2>/dev/null | wc -c) bytes, the corpus $SZ"
