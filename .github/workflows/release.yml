@@ -60,16 +60,17 @@ jobs:
         with:
           name: windows-x86_64
           path: dist/*.zip*
-  linux-arm64:   # a completely static program (musl, built on Alpine): runs on a Raspberry Pi 3/4/5/Zero 2 with a 64-bit OS, on any 64-bit ARM Linux, and - in a terminal - on Android (Termux)
+  linux-arm64:   # a completely static program (musl, built in an Alpine container): runs on a Raspberry Pi 3/4/5/Zero 2 with a 64-bit OS, on any 64-bit ARM Linux, and - in a terminal - on Android (Termux)
     runs-on: ubuntu-24.04-arm
-    container: alpine:3.20
     continue-on-error: true   # (the first releases with an arm64 package: a failure here does not stop the others; its self-test says whether this CPU computes the same bits)
     steps:
-      - name: compiler and tools
-        run: apk add --no-cache bash g++ cmake make git tar gzip binutils coreutils linux-headers findutils
-      - uses: actions/checkout@v4
-      - name: build, test, package
-        run: SWARM_STATIC=1 CXX=g++ scripts/package-release.sh "${GITHUB_REF_NAME}" linux-arm64
+      - uses: actions/checkout@v4   # (on the runner: GitHub's JavaScript actions cannot run inside an Alpine container on arm64, so the build is `docker run`)
+      - name: build, test, package (in Alpine)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e GITHUB_REF_NAME alpine:3.20 sh -c '
+            apk add --no-cache bash g++ cmake make git tar gzip binutils coreutils linux-headers findutils file &&
+            git config --global --add safe.directory /src &&
+            SWARM_STATIC=1 CXX=g++ scripts/package-release.sh "$GITHUB_REF_NAME" linux-arm64'
       - name: what was built
         run: |
           ls -l dist; mkdir /tmp/check && tar xzf dist/*.tar.gz -C /tmp/check && /tmp/check/*/synczero version; file /tmp/check/*/synczero 2>/dev/null || true
