@@ -26,7 +26,7 @@ import json,os,sys,time,urllib.request
 mx=0.0; rss=0; end=time.time()+float(sys.argv[1])
 while time.time()<end:
     try:
-        s=json.load(urllib.request.urlopen("http://127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}/status",timeout=2))
+        s=json.load(urllib.request.urlopen("http://127.0.0.1:" + __import__("os").environ.get("SYNCZERO_HTTP_PORT", "7080") + "/status",timeout=2))
         for n in s["nodes"]:
             if n["ram_quota_bytes"]: mx=max(mx,(n["ram_weights_bytes"]+n["ram_kv_bytes"])/n["ram_quota_bytes"]); rss=max(rss,n["rss_bytes"])
     except Exception: pass

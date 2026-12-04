@@ -28,7 +28,8 @@ $T ctl $API status | grep '^ERASURE' | cut -c1-200 | sed 's/^/  /'
 # every block once, the blocks of a group on different nodes
 NFILES() { for i in 1 2 3 4 5 6; do ls $D/n$i/data/*.dat 2>/dev/null; done | wc -l; }
 LOOSE=$((NCH % 4)); WANTF=$((NCH + 2 * (NCH / 4) + LOOSE))   # every block of a group once; the chunks that did not fill a group keep their two copies
-for i in $(seq 1 120); do F=$(NFILES); [ "$F" = "$WANTF" ] && break; sleep 1; done
+# (also: no group has two of its blocks on one node - the status counts those as "being copied" until the blocks have been moved apart; killing nodes before that could take more than M blocks of a group)
+GOOD=0; for i in $(seq 1 180); do F=$(NFILES); U=$(status | jget "d['data']['under_replicated']"); if [ "$F" = "$WANTF" ] && [ "$U" = 0 ]; then GOOD=$((GOOD+1)); [ $GOOD -ge 4 ] && break; else GOOD=0; fi; sleep 1; done
 [ "$F" = "$WANTF" ] && ok "after $i s every block of a group is stored exactly once: $F block files = $NCH chunks + $((2 * (NCH / 4))) parity + $LOOSE second copies of the $LOOSE chunks that fill no group" || bad "$F block files, expected $WANTF"
 echo "== 2) two nodes are killed"
 kill -9 ${NP[5]} ${NP[6]}; for p in $(ps -eo pid,args | grep "[s]ynczero master --dir $D/n[56]/" | awk '{print $1}'); do kill -9 $p; done

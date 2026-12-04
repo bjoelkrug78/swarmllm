@@ -31,7 +31,7 @@ echo; echo "== B) a short averaging time: the nodes that were away are unreliabl
 run B 60; TB=$(total)
 # The promise: after the nodes have come back, EVERY shard is reachable with chance >= 0.99 given how often its holders are there. Which shards were exposed (only on the three nodes that were away) depends on the placement:
 # if there were any, they must have gained a copy; if the leader's node held a copy of every shard, there was nothing to do (and the test says so).
-RES=$(status | jget "(lambda av: (min(1-__import__('math').prod([1-min(0.999,av[c['label']]) for c in s['copies'] if c['fresh']]) for s in d['shards']), sum(1 for s in d['shards'] if not any(av[c['label']]>=0.99 for c in s['copies'] if c['fresh'])), sorted(len([c for c in s['copies'] if c['fresh']]) for s in d['shards'])))({x['label']: x['availability'] for x in d['nodes']})")
+RES=$(status | jget "(lambda av: (min(1-__import__('functools').reduce(lambda a,b: a*b, [1-min(0.999,av[c['label']]) for c in s['copies'] if c['fresh']], 1.0) for s in d['shards']), sum(1 for s in d['shards'] if not any(av[c['label']]>=0.99 for c in s['copies'] if c['fresh'])), sorted(len([c for c in s['copies'] if c['fresh']]) for s in d['shards'])))({x['label']: x['availability'] for x in d['nodes']})")
 echo "  B: (lowest reachability of a shard, shards without a copy on the leader's node, copies per shard) = $RES"
 python3 -I - <<PY2 && ok "B: every shard is reachable with chance >= 0.99 given the availability of its holders" || bad "B: a shard is less reachable than 0.99: $RES"
 import ast,sys; r=ast.literal_eval("$RES"); sys.exit(0 if r[0] >= 0.99 else 1)

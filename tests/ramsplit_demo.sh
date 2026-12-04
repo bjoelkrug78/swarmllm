@@ -21,7 +21,7 @@ import json,sys,time,urllib.request
 out=open(sys.argv[1],"w")
 while True:
     try:
-        s=json.load(urllib.request.urlopen("http://127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}/status",timeout=2))
+        s=json.load(urllib.request.urlopen("http://127.0.0.1:" + __import__("os").environ.get("SYNCZERO_HTTP_PORT", "7080") + "/status",timeout=2))
         out.write(json.dumps({"t":time.time(),"rec":s["perf"]["recoveries"],"nodes":[{"n":n["name"],"cap":n["ram_weight_capacity_bytes"],"kv":n["ram_kv_bytes"],"w":n["ram_weights_bytes"],"q":n["ram_quota_bytes"]} for n in s["nodes"]]})+"\n"); out.flush()
     except Exception: pass
     time.sleep(0.2)
