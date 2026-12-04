@@ -824,6 +824,15 @@ The model is a plain text-continuation model, and nothing in it is special for q
 ```
 `data/probes/general.jsonl` has 44 probes (facts, simple language, the chat shape, questions after a context, and three story openings that are only shown). `synczero probe data/probes/general.jsonl --log progress.jsonl` prints the hits per kind and appends a line to the log; `scripts/organism.sh probe` and its monitor do the same for the organism. The held-out score (`scripts/organism.sh eval`, bits per byte) is the other number: how well the model predicts text it has not seen.
 
+## Towards a general model: the recipe
+Nothing here is special for questions: a general model is a text-continuation model that has read a very great deal, and what it can answer follows from that. The pieces exist; the order is:
+1. **A tokenizer for general text** (the vocabulary is fixed when the swarm is created, so do this first): fetch about 150 MB each of Wikipedia and FineWeb-Edu (`scripts/hf_fetch.py wikimedia/wikipedia --file 20231101.en/train-00000-of-00041.parquet --max-bytes 150M --out tok/wiki`, the same for `HuggingFaceFW/fineweb-edu --file sample/10BT/000_00000.parquet`), mix them (`scripts/mix_text.py --out tok/mix.txt tok/wiki:150M tok/web:150M`) and learn 32,768 symbols: `synczero tokenizer train tok --vocab 32768 --out general.bpe`.
+2. **The shape at creation** (width cannot grow later, depth can): for about 135 million parameters `--d 768 --layers 12 --heads 12 --ff 3072 --ctx 512`, with `--tokenizer general.bpe`. A smaller start (`--d 384 --layers 8`) works the same way and grows in depth by itself (`--grow`) when more training stops helping.
+3. **Start the seed** on the machine with the room (see "Joining over the internet"), `--new --always-on`, and let others join as they can.
+4. **Feed it**: `scripts/corpus_feed.py` (Wikipedia 1 : FineWeb-Edu 3), in the background, for as long as there is room. Conversations, if you want any, are just another text source in the `User: ... Assistant: ...` shape.
+5. **Train**: a standing run, `synczero ctl train on --batch 64 --lr 6e-4 --grow` (it picks up the corpus as it grows; more nodes make it faster, a GPU later much faster).
+6. **Watch**: `synczero probe data/probes/general.jsonl` and `scripts/organism.sh eval` (bits per byte on held-out text) - two numbers that should move as the weeks pass.
+
 ## Feeding the swarm with Wikipedia and FineWeb-Edu
 A model that answers questions has to read a great deal first. `scripts/corpus_feed.py` puts text from Hugging Face into the swarm **piece by piece, for as long as there is room**: English Wikipedia (about 20 GB of text; articles start with their title) and FineWeb-Edu (about 5 TB), interleaved 1 : 3 by default. It reads the parquet files over HTTP Range requests (only the row groups it needs, 256 MB of text at a time), hands each piece to `synczero data add` (replicated, with the license and revision recorded: `synczero data sources`), deletes it and writes down how far it got in `~/.synczero/feed.json`.
 ```
