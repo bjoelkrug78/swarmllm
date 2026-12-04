@@ -5,6 +5,10 @@
 #include <cstdio>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <stdlib.h>
+#define setenv(k, v, o) _putenv_s(k, v)
+#endif
 #include "../src/net.hpp"
 #include "../src/relay.hpp"
 using namespace swarm;
