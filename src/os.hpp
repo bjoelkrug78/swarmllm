@@ -105,6 +105,7 @@ inline void drop_file_cache(int) {}
 
 // ---- the system this program runs on -------------------------------------------------------------------------------------------------------------------------------------------------------------
 inline void unset_env(const char* name) { _putenv_s(name, ""); }   // (an empty value removes the variable)
+inline void set_env(const char* name, const char* value) { _putenv_s(name, value); }
 inline std::string exe_path() {   // the file this program was started from
   wchar_t w[4096]; const DWORD n = GetModuleFileNameW(nullptr, w, 4096); if (n == 0 || n >= 4096) return "";
   const int len = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr); std::string out((size_t)len, '\0'); WideCharToMultiByte(CP_UTF8, 0, w, (int)n, &out[0], len, nullptr, nullptr); return out;
@@ -194,6 +195,7 @@ inline void advise_dontneed(uint8_t* p, size_t n) { madvise(p, n, MADV_DONTNEED)
 inline void drop_file_cache(int fd) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); }
 // ---- the system this program runs on -------------------------------------------------------------------------------------------------------------------------------------------------------------
 inline void unset_env(const char* name) { unsetenv(name); }
+inline void set_env(const char* name, const char* value) { setenv(name, value, 1); }
 inline std::string exe_path() { char b[4096]; const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1); return n > 0 ? std::string(b, (size_t)n) : std::string(); }
 inline std::string home_dir() { const char* h = getenv("HOME"); return h && *h ? h : "."; }
 inline size_t rss_bytes() { FILE* f = fopen("/proc/self/statm", "r"); unsigned long a = 0, b = 0; if (f) { if (fscanf(f, "%lu %lu", &a, &b) != 2) b = 0; fclose(f); } return (size_t)b * (size_t)sysconf(_SC_PAGESIZE); }

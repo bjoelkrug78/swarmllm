@@ -54,7 +54,12 @@ int main() {
     CHECK(s.accepted == 4); }
   // ---- a node that is not on this machine's side of the trust line takes no plain text: it says why and closes
   { Server s(false, B); Answer p = ask(s.port, "PLAIN", "", false); CHECK(p.ok && p.line.rfind("ERR secure", 0) == 0);   // (the answer is the refusal)
-    int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); net::send_msg(c, "WHO"); std::string l, pl; const bool got = net::recv_msg(c, l, pl); CHECK(got && l.rfind("ERR secure", 0) == 0);
+    int fd = net::dial("127.0.0.1", s.port, 2000); net::Conn c(fd); net::set_timeout(fd, 3000); net::send_msg(c, "WHO"); std::string l, pl; const bool got = net::recv_msg(c, l, pl);
+#ifdef _WIN32
+    CHECK(!got || l.rfind("ERR secure", 0) == 0);   // (Windows drops the answer when our send reaches the connection the server has already closed: refused either way)
+#else
+    CHECK(got && l.rfind("ERR secure", 0) == 0);
+#endif
     Answer ok = ask(s.port, "SECURE", "", true, &A); CHECK(ok.ok); CHECK(s.refused >= 2); }
   // ---- a man in the middle: a bit flipped anywhere after the handshake is found; in the handshake itself, the handshake fails
   for (int dir = 0; dir < 2; dir++) for (long at : {5L, 20L, 40L, 100L, 200L, 210L, 300L, 345L, 400L, 530L}) {   // (the streams are about 535 bytes long: the handshake, then one record)
