@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <thread>
 #include "avail.hpp"
+#include "formats.hpp"
 #include "backend.hpp"
 #include "dashboard.hpp"
 #include "json.hpp"
@@ -153,6 +154,8 @@ class Master {
   // any K of them give all of them back. Parity chunks are chunks (named like them, from the same counter) but are not part of the corpus: they are not in `data_`, the trainer never reads them.
   struct Group { int k = 0, m = 0; size_t len = 0; std::vector<std::string> names; };   // names: K data chunks, then M parity chunks; len: the length every block is padded to (the longest data chunk)
   std::atomic<unsigned long> inv_hellos_{0}, inv_fulls_{0};   // heartbeats received / of them with the node's whole chunk list (status: data.heartbeats, data.full_lists)
+  std::set<std::string> proto_seen_;   // (node:protocol) pairs that have been logged
+  std::vector<std::string> unknown_;   // lines of master.txt that this program does not know (from a newer release of the same format): written back as they were
   std::map<std::string, std::string> placed_;   // chunk name -> the node data_place chose for it, until the commit
   std::vector<Group> groups_; std::unordered_map<std::string, size_t> group_of_; std::map<std::string, data::Shard> parity_; std::map<std::string, double> lost_seen_;
   double rebuild_grace_s() const { const char* e = getenv("SYNCZERO_REBUILD_GRACE_S"); return e ? atof(e) : 120.0; }   // a block whose only copy is on a node that is away is rebuilt only after this long (a node that comes back costs nothing)
@@ -216,6 +219,7 @@ class Master {
   void save() {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
+      f << "format " << formats::kState() << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
       f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << cfg.ff << "\nreplication " << R << "\nseed " << seed << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
@@ -231,14 +235,17 @@ class Master {
       for (auto& s : sources_) f << "dsource " << s << "\n";
       if (!upd_.empty()) f << upd_.line() << "\n";   // the release the owner put into the swarm (the package itself is the file update.pkg next to this one)
       for (auto& [n, s] : sh) f << "shard " << n << ' ' << s.created << ' ' << s.version << "\n";
+      for (auto& u : unknown_) f << u << "\n";
       for (auto& [n, s] : sh) if (s.zero) f << "grown " << n << ' ' << s.gseed << ' ' << s.ostep << "\n"; }
     os::rename(tmp, dir_ + "/master.txt");
     { std::ifstream f(dir_ + "/master.txt"); state_blob_.assign(std::istreambuf_iterator<char>(f), {}); }   // what followers replicate
   }
   void load() {
-    std::ifstream f(dir_ + "/master.txt"); if (!f) throw std::runtime_error("no master.txt in " + dir_ + " (run cluster-init)");
-    std::string k;
-    while (f >> k) {
+    std::ifstream f0(dir_ + "/master.txt"); if (!f0) throw std::runtime_error("no master.txt in " + dir_ + " (run cluster-init)");
+    std::string line; unknown_.clear();   // (read line by line: a line this program does not know is kept and written back, so that an older leader does not lose what a newer one added)
+    while (std::getline(f0, line)) {
+      std::istringstream f(line); std::string k; if (!(f >> k)) continue;
+      if (k == "format") { int n = 0; f >> n; if (n > formats::kState()) throw std::runtime_error("the swarm's state is in format " + std::to_string(n) + ", written by a newer synczero; this program reads format " + std::to_string(formats::kState()) + " at most and must not lead it (it would lose what it does not understand): update this node"); continue; }
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> cfg.ff;
       else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
       else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
@@ -259,6 +266,7 @@ class Master {
       else if (k == "budget2") { std::string rest; std::getline(f, rest); BudgetPolicy q; if (q.parse(rest)) { q.clamp(); policy_ = q; } }
       else if (k == "grown") { std::string n; uint64_t gs = 0; long os = -1; f >> n >> gs >> os; Sh& g = sh[n]; g.zero = true; g.gseed = gs; g.ostep = os; }
       else if (k == "shard") { std::string n; f >> n; Sh s; f >> s.created >> s.version; sh[n] = s; }
+      else unknown_.push_back(line);
     }
     if (swarm_id_.empty()) swarm_id_ = net::random_id();
     for (auto& d : data_) data_size_[d.name] = d.size;
@@ -272,13 +280,16 @@ class Master {
   void handle_ctl_one(net::Conn& c, bool& got) {
     std::string line, payload; if (!net::recv_msg(c, line, payload)) return; got = true;
     std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk, numc; long bench10 = 10; int trn = 0, ao = 0;
-    std::string ver, loc; int stg = 0;
-    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn >> ao >> numc >> ver >> stg >> loc;
+    std::string ver, loc; int stg = 0, proto = 0;   // proto: the protocol the node speaks (0: a node from before it was said: 1)
+    is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn >> ao >> numc >> ver >> stg >> loc >> proto;
     if (cmd == "DEPOSE") {   // DEPOSE <term>: a node has been elected leader of a newer term
       if (strtoul(name.c_str(), nullptr, 10) > term_) { log("deposed by the leader of term %s: stepping down", name.c_str()); net::send_msg(c, "OK"); fflush(stdout); _exit(3); }
       net::send_msg(c, "OK ignored"); return;
     }
     if (cmd != "HELLO") { net::send_msg(c, "ERR unknown command"); return; }
+    if (proto == 0) proto = 1;
+    if (proto < formats::kMinProto()) { net::send_msg(c, "ERR proto: this leader speaks protocol " + std::to_string(formats::kProto()) + " and no node older than " + std::to_string(formats::kMinProto()) + "; this node speaks " + std::to_string(proto) + ": update it"); return; }
+    if (proto != formats::kProto()) { std::lock_guard<std::mutex> lk(mu_); if (proto_seen_.insert(name + ":" + std::to_string(proto)).second) log("node %s speaks protocol %d, this leader %d (a rolling update: both are understood)", net::disp(name).c_str(), proto, formats::kProto()); }
     if (wterm > term_) {   // a worker follows a leader of a newer term: this master has been replaced
       log("a newer leader exists (term %lu, mine is %lu): stepping down", wterm, term_);
       net::send_msg(c, "ERR stale-leader " + std::to_string(wterm)); fflush(stdout); _exit(3);

@@ -947,6 +947,7 @@ int main(int argc, char** argv) {
     }
     if (A[0] == "version") {
       printf("synczero %s\narithmetic: %s (%s)\n", SYNCZERO_VERSION, numerics_class().c_str(), numerics_build().c_str());
+      puts(formats::describe().c_str());   // (what an update asks the new program: which formats it reads)
       if (!numerics_verified()) printf("THIS BUILD DOES NOT COMPUTE THE REFERENCE ARITHMETIC (self-test hash %s, expected %016llx): it would refuse to join a swarm.\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
       return 0;
     }

@@ -54,6 +54,7 @@
 #include "bpe.hpp"
 #include "numerics.hpp"
 #include "ramtier.hpp"
+#include "formats.hpp"
 #include "relay.hpp"
 #include "shards.hpp"
 #include "places.hpp"
@@ -101,6 +102,7 @@ class Worker {
     install_stop_handler();   // (before any thread of the node exists)
     fs::create_directories(o_.dir + "/shards"); fs::create_directories(o_.dir + "/data");
     lock_dir(); identity(); node_identity(); init_update();
+    { std::string ferr; if (!formats::prepare_node_dir(o_.dir, update::running_version(), ferr)) { fprintf(stderr, "[worker] %s\n", ferr.c_str()); fflush(stderr); exit(3); } }   // (after init_update: a program that cannot use the directory is rolled back, by the probation, after three starts)
     os::set_nice(o_.nice);   // this thread and every thread started from now on
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".tmp" || e.path().extension() == ".next") fs::remove(e.path());   // half-written files and staged (uncommitted) updates
     for (auto& e : fs::directory_iterator(o_.dir + "/data")) if (e.path().extension() == ".tmp") fs::remove(e.path());
@@ -162,7 +164,10 @@ class Worker {
   std::mutex lmu_;
   std::string leader_host_, leader_http_, swarm_id_, voted_for_, owner_pk_; int leader_port_ = 0;   // owner_pk_: the swarm's owner (hex public key) from the replicated state; "" = an open swarm
   auth::LeaseCache leases_; std::set<std::string> trainers_;   // trainers_: public keys of the nodes the owner allowed to train (replicated state; guarded by lmu_ like owner_pk_)
-  void read_keys(const std::string& state) {   // owner and trainers from a copy of the replicated state (the caller holds lmu_, or nobody else runs yet)
+  int state_format_seen_ = 1;   // the format of the swarm's state (the first line of the replicated copy): a program that reads an older one does not lead it
+  std::string data_needs() { std::ifstream f(state_dir() + "/master.txt"); std::string txt; std::getline(f, txt); const int sf = formats::state_format_of(txt + "\n"); int nf = formats::read_node_format(o_.dir); if (nf < 1) nf = 1; return "state=" + std::to_string(sf) + " node=" + std::to_string(nf); }   // what a release must be able to read
+  void read_keys(const std::string& state) {
+    state_format_seen_ = formats::state_format_of(state);   // owner and trainers from a copy of the replicated state (the caller holds lmu_, or nobody else runs yet)
     std::istringstream st(state); std::string ln; std::set<std::string> tr; std::string own; update::Manifest um;
     while (std::getline(st, ln)) { std::istringstream ls(ln); std::string k; if (!(ls >> k)) continue; if (k == "owner") ls >> own; else if (k == "trainer") { std::string id, pk; if ((ls >> id >> pk) && pk.size() == 64) tr.insert(pk); } else if (k == "update") update::Manifest::parse_line(ln, um); }
     if (tr != trainers_) leases_.clear();   // (a permission was given or taken back: no lease that was checked before may stand)
@@ -250,6 +255,7 @@ class Worker {
     if (upd_applying_.exchange(true)) return; const update::Probation p = prob_; std::error_code ec;
     fprintf(stderr, "[worker %s] release %s does not work here (%s): putting the previous program back\n", net::disp(o_.name).c_str(), p.version.c_str(), why.c_str()); fflush(stderr);
     std::string err; if (!update::rollback(upd_root_, p.sha, p.moves, err)) { fs::remove(prob_file(), ec); prob_ = update::Probation(); upd_applying_ = false; note_once("cannot put the previous program back: " + err + " (the node keeps running release " + p.version + ")"); return; }
+    { const int undone = formats::undo_migrations(o_.dir, p.version); if (undone) fprintf(stderr, "[worker %s] the changes release %s made to this node's data were undone (%d migration%s): the previous program can read it again\n", net::disp(o_.name).c_str(), p.version.c_str(), undone, undone == 1 ? "" : "s"); }
     update::bad_add(bad_file(), p.sha); fs::remove(prob_file(), ec); prob_ = update::Probation();
     stop_and_restart("the previous program is back in " + upd_root_ + "; starting it", running);
   }
@@ -296,7 +302,7 @@ class Worker {
   void apply_update(const update::Manifest& m) {   // install, stop what this node runs (the trainer ends with its final snapshot, the leader role if it is here), start again from the new program
     if (upd_applying_.exchange(true)) return;
     fprintf(stderr, "[worker %s] updating from %s to %s ...\n", net::disp(o_.name).c_str(), update::running_version().c_str(), m.version.c_str()); fflush(stderr);
-    std::string err; update::Moves moves; if (!update::install(stage_file(m), m, upd_root_, err, &moves)) { upd_bad_ = m.sha512; upd_bad_t_ = now_s(); upd_applying_ = false; note_once("the update to " + m.version + " failed (the installed program is untouched): " + err); return; }
+    std::string err; update::Moves moves; if (!update::install(stage_file(m), m, upd_root_, err, &moves, data_needs())) { upd_bad_ = m.sha512; upd_bad_t_ = now_s(); upd_applying_ = false; note_once("the update to " + m.version + " failed (the installed program is untouched): " + err); return; }
     { update::Probation p; p.version = m.version; p.sha = m.sha512; p.starts = 0; p.moves = moves; update::probation_save(prob_file(), p); }   // (the new program must show that it works: see probation_tick)
     stop_and_restart("release " + m.version + " installed in " + upd_root_ + "; starting it", true);
   }
@@ -351,6 +357,7 @@ class Worker {
     double wait;
     { std::lock_guard<std::mutex> lk(lmu_);
       if (child_ > 0 || last_ok_ <= 0) return;
+      if (state_format_seen_ > formats::kState()) { static double nt = 0; if (now_s() - nt > 600) { nt = now_s(); fprintf(stderr, "[worker %s] the swarm's state is in format %d, newer than this program reads (%d): this node cannot take over as leader until it is updated\n", net::disp(o_.name).c_str(), state_format_seen_, formats::kState()); } return; }
       if (adv_tok_ != "-" && adv_tok_ != tok_hash_) return;   // the swarm has a tokenizer and I do not have it yet: I could not lead it
       const double silent = now_s() - last_ok_; if (silent < 3.0) return;
       if (silent >= 3.0 && now_s() - last_look_ > 3.0) { last_look_ = now_s(); lmu_.unlock(); rediscover(); lmu_.lock(); if (now_s() - last_ok_ < 3.0) return; }
@@ -1077,11 +1084,11 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la0 * 100) << ' ' << (size_t)(sec ? 0 : sp.available) << ' ' << (size_t)(sec ? 0 : sp.capacity) << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : upd_staged_.load() ? 1 : 0) << ' ' << loc_token_;   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : upd_staged_.load() ? 1 : 0) << ' ' << loc_token_ << ' ' << formats::kProto();   // (the last word: the protocol this program speaks)   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) { on_leader_reply(r); sync_tokenizer(); }
     static double last_warn = 0; double t = now_s();
-    if (!r.ok && (r.line.rfind("ERR name", 0) == 0 || r.line.rfind("ERR identity", 0) == 0 || r.line.rfind("ERR numerics", 0) == 0) && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
+    if (!r.ok && (r.line.rfind("ERR name", 0) == 0 || r.line.rfind("ERR identity", 0) == 0 || r.line.rfind("ERR numerics", 0) == 0 || r.line.rfind("ERR proto", 0) == 0) && t - last_warn > 30) { fprintf(stderr, "[worker %s] master refused: %s\n", net::disp(o_.name).c_str(), r.line.c_str()); last_warn = t; }
   }
 
   // Install a received shard: a plain weights image (push) or a bundle with optimizer state (replication, repair, training).

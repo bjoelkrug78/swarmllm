@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include "crypto.hpp"
+#include "formats.hpp"
 
 namespace swarm::update {
 namespace fs = std::filesystem;
@@ -138,7 +139,7 @@ inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr
   WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
   if (out && code != 0) *out += "[exit code " + std::to_string(code) + "]"; return code == 0;
 }
-inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err, Moves* moved = nullptr) {
+inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err, Moves* moved = nullptr, const std::string& needs = "") {   // needs: the formats of the data on this machine ("state=1 node=1"): a release that cannot read them is refused
   std::error_code ec; const std::string tmp = root + ".new";
   HANDLE lk = INVALID_HANDLE_VALUE; for (int i = 0; i < 600 && lk == INVALID_HANDLE_VALUE; i++) { lk = CreateFileA((root + ".update.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (lk == INVALID_HANDLE_VALUE) Sleep(100); }   // (another node of this machine may be installing: wait up to a minute)
   if (lk == INVALID_HANDLE_VALUE) { err = "cannot write next to " + root; return false; }
@@ -153,6 +154,7 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
   std::string said;   // the new program must start, say the version of the release and compute the arithmetic class the manifest names
   if (!run({top + "/synczero.exe", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
     err = "the new program does not start, or does not say what the manifest says (" + m.version + ", " + m.numerics + "): " + said.substr(0, 160); return false; }
+  { std::string why; if (!needs.empty() && !formats::program_reads(said, needs, why)) { err = why; return false; } }
   std::vector<fs::path> files; for (auto& e : fs::recursive_directory_iterator(top, ec)) if (e.is_regular_file()) { const fs::path rel = fs::relative(e.path(), top); if (*rel.begin() != "models" && rel != ".installed") files.push_back(rel); }   // (models/ is the user's: it is not replaced)
   std::stable_sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return (a == "synczero.exe") > (b == "synczero.exe"); });   // (the program first: if that fails, nothing has changed)
   struct Moved { fs::path dest, old; }; std::vector<Moved> done;
@@ -214,7 +216,7 @@ inline bool run(const std::vector<std::string>& argv, std::string* out = nullptr
 
 // Unpacks the package next to `root`, checks the program in it, and swaps the folders. Several nodes of one machine may share a root: the one that gets the lock first does the work, the others
 // find the marker file and only start again. err: why not.
-inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err, Moves* = nullptr) {
+inline bool install(const std::string& package_file, const Manifest& m, const std::string& root, std::string& err, Moves* = nullptr, const std::string& needs = "") {
   std::error_code ec; const std::string tmp = root + ".new", old = root + ".old";
   const int lk = ::open((root + ".update.lock").c_str(), O_CREAT | O_RDWR, 0644); if (lk < 0) { err = "cannot write next to " + root; return false; }
   struct Unlock { int fd; ~Unlock() { flock(fd, LOCK_UN); ::close(fd); } } unlock{lk};
@@ -228,6 +230,7 @@ inline bool install(const std::string& package_file, const Manifest& m, const st
   std::string said;   // the new program must start, say the version of the release and compute the arithmetic class the manifest names
   if (!run({top + "/synczero", "version"}, &said) || said.find(m.version) == std::string::npos || said.find("arithmetic: " + m.numerics + " (") == std::string::npos) {
     err = "the new program does not start, or does not say what the manifest says (" + m.version + ", " + m.numerics + "): " + said.substr(0, 160); fs::remove_all(tmp, ec); return false; }
+  { std::string why; if (!needs.empty() && !formats::program_reads(said, needs, why)) { err = why; fs::remove_all(tmp, ec); return false; } }   // (a release that would be a downgrade over data that a newer release has changed)
   { std::ofstream f(top + "/.installed"); f << m.sha512 << "\n"; }
   fs::remove_all(old, ec);
   os::rename(root, old, ec); if (ec) { err = "cannot move " + root + " aside: " + ec.message(); fs::remove_all(tmp, ec); return false; }
