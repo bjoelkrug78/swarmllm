@@ -806,13 +806,15 @@ synczero node --new --always-on --threads 8 --advertise seed.example.org --port 
 ```
 `--advertise` is the address everybody else is told (a name or a public IP; without it the node tells the address of its network card, which is private). The ports: **7100** the node itself (and the relay), **7000** the leader's control port, **7080** the API and the files nodes fetch (updates, the tokenizer). `--new` creates the swarm, so give it the model's shape.
 
+**A join link.** On the seed, `synczero link --host seed.example.org --port 7100` prints `synczero://seed.example.org:7100/<the seed's key>`. Give that link to whoever should join: their node checks that the node it reaches has exactly that key (a secure handshake proves it), so a wrong address, a hijacked name or a man in the middle gets nothing.
+
 **Every other node** needs no open port and no router setting:
 ```
-synczero node --join seed.example.org:7100 --disk 100G --ram 8G --threads 4
+synczero node --join synczero://seed.example.org:7100/<key> --disk 100G --ram 8G --threads 4
 ```
 (or just `synczero`: the setup asks for the address and whether it is a node on the internet). `--join` asks the node at that address who leads, then takes part through it. Such a node never becomes the leader and is known by an address `r!HOST!PORT!KEY`; `--direct` joins without a relay (for a computer that can be reached). Everything between nodes is encrypted, only the owner's key can change the swarm, and fair use limits what a node may use.
 
-What this is **not** yet: (1) the seed carries the traffic of everyone behind a router - fast enough for a handful of nodes, a swarm of hundreds needs several relays and direct connections where they are possible (UPnP and hole punching are not built); (2) a joining node trusts whoever answers at the address you give it (a swarm *link* that names the owner's key is the fix and is not built); (3) nothing checks that a stranger's node computes the right numbers: until the audits of fair use version 2 exist, let in only computers you trust.
+What this is **not** yet: (1) the seed carries the traffic of everyone behind a router - fast enough for a handful of nodes, a swarm of hundreds needs several relays and direct connections where they are possible (UPnP and hole punching are not built); (2) a plain `--join HOST:PORT` without the key trusts whoever answers there - use the link; (3) nothing checks that a stranger's node computes the right numbers: until the audits of fair use version 2 exist, let in only computers you trust.
 
 ## Audits: finding a node that computes wrongly
 The swarm computes bit for bit the same on every machine, so two honest holders of a shard answer the same input with the same bits. The leader compares: every two minutes it sends all holders of one shard an input from a fixed formula and compares the answers. A node that differs from a trusted node (an always-on node, or one that holds the owner's key) or from a clear majority is **distrusted**: nothing is placed on it and no request uses it; `ctl status` has an `AUDIT` line, and the owner can undo it with `ctl forgive NODE`. Keep the seed (always-on) among the holders of every shard: with two untrusted holders a disagreement is only reported. Details and limits: `docs/DESIGN.md`, "Fair use, version 2: audits".

@@ -32,6 +32,14 @@ for i in $(seq 1 90); do [ "$(status | jget "sum(1 for x in d['nodes'] if x['sta
 [ "$(status | jget "sum(1 for x in d['nodes'] if x['state']=='alive')")" = 4 ] && ok "a fourth node joined with --join: $(grep -m1 'joining the swarm' $D/n4.log | cut -c1-150)" || bad "node 4 did not join: $(tail -3 $D/n4.log | cut -c1-140)"
 grep -q "its leader is at localhost:$((RELAY_PORT+1))" $D/n4.log && ok "the leader announced the address it was given (--advertise localhost, control port $((RELAY_PORT+1))), not the one of its network card" || bad "leader address in node 4's log: $(grep -m1 'joining the swarm' $D/n4.log | cut -c1-120)"
 [ "$(status | jget "sum(1 for x in d['nodes'] if x['address'].startswith('r!'))")" = 3 ] && ok "three nodes are known by relay addresses" || bad "relay addresses: $(status | jget "[x['address'][:2] for x in d['nodes']]")"
+echo "== 1c) a join LINK names the seed's key: the right link joins, a link with another key is refused before anything is sent"
+LINK=$($T link --host localhost --port $RELAY_PORT --dir $D/n1); ok "the link: $LINK"
+BADLINK="synczero://localhost:$RELAY_PORT/$(printf 'a%.0s' $(seq 1 64))"
+OUT=$(SYNCZERO_SECURE=always timeout 60 $T node --dir $D/n6 --disk 1G --ram 256M --threads 2 --join "$BADLINK" 2>&1); RC=$?
+[ $RC = 1 ] && echo "$OUT" | grep -q "does not have the key in the link" && ok "a link with the wrong key: refused (rc=$RC): '$(echo "$OUT" | grep -m1 'does not have' | cut -c1-110)'" || bad "wrong-key link: rc=$RC: $(echo "$OUT" | tail -2 | cut -c1-120)"
+SYNCZERO_SECURE=always $T node --dir $D/n5 --disk 1G --ram 256M --threads 2 --join "$LINK" > $D/n5.log 2>&1 & NP[5]=$!
+for i in $(seq 1 90); do [ "$(status | jget "sum(1 for x in d['nodes'] if x['state']=='alive')")" = 5 ] && break; sleep 1; done
+[ "$(status | jget "sum(1 for x in d['nodes'] if x['state']=='alive')")" = 5 ] && ok "a fifth node joined with the link: $(grep -m1 'joining the swarm' $D/n5.log | cut -c1-120)" || bad "node 5 did not join with the link: $(tail -3 $D/n5.log | cut -c1-140)"
 echo "== 2) a direct connection to a relayed node is refused"
 P2=$(grep -m1 -o ":[0-9]* dir=$D/n2" $D/n2.log | sed 's/^:\([0-9]*\) .*/\1/'); [ -n "$P2" ] && { R=$(timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$P2; echo PING >&3; timeout 2 cat <&3 | head -c 50" 2>&1); echo "$R" | grep -q "^OK" && bad "node 2 answered on its own port: '$R'" || ok "node 2's own port ($P2) takes no connection (the node is behind a firewall; the answer was: '$(echo $R | head -c 40)')"; } || bad "cannot find node 2's port"
 echo "== 3) corpus onto relayed nodes, read back; the model answers"
@@ -40,6 +48,6 @@ $T data add $D/corpus --chunk 12K > $D/add.log 2>&1; for i in $(seq 1 120); do [
 $T data cat 2>/dev/null | cmp - <(cat $D/corpus/a.txt; echo; cat $D/corpus/b.txt; echo) > /dev/null 2>&1 && ok "the corpus reads back byte for byte" || { [ "$($T data cat 2>/dev/null | wc -c)" = "$(status | jget "d['data']['bytes']")" ] && ok "the corpus reads back whole ($(status | jget "d['data']['bytes']") bytes)" || bad "readback is not the corpus"; }
 A=$($T ask "The swarm " --node $API --max-tokens 8 2>&1 | head -c 40); [ -n "$A" ] && ok "the model answers through a pipeline that may use relayed nodes" || bad "no answer"
 RSTAT=$(timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$RELAY_PORT; echo 'RELAY STATS' >&3; head -1 <&3" 2>/dev/null); echo "  the relay's counters: $RSTAT"
-ST=$(echo "$RSTAT" | sed 's/.*streams_total=\([0-9]*\).*/\1/'); [ "${ST:-0}" -ge 10 ] 2>/dev/null && ok "$ST streams went through the relay (the leader's and the nodes' connections to the relayed nodes)" || bad "streams_total '$ST'"
+ST=$(echo "$RSTAT" | sed 's/.*streams_total=\([0-9]*\).*/\1/'); [ "${ST:-0}" -ge 5 ] 2>/dev/null && [ "$ST" -le 400 ] && ok "$ST streams went through the relay for everything the demo did (the connections are kept for the next request: without that it was about 3,700)" || bad "streams_total '$ST' (expected 5..400: connections are reused)"
 echo "  relay: $(grep -h '\[relay\]' $D/n1.log | tail -2 | cut -c1-100 | tr '\n' '|')"
 echo; [ $fail = 0 ] && echo "PASS: nodes behind a firewall take part through a relay" || { echo "FAIL"; exit 1; }

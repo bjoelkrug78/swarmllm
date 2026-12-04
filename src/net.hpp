@@ -179,15 +179,43 @@ inline bool recv_msg(Conn& c, std::string& line, std::string& payload) {
 }
 struct Reply { bool ok = false; std::string line, payload; };
 inline std::atomic<unsigned long long> rpc_tx{0}, rpc_rx{0};   // bytes this process has sent / received through rpc() (the trainer reports them: how much it relays)
-inline Reply rpc(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000) {
-  int fd = dial(host, port, connect_ms); if (fd < 0) return {false, "connect failed", ""};
-  Conn c(fd); set_timeout(fd, io_ms);
-  if (want_secure(host)) { std::string rh, pk; int rp = 0; relay_parts(host, rh, rp, pk); if (!secure_connect(c, nullptr, pk)) return {false, "secure handshake failed", ""}; } else plain_conns++;   // (a relayed address names the key that must answer)
-  if (!send_msg(c, line, payload ? *payload : std::string())) return {false, "send failed", ""};
-  rpc_tx += line.size() + (payload ? payload->size() : 0);
-  Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed (error " + std::to_string(sock::last_error()) + ")"; return r; }
-  rpc_rx += r.line.size() + r.payload.size();
-  r.ok = r.line.rfind("OK", 0) == 0; return r;
+// ---- connection reuse (docs/DESIGN.md, "Over the internet"): a connection that carried a request and its answer stays open for the next one. A secure connection costs a handshake and, through a relay, a stream (a request to
+// the relay, a connection the node opens outwards, a copy loop): the first relay demo needed 3,700 of them for a small corpus. The servers (worker, leader) answer many requests on one connection; a connection that has been idle for
+// 20 s, or that the other end has closed, is not used again; at most four idle ones are kept per address. Only secure or relayed connections are kept (a plain loopback connection is cheap). SYNCZERO_NO_POOL=1 switches it off.
+inline std::mutex& pool_mu() { static std::mutex m; return m; }
+struct Pooled { std::unique_ptr<Conn> c; double t = 0; };
+inline std::map<std::string, std::vector<Pooled>>& pool_map() { static auto* m = new std::map<std::string, std::vector<Pooled>>; return *m; }   // (never destroyed: connections are closed by the process ending)
+inline double pool_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+inline bool pool_enabled() { static const bool v = [] { const char* e = getenv("SYNCZERO_NO_POOL"); return !(e && *e && *e != '0'); }(); return v; }
+inline std::atomic<unsigned long long> pool_hits{0}, pool_misses{0};   // requests that used a kept connection / opened a new one (tests, diagnostics)
+inline std::unique_ptr<Conn> pool_take(const std::string& key) {
+  std::lock_guard<std::mutex> lk(pool_mu()); auto& v = pool_map()[key]; const double t = pool_now();
+  while (!v.empty()) { Pooled p = std::move(v.back()); v.pop_back(); if (t - p.t > 20.0) continue; pollfd pf{}; pf.fd = p.c->fd; pf.events = POLLIN; if (sock::poll(&pf, 1, 0) != 0) continue;   // (something to read on an idle connection: the other end has closed it)
+    pool_hits++; return std::move(p.c); }
+  return nullptr;
+}
+inline void pool_put(const std::string& key, std::unique_ptr<Conn> c) { std::lock_guard<std::mutex> lk(pool_mu()); auto& v = pool_map()[key]; if (v.size() < 4 && pool_map().size() < 4096) v.push_back({std::move(c), pool_now()}); }
+inline Reply rpc(const std::string& host, int port, const std::string& line, const std::string* payload = nullptr, int connect_ms = 1000, int io_ms = 20000, const std::string& expect_key = std::string()) {   // expect_key: the identity key (hex) the node at host:port must have (a join link names the seed's), else the handshake fails
+  const bool secure = want_secure(host), poolable = pool_enabled() && (secure || relayed(host)); const std::string key = host + ":" + std::to_string(port) + "/" + expect_key;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    std::unique_ptr<Conn> cp; bool reused = false;
+    if (poolable && attempt == 0) { cp = pool_take(key); reused = (bool)cp; }
+    if (cp) set_timeout(cp->fd, io_ms);
+    else {
+      int fd = dial(host, port, connect_ms); if (fd < 0) return {false, "connect failed", ""};
+      cp = std::make_unique<Conn>(fd); set_timeout(fd, io_ms); pool_misses++;
+      if (secure) { std::string rh, pk; int rp = 0; relay_parts(host, rh, rp, pk); if (pk.empty()) pk = expect_key; if (!secure_connect(*cp, nullptr, pk)) return {false, "secure handshake failed", ""}; } else plain_conns++;   // (a relayed address names the key that must answer; so does a join link)
+    }
+    Conn& c = *cp;
+    if (!send_msg(c, line, payload ? *payload : std::string())) { if (reused) continue; return {false, "send failed", ""}; }   // (a kept connection that broke before the request left: once more, on a new one - nothing was received on the other side)
+    rpc_tx += line.size() + (payload ? payload->size() : 0);
+    Reply r; if (!recv_msg(c, r.line, r.payload)) { r.line = "recv failed (error " + std::to_string(sock::last_error()) + ")"; return r; }   // (no retry here: the request may have been carried out)
+    rpc_rx += r.line.size() + r.payload.size();
+    r.ok = r.line.rfind("OK", 0) == 0;
+    if (poolable && c.buf.empty()) pool_put(key, std::move(cp));
+    return r;
+  }
+  return {false, "send failed", ""};
 }
 
 // What the last http_call of this thread got: the status line, or why there was none (for messages when a call fails).

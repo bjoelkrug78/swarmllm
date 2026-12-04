@@ -33,6 +33,10 @@ int main() {
   { const int fd = net::dial(addr, port, 2000); CHECK(fd >= 0); if (fd >= 0) { net::Conn c(fd); net::set_timeout(fd, 3000); CHECK(net::secure_connect(c, nullptr, nodekey)); CHECK(c.peer == nodekey); } }
   // 4) many at once
   { std::atomic<int> good{0}; std::vector<std::thread> v; for (int i = 0; i < 40; i++) v.emplace_back([&, i] { auto r = net::rpc(addr, port, "N" + std::to_string(i), nullptr, 3000, 8000); if (r.ok && r.line == "OK node:N" + std::to_string(i)) good++; }); for (auto& t : v) t.join(); CHECK(good == 40); }
+  // 5) connections are kept: 50 requests one after the other need a handful of streams, not 50
+  { const std::string before = hub.stats(); auto total = [](const std::string& s) { const size_t p = s.find("streams_total="); return p == std::string::npos ? -1L : atol(s.c_str() + p + 14); };
+    const unsigned long long hits0 = net::pool_hits.load(); for (int i = 0; i < 50; i++) { auto r = net::rpc(addr, port, "SEQ " + std::to_string(i), nullptr, 2000, 5000); CHECK(r.ok && r.line == "OK node:SEQ " + std::to_string(i)); }
+    CHECK(total(hub.stats()) - total(before) <= 4); CHECK(net::pool_hits.load() - hits0 >= 45); }
   const std::string st = hub.stats(); printf("relay: %s\n", st.c_str()); CHECK(st.find("registered=1") != std::string::npos); CHECK(st.find("refused=") != std::string::npos);
   stop = true; acc.join(); sock::close(ls);
   printf("relay: %d checks, %d failed\n", checks, fails); if (fails == 0) puts("all relay tests passed"); fflush(stdout); _exit(fails ? 1 : 0);   // (the agent's threads run for ever)

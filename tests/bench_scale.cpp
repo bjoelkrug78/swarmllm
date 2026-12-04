@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     for (auto& s : shard_names(m.cfg)) if ((size_t)(i % 3) == (std::hash<std::string>()(s) % 3)) n.shards[s] = 1;   // (a third of the nodes hold each shard)
     m.nodes[n.name] = n; }
   for (int k = 0; k < C; k++) { data::Shard d; d.name = data::shard_name(k); d.size = 4 << 20; d.hash = std::string(32, 'a'); m.data_.push_back(d); m.data_size_[d.name] = d.size; }
-  for (int k = 0; k < C; k++) for (int r = 0; r < R; r++) m.nodes["n" + std::to_string((size_t)(k * 7 + r * 131) % (size_t)N)].data[m.data_[(size_t)k].name] = 4 << 20;
+  for (int k = 0; k < C; k++) for (int r = 0; r < R; r++) m.nd_set(m.nodes["n" + std::to_string((size_t)(k * 7 + r * 131) % (size_t)N)], m.data_[(size_t)k].name, 4 << 20);
   m.next_data_ = C;
   auto t0 = std::chrono::steady_clock::now(); m.pass(); const double tp = secs(t0);
   t0 = std::chrono::steady_clock::now(); m.pass(); const double tp2 = secs(t0);

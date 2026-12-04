@@ -116,11 +116,11 @@ class Hub {
 // Keeps a registration with the relay (reconnecting when it breaks) and, for every "INCOMING <token>", opens a connection to the relay and hands it to `serve` as if somebody had connected to the node.
 class Agent {
  public:
-  Agent(std::string host, int port, std::function<void(int)> serve) : host_(std::move(host)), port_(port), serve_(std::move(serve)) {}
+  Agent(std::string host, int port, std::function<void(int)> serve, std::string relay_key = std::string()) : host_(std::move(host)), port_(port), serve_(std::move(serve)), relay_key_(std::move(relay_key)) {}   // relay_key: the identity key the relay must have (from a join link), else any
   void start() { std::thread([this] { run(); }).detach(); }
   bool registered() const { return registered_.load(); }
  private:
-  std::string host_; int port_; std::function<void(int)> serve_; std::atomic<bool> registered_{false};
+  std::string host_; int port_; std::function<void(int)> serve_; std::string relay_key_; std::atomic<bool> registered_{false};
   void run() {
     int wait = 1;
     for (;;) {
@@ -131,7 +131,7 @@ class Agent {
   bool session() {   // true if the registration was made (and has now ended)
     const int fd = net::dial_tcp(host_, port_, 3000); if (fd < 0) return false;
     auto c = std::make_shared<net::Conn>(fd); net::set_timeout(fd, 5000); keepalive(fd);
-    if (!net::secure_connect(*c)) return false;   // (always secure, also towards a relay on this machine: the relay must learn whose key this is)
+    if (!net::secure_connect(*c, nullptr, relay_key_)) return false;   // (always secure, also towards a relay on this machine: the relay must learn whose key this is)
     if (!net::send_msg(*c, "RELAY REGISTER")) return false;
     std::string line, pl; if (!net::recv_msg(*c, line, pl) || line.rfind("OK", 0) != 0) { static double last = 0; const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); if (t - last > 30) { fprintf(stderr, "[relay] %s:%d refused the registration: %s\n", host_.c_str(), port_, line.c_str()); last = t; } return false; }
     registered_ = true; net::set_timeout(fd, 45000);

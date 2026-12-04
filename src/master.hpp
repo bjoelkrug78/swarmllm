@@ -145,7 +145,10 @@ class Master {
   std::shared_ptr<bpe::Tokenizer> tok_;
   std::vector<std::string> sources_;   // where the corpus came from: one JSON line per source (dataset, revision, license, which bytes of the corpus), see data_source()
   std::vector<data::Shard> data_; std::unordered_map<std::string, size_t> data_size_; long next_data_ = 0; std::map<std::string, double> orphan_seen_;   // data_: the manifest, in corpus order (part of the replicated state); orphan_seen_: chunks nobody asked for, and since when
-  struct DataStats { size_t shards = 0, bytes = 0, under = 0, lost = 0, orphans = 0, groups = 0, parity_bytes = 0, rebuilding = 0; int min_copies = 0; } dstats_;
+  struct DataStats { size_t shards = 0, bytes = 0, under = 0, lost = 0, orphans = 0, groups = 0, parity_bytes = 0, rebuilding = 0; int min_copies = 0; } dstats_, ds_acc_;   // dstats_: the corpus figures of the last complete cycle through the manifest; ds_acc_: the cycle that is under way
+  size_t corpus_cursor_ = 0; double orphan_scan_t_ = 0; size_t orphans_count_ = 0;   // the repair pass looks at a SLICE of the manifest at a time (docs/DESIGN.md, "Scale-out control plane")
+  static size_t corpus_slice() { static const size_t v = [] { const char* e = getenv("SYNCZERO_CORPUS_SLICE"); const long x = e ? atol(e) : 0; return x > 0 ? (size_t)x : (size_t)50000; }(); return v; }
+  std::unordered_map<std::string, std::vector<std::pair<Node*, size_t>>> chunk_index_;   // chunk -> the nodes that hold it (any state) and the size they hold: kept up to date by nd_set / nd_del, never rebuilt
   // Erasure coding of the corpus (src/erasure.hpp, docs/DESIGN.md "Surviving churn"): K chunks and the M parity chunks made from them are a GROUP; each of the K + M blocks is stored ONCE, on different nodes, and
   // any K of them give all of them back. Parity chunks are chunks (named like them, from the same counter) but are not part of the corpus: they are not in `data_`, the trainer never reads them.
   struct Group { int k = 0, m = 0; size_t len = 0; std::vector<std::string> names; };   // names: K data chunks, then M parity chunks; len: the length every block is padded to (the longest data chunk)
@@ -191,8 +194,14 @@ class Master {
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-  static void nd_set(Node& n, const std::string& nm, size_t sz) { auto it = n.data.find(nm); if (it != n.data.end()) { n.data_hash -= data::inv_hash(nm, it->second); n.data_bytes -= it->second; it->second = sz; } else n.data[nm] = sz; n.data_hash += data::inv_hash(nm, sz); n.data_bytes += sz; }   // every change of a node's chunk table goes through these two: the sum stays right
-  static void nd_del(Node& n, const std::string& nm) { auto it = n.data.find(nm); if (it == n.data.end()) return; n.data_hash -= data::inv_hash(nm, it->second); n.data_bytes -= it->second; n.data.erase(it); }
+  void nd_set(Node& n, const std::string& nm, size_t sz) {   // every change of a node's chunk table goes through nd_set / nd_del / nd_clear: the node's running sum and the leader's index of holders stay right
+    auto it = n.data.find(nm); auto& iv = chunk_index_[nm];
+    if (it != n.data.end()) { n.data_hash -= data::inv_hash(nm, it->second); n.data_bytes -= it->second; it->second = sz; for (auto& e : iv) if (e.first == &n) { e.second = sz; break; } }
+    else { n.data[nm] = sz; iv.push_back({&n, sz}); }
+    n.data_hash += data::inv_hash(nm, sz); n.data_bytes += sz; }
+  void index_drop(Node& n, const std::string& nm) { auto ci = chunk_index_.find(nm); if (ci == chunk_index_.end()) return; auto& iv = ci->second; for (size_t k = 0; k < iv.size(); k++) if (iv[k].first == &n) { iv[k] = iv.back(); iv.pop_back(); break; } if (iv.empty()) chunk_index_.erase(ci); }
+  void nd_del(Node& n, const std::string& nm) { auto it = n.data.find(nm); if (it == n.data.end()) return; n.data_hash -= data::inv_hash(nm, it->second); n.data_bytes -= it->second; n.data.erase(it); index_drop(n, nm); }
+  void nd_clear(Node& n) { for (auto& [nm, sz] : n.data) index_drop(n, nm); n.data.clear(); n.data_hash = 0; n.data_bytes = 0; }
   static bool alive(const Node& n) { return now() - n.last < 4.0 && !n.distrusted; }   // (a node that an audit caught giving wrong answers does not count: nothing is placed on it, no route uses it)
   static constexpr double kTrainerFreshS = 45;   // a trainer that has not reported (every few seconds, also while a step is running) for this long is gone
   static int trainer_silence_s() { static const int v = [] { const char* e = getenv("SYNCZERO_TRAINER_SILENCE_S"); const int x = e ? atoi(e) : 0; return x > 0 ? x : 600; }(); return v; }   // training mode ends by itself when the trainer has not reported for this long (a test can shorten it)
@@ -258,7 +267,10 @@ class Master {
 
   void handle_ctl(int fd) {
     net::Conn c(fd); net::set_timeout(fd, 3000); if (!net::accept_secure(c)) return;   // (a node from another machine must come through the secure channel)
-    std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
+    for (int n = 0; n < 1000000; n++) { bool got = false; handle_ctl_one(c, got); if (!got) break; }   // (a node keeps its connection from one heartbeat to the next: a pooled connection of net::rpc)
+  }
+  void handle_ctl_one(net::Conn& c, bool& got) {
+    std::string line, payload; if (!net::recv_msg(c, line, payload)) return; got = true;
     std::istringstream is(line); std::string cmd, name, host; int port = 0; size_t quota = 0, used = 0, ramq = 0, ramw = 0, ramkv = 0, rdb = 0, rss = 0, wcap = 0, fsfree = 0, fstotal = 0; unsigned cores = 0; long load100 = 0; unsigned long fsid = 0, wterm = 0, wseq = 0; int welig = 1; size_t wr24 = 0, wbud = 0; long hits = 0, miss = 0, pf = 0, ev = 0, stall = 0; int thr = 0, apiport = 0; std::string pk, numc; long bench10 = 10; int trn = 0, ao = 0;
     std::string ver, loc; int stg = 0;
     is >> cmd >> name >> host >> port >> quota >> used >> ramq >> ramw >> ramkv >> hits >> miss >> pf >> ev >> rdb >> stall >> thr >> rss >> wcap >> cores >> load100 >> fsfree >> fstotal >> fsid >> wterm >> wseq >> welig >> wr24 >> wbud >> apiport >> pk >> bench10 >> trn >> ao >> numc >> ver >> stg >> loc;
@@ -297,7 +309,7 @@ class Master {
       while (ps >> s >> v) {
         if (s == "datainv") { adv_hash = v; continue; }   // the node's chunk inventory as one number, and how many chunks: the whole list only comes when the leader asked for it
         if (s == "datacount") { adv_count = v; continue; }
-        if (s == "datafull") { got_full = true; n.data.clear(); n.data_hash = 0; n.data_bytes = 0; continue; }   // (the list follows)
+        if (s == "datafull") { got_full = true; nd_clear(n); continue; }   // (the list follows)
         if (s.rfind("rtt/", 0) == 0) { n.rtt[s.substr(4)] = v / 1000.0; continue; }   // "rtt/<peer> <microseconds>": how long a request to that peer took
         if (s.rfind("data/", 0) == 0) { if (got_full && data::valid_name(s.substr(5))) nd_set(n, s.substr(5), (size_t)v); continue; }   // "data/name size": a chunk of the corpus
         if (const auto at = s.find('@'); at != std::string::npos) { n.sets[s.substr(0, at)].insert(v); continue; }   // "shard@version": a published snapshot set, not the live copy
@@ -442,17 +454,15 @@ class Master {
       repairs_pending_ = pending;
       // The corpus: every chunk of the manifest should be on R live nodes. A chunk never changes, so a copy of the right size is a good copy. (Repair does not wait for
       // training: it reads files that training does not touch.)
-      { std::set<std::string> in_manifest; DataStats ds; ds.shards = data_.size(); ds.min_copies = data_.empty() ? 0 : 1 << 30;
-        // WHO HOLDS WHAT, once per pass: chunk -> the live nodes that have it (and the size they have). Looking a chunk up in every node's table made a pass cost nodes x chunks (1,000 nodes x 100,000 chunks: 2.7 s with the
-        // leader's lock held); with this index it costs the number of copies (docs/DESIGN.md, "Scale-out control plane").
-        std::unordered_map<std::string, std::vector<std::pair<Node*, size_t>>> held; held.reserve(data_.size() + parity_.size());
-        for (auto& [x, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) held[dn].push_back({&n, sz});
-        auto holders_of = [&](const std::string& nm, size_t sz) { std::vector<Node*> v; auto it = held.find(nm); if (it != held.end()) for (auto& [n, s] : it->second) if (s == sz) v.push_back(n); return v; };
+      { if (corpus_cursor_ >= data_.size()) corpus_cursor_ = 0;
+        if (corpus_cursor_ == 0) { ds_acc_ = DataStats(); ds_acc_.shards = data_.size(); ds_acc_.min_copies = data_.empty() ? 0 : 1 << 30; }   // a new cycle through the manifest
+        DataStats& ds = ds_acc_; auto in_manifest_has = [&](const std::string& n) { return data_size_.count(n) > 0 || parity_.count(n) > 0; };
+        auto holders_of = [&](const std::string& nm, size_t sz) { std::vector<Node*> v; auto it = chunk_index_.find(nm); if (it != chunk_index_.end()) for (auto& [n, s] : it->second) if (s == sz && alive(*n)) v.push_back(n); return v; };   // (the leader's index: no scan of the nodes)
         // A chunk (or parity block) of an erasure group is stored ONCE; the group's blocks must be on different nodes; a block that has no live copy is rebuilt from K others (after a grace period).
         std::map<std::pair<size_t, std::string>, int> gplan;   // (group, node) -> blocks of the group that THIS pass already sends there (two blocks must not be sent to one node, or the next pass moves them again)
         auto grouped_step = [&](const std::string& nm, size_t sz, const std::string& hs) {
           const size_t gi = group_of_.at(nm); const Group& g = groups_[gi]; std::map<std::string, int> mem; int alive_blocks = 0;
-          for (auto& bn : g.names) { auto hi = held.find(bn); if (hi != held.end() && !hi->second.empty()) { for (auto& [n, s] : hi->second) mem[n->name]++; alive_blocks++; } }
+          for (auto& bn : g.names) { auto hi = chunk_index_.find(bn); bool any = false; if (hi != chunk_index_.end()) for (auto& [n, s] : hi->second) if (alive(*n)) { mem[n->name]++; any = true; } if (any) alive_blocks++; }
           std::vector<Node*> have = holders_of(nm, sz);
           // Where a block goes: a node that holds no other block of the group; for a REBUILD, when every live node holds one already (a group of 6 blocks and 4 nodes left), the node that holds the fewest - redundancy first,
           // spreading second (the blocks are moved apart again when more nodes are there).
@@ -467,9 +477,10 @@ class Master {
           if (have.size() > 1) { Node* w = *std::max_element(have.begin(), have.end(), [&](Node* a, Node* b) { return mem[a->name] != mem[b->name] ? mem[a->name] < mem[b->name] : free_frac(*a) > free_frac(*b); }); if (dacts.size() < 64) dacts.push_back({"DDROP", nm, w->name, "", 0, ""}); }
           else if (mem[have[0]->name] > 1) { ds.under++; if (Node* tn = target(true)) if (dacts.size() < 64) { dacts.push_back({"DFETCH", nm, tn->name, have[0]->name, sz, hs}); tn->pending += sz; planned[tn->name]++; gplan[{gi, tn->name}]++; } }   // two blocks of a group on one node: move one
           ds.min_copies = std::min(ds.min_copies, 1); };
-        for (auto& [pn, pd] : parity_) { in_manifest.insert(pn); ds.parity_bytes += pd.size; if (group_of_.count(pn)) grouped_step(pn, pd.size, pd.hash); }
-        for (auto& d : data_) {
-          in_manifest.insert(d.name); ds.bytes += d.size;
+        if (corpus_cursor_ == 0) for (auto& [pn, pd] : parity_) { ds.parity_bytes += pd.size; if (group_of_.count(pn)) grouped_step(pn, pd.size, pd.hash); }   // (the parity blocks: once per cycle)
+        const size_t end_i = std::min(data_.size(), corpus_cursor_ + corpus_slice());   // (this pass: the chunks corpus_cursor_ .. end_i - 1)
+        for (size_t di = corpus_cursor_; di < end_i; di++) {
+          auto& d = data_[di]; ds.bytes += d.size;
           if (group_of_.count(d.name)) { ds.groups = groups_.size(); grouped_step(d.name, d.size, d.hash); continue; }
           std::vector<Node*> have = holders_of(d.name, d.size);
           ds.min_copies = std::min(ds.min_copies, (int)have.size());
@@ -492,11 +503,16 @@ class Master {
               if (avail::may_drop(R, hav, (size_t)(std::find(have.begin(), have.end(), w) - have.begin()))) dacts.push_back({"DDROP", d.name, w->name, "", 0, ""}); }
           }
         }
-        // chunks that are not in the manifest (an ingest that never finished, a corpus that was cleared): the space is freed after a grace period
-        std::map<std::string, std::vector<Node*>> orphans; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) if (!in_manifest.count(dn)) orphans[dn].push_back(&n);
-        for (auto it = orphan_seen_.begin(); it != orphan_seen_.end();) it = orphans.count(it->first) ? std::next(it) : orphan_seen_.erase(it);
-        for (auto& [dn, holders] : orphans) { auto os = orphan_seen_.emplace(dn, t).first; if (t - os->second > orphan_grace_s()) for (Node* n : holders) if (dacts.size() < 64) dacts.push_back({"DDROP", dn, n->name, "", 0, ""}); }
-        ds.orphans = orphans.size(); dstats_ = ds; } }
+        corpus_cursor_ = end_i;
+        // chunks that are not in the manifest (an ingest that never finished, a corpus that was cleared): the space is freed after a grace period. Looked for every minute (or every grace period), not every pass: it reads
+        // every node's table.
+        if (t - orphan_scan_t_ >= std::min(30.0, std::max(1.0, orphan_grace_s() / 3))) { orphan_scan_t_ = t;
+          std::map<std::string, std::vector<Node*>> orphans; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) if (!in_manifest_has(dn)) orphans[dn].push_back(&n);
+          for (auto it = orphan_seen_.begin(); it != orphan_seen_.end();) it = orphans.count(it->first) ? std::next(it) : orphan_seen_.erase(it);
+          for (auto& [dn, holders] : orphans) { auto os = orphan_seen_.emplace(dn, t).first; if (t - os->second > orphan_grace_s()) for (Node* n : holders) if (dacts.size() < 64) dacts.push_back({"DDROP", dn, n->name, "", 0, ""}); }
+          orphans_count_ = orphans.size(); dstats_.orphans = orphans_count_; }   // (published at once: it does not wait for the end of a cycle through the manifest)
+        ds.orphans = orphans_count_;
+        if (corpus_cursor_ >= data_.size()) { dstats_ = ds_acc_; corpus_cursor_ = 0; } } }
     { std::lock_guard<std::mutex> lk(mu_); int tot = 0, up = 0; const double t = now();   // a leader that cannot see most of the electable nodes may be cut off from them: it must not repair
       for (auto& [id, n] : nodes) if (n.elig && t - n.last < 600) { tot++; if (t - n.last < 4.0) up++; }
       const bool q = tot < 2 || 2 * up > tot;

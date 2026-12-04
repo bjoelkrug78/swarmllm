@@ -68,7 +68,7 @@ struct WorkerOpts {
   // port 0: the OS picks a free one. nice: scheduling priority (higher = politer to whatever else runs on the machine).
   // relay: HOST:PORT of a node with a public address that carries this node's traffic (src/relay.hpp): the node is then known by r!HOST!PORT!<its key>, dials out only, and is never a leader.
   // no_inbound: refuse every direct connection (what a firewall or a NAT does; for tests - and for a node that wants to be reached through its relay only).
-  std::string name, dir, host, advertise, relay, master_host = "127.0.0.1";
+  std::string name, dir, host, advertise, relay, relay_key, master_host = "127.0.0.1";
   int port = 0, master_port = net::default_ctl_port(), threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool no_inbound = false;
@@ -141,7 +141,7 @@ class Worker {
     fflush(stdout);
     std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     if (!o_.relay.empty()) {
-      agent_ = std::make_unique<relay::Agent>(relay_host, relay_port, [this](int fd) { handle(fd); }); agent_->start();
+      agent_ = std::make_unique<relay::Agent>(relay_host, relay_port, [this](int fd) { handle(fd); }, o_.relay_key); agent_->start();
       printf("[worker %s] reached through the relay %s:%d, as %s\n", net::disp(o_.name).c_str(), relay_host.c_str(), relay_port, o_.host.c_str()); fflush(stdout);
     }
     for (;;) { int c = accept(ls, nullptr, nullptr); if (c >= 0 && o_.no_inbound) { ::close(c); continue; } if (c >= 0) std::thread([this, c] { try { handle(c); } catch (std::exception& e) { fprintf(stderr, "worker: %s\n", e.what()); } }).detach(); }
@@ -1366,7 +1366,10 @@ class Worker {
     net::Conn c(fd); net::set_timeout(fd, 30000);
     const int kind = net::accept_kind(c); if (kind == 0) return;   // (a caller from another machine must come through the secure channel)
     if (kind == 3) { hub_.serve_request(c); return; }               // a request to this node as a relay: CONNECT <key> or ACCEPT <token> (src/relay.hpp)
-    std::string line, payload; if (!net::recv_msg(c, line, payload)) return;
+    for (int n = 0; n < 1000000; n++) { bool got = false; handle_one(c, got); if (!got) break; }   // MANY requests on one connection: a caller keeps its connection to this node for the next one (net::rpc's pool) - through a relay that saves a stream and a handshake each time
+  }
+  void handle_one(net::Conn& c, bool& got) {   // one request: read it, answer it (got: a request was read; false when the other end has closed or been silent for 30 s)
+    std::string line, payload; if (!net::recv_msg(c, line, payload)) return; got = true;
     unsigned long req_term = 0; std::string req_lease;   // the leader term and the owner's lease the command carried (a chained training step passes both on to the next worker)
     if (!line.empty() && line[0] == '@') {   // a command from a master: "@<term> <command ...>". A deposed leader's commands are refused.
       const size_t sp = line.find(' '); const unsigned long t = strtoul(line.c_str() + 1, nullptr, 10); req_term = t;

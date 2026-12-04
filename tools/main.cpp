@@ -913,6 +913,12 @@ int main(int argc, char** argv) {
         printf("release %s (%s, arithmetic %s, %.1f MB) is in the swarm: %s\n(watch it spread: synczero ctl status - the UPDATE line)\n", ver.c_str(), plat.c_str(), numc.c_str(), pkg.size() / 1e6, j.get("message").s.c_str()); return 0;
       } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     }
+    if (A[0] == "link") {   // synczero link --host PUBLIC_HOST --port WORKER_PORT [--dir NODE_DIR]: the join link of THIS node as a seed - hand it to whoever should join: they check that the node they reach has this node's key
+      const std::string host = opt("--host", ""), dir = opt("--dir", auth::home_dir() + "/.synczero/worker"); const int port = (int)optd("--port", 0); crypto::KeyPair k;
+      if (host.empty() || port <= 0) { fprintf(stderr, "usage: synczero link --host PUBLIC_HOST --port WORKER_PORT [--dir NODE_DIR]\n  PUBLIC_HOST: what you gave the node as --advertise; WORKER_PORT: its --port; the node's key is in NODE_DIR/node.key\n"); return 2; }
+      if (!auth::load_key(dir + "/node.key", k)) { fprintf(stderr, "no node key in %s/node.key (start the node once, or give --dir)\n", dir.c_str()); return 1; }
+      printf("synczero://%s:%d/%s\n", host.c_str(), port, crypto::hex(k.pk, 32).c_str()); return 0;
+    }
     if (A[0] == "version") {
       printf("synczero %s\narithmetic: %s (%s)\n", SYNCZERO_VERSION, numerics_class().c_str(), numerics_build().c_str());
       if (!numerics_verified()) printf("THIS BUILD DOES NOT COMPUTE THE REFERENCE ARITHMETIC (self-test hash %s, expected %016llx): it would refuse to join a swarm.\n", numerics_class().substr(numerics_class().find('!') + 1).c_str(), (unsigned long long)kNumericsFingerprint);
@@ -965,17 +971,22 @@ int main(int argc, char** argv) {
       wo.ctl_port = (int)optd("--control-port", 0);
       { const std::string jn = opt("--join", "");   // --join HOST:PORT: the address of any node of the swarm that this computer can reach (its worker port, e.g. a seed on the internet). It says who leads; this node then takes part THROUGH it (a relay), as a computer behind a home router must.
         if (!jn.empty()) {
-          const size_t jc = jn.rfind(':'); if (jc == std::string::npos || atoi(jn.c_str() + jc + 1) <= 0) { fprintf(stderr, "--join: expected HOST:PORT (the worker port of a node of the swarm), got '%s'\n", jn.c_str()); return 2; }
+          std::string jaddr = jn, seedkey = opt("--seed-key", "");   // a link: synczero://HOST:PORT/<the seed's key>: the node at that address must have that key (a secure handshake proves it), whatever DNS or an address on the way says
+          if (jaddr.rfind("synczero://", 0) == 0) { jaddr = jaddr.substr(11); const size_t sl = jaddr.find('/'); if (sl != std::string::npos) { seedkey = jaddr.substr(sl + 1); jaddr = jaddr.substr(0, sl); } }
+          if (!seedkey.empty() && (seedkey.size() != 64 || seedkey.find_first_not_of("0123456789abcdef") != std::string::npos)) { fprintf(stderr, "--join: the key in the link must be 64 hexadecimal characters (the seed's public key; `synczero link` makes the link)\n"); return 2; }
+          const size_t jc = jaddr.rfind(':'); if (jc == std::string::npos || atoi(jaddr.c_str() + jc + 1) <= 0) { fprintf(stderr, "--join: expected HOST:PORT or a link (synczero://HOST:PORT/KEY), got '%s'\n", jn.c_str()); return 2; }
+          if (seedkey.empty()) fprintf(stderr, "(no key in the address: whoever answers at %s is believed. A link from the owner - synczero link - names the node that must answer.)\n", jaddr.c_str());
           if (!mh.empty() || has_flag("--new")) { fprintf(stderr, "--join joins the swarm of that node: do not combine it with --master or --new\n"); return 2; }
           std::string leader, swarm; unsigned long term = 0;
           for (int tries = 0; tries < 30 && leader.empty(); tries++) {
-            const net::Reply r = net::rpc(jn.substr(0, jc), atoi(jn.c_str() + jc + 1), "WHO", nullptr, 4000, 6000);
+            const net::Reply r = net::rpc(jaddr.substr(0, jc), atoi(jaddr.c_str() + jc + 1), "WHO", nullptr, 4000, 6000, seedkey);
+            if (!r.ok && !seedkey.empty() && r.line.find("secure handshake failed") != std::string::npos) { fprintf(stderr, "--join: the node at %s does not have the key in the link (%.16s...): it is not the seed this link names. Nothing is sent to it.\n", jaddr.c_str(), seedkey.c_str()); return 1; }
             if (r.ok) { std::istringstream is(r.line); std::string ok, hp, http; is >> ok >> term >> hp >> http >> swarm; if (term > 0 && hp.find(':') != std::string::npos && hp.rfind("127.", 0) != 0) leader = hp; else if (term > 0 && hp.rfind("127.", 0) == 0) { fprintf(stderr, "--join: %s knows the leader only as %s (a loopback address): the node that leads must be started with --advertise <its public address>\n", jn.c_str(), hp.c_str()); return 1; } }
-            if (leader.empty()) { if (tries == 0) fprintf(stderr, "asking %s who leads the swarm ...\n", jn.c_str()); std::this_thread::sleep_for(std::chrono::seconds(2)); }
+            if (leader.empty()) { if (tries == 0) fprintf(stderr, "asking %s who leads the swarm ...\n", jaddr.c_str()); std::this_thread::sleep_for(std::chrono::seconds(2)); }
           }
-          if (leader.empty()) { fprintf(stderr, "--join: %s does not answer, or does not know a leader yet\n", jn.c_str()); return 1; }
-          mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jn + " (a relay: it needs no open port)").c_str());
-          if (!has_flag("--direct")) { wo.relay = jn; wo.eligible = false; }
+          if (leader.empty()) { fprintf(stderr, "--join: %s does not answer, or does not know a leader yet\n", jaddr.c_str()); return 1; }
+          mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jaddr + " (a relay: it needs no open port)").c_str());
+          if (!has_flag("--direct")) { wo.relay = jaddr; wo.relay_key = seedkey; wo.eligible = false; }
         } }
       wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
