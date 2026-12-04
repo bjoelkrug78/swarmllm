@@ -17,6 +17,7 @@
 #include "backup.hpp"
 #include "bpe.hpp"
 #include "grow.hpp"
+#include "islands.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "signals.hpp"
@@ -700,6 +701,45 @@ static int cmd_ask() {
 // prompt as plain text (greedy, the raw completion endpoint: nothing is treated differently for a "question") and the probe is HIT if the continuation contains any of the words (case does not matter). A probe without
 // "expect" is only shown. Prints the hits and the share; --log appends a line (time, node, hits, total) to a file, to follow the progress of a run. data/probes/general.jsonl has facts, simple language, the plain
 // chat shape ("User: ... Assistant:") and questions after a context - all of it just text to continue.
+// ---- islands (src/islands.hpp; EXPERIMENTAL): training over slow links ---------------------------------------------------------------------------------------------------------------------------------
+static std::atomic<bool> g_islands_stop{false};
+// synczero islands serve --master HOST:PORT --islands N [--port 7200] [--host 0.0.0.0] [--allow KEY,KEY...|--allow-any] [--outer-lr 1.0] [--momentum 0.5] [--stale-alpha 0.5] [--publish-every 20] [--max-arrivals N] [--dir WORK] [--keep-deltas DIR]
+static int cmd_islands_serve() {
+  const std::string work = opt("--dir", os::home_dir() + "/.synczero/islands"), http = resolve_http(opt("--master", "")); std::filesystem::create_directories(work);
+  const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "synczero islands serve needs the owner's key (it publishes the model into the swarm): --owner-key FILE or $SYNCZERO_OWNER_KEY\n"); return 2; }
+  net::set_identity(*ok);   // islands check the coordinator by the OWNER's key (--coordinator-key)
+  const int N = std::max(1, (int)optd("--islands", 2)), port = (int)optd("--port", 7200); const long publish_every = (long)optd("--publish-every", 20), max_arrivals = (long)optd("--max-arrivals", 0);
+  printf("islands (experimental): coordinator for %d islands; pulling the swarm's model into %s/global ...\n", N, work.c_str()); fflush(stdout);
+  cmd_pull(work + "/global", http);
+  Cluster cl; cl.open(work + "/global"); Model m(cl.cfg, cl.resolver());
+  std::string tok; { std::ifstream f(tokenizer_file(work + "/global"), std::ios::binary); if (f) tok.assign(std::istreambuf_iterator<char>(f), {}); }
+  islands::Coordinator co(cl.cfg, [&](const std::string& n) { return m.W(n); }, N, (float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5), tok);
+  { std::string a = opt("--allow", ""), k; for (size_t i = 0; i <= a.size(); i++) { if (i == a.size() || a[i] == ',') { if (k.size() == 64) co.allow.insert(k); else if (!k.empty()) { fprintf(stderr, "--allow: '%s' is not a key (64 hex characters)\n", k.c_str()); return 2; } k.clear(); } else k += a[i]; } }
+  co.allow_any = has_flag("--allow-any"); co.delta_dir = opt("--keep-deltas", ""); if (!co.delta_dir.empty()) std::filesystem::create_directories(co.delta_dir);
+  co.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
+  const int ls = net::listen_on(opt("--host", "0.0.0.0"), port); if (ls < 0) { perror("islands: listen"); return 1; }
+  printf("[islands] listening on port %d; coordinator key %s (islands pass it as --coordinator-key)\n", net::bound_port(ls), ok->pk_hex().c_str());
+  if (!co.allow_any && co.allow.empty()) printf("[islands] nobody is allowed yet: an island prints its key when it starts; add it with --allow KEY (or --allow-any on a network you trust)\n");
+  fflush(stdout); sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; });
+  std::thread srv([&] { islands::run_server(co, ls, g_islands_stop); });
+  long published = 0; auto publish = [&](const char* why) {
+    const long arr = co.arrivals(); if (arr == published) return; printf("[islands] publishing version %ld into the swarm (%s): the model is out of service for a moment\n", co.version(), why); fflush(stdout);
+    try { std::lock_guard<std::mutex> lk(co.mutex()); cmd_push(work + "/global", http); published = arr; } catch (std::exception& e) { fprintf(stderr, "[islands] publish failed: %s\n", e.what()); } };
+  while (!g_islands_stop) { std::this_thread::sleep_for(std::chrono::milliseconds(500)); const long arr = co.arrivals();
+    if (publish_every > 0 && arr - published >= publish_every) publish("periodic"); if (max_arrivals > 0 && arr >= max_arrivals) break; }
+  g_islands_stop = true; srv.join(); sock::close(ls); publish("final");
+  printf("[islands] done: %ld arrivals, %.0f training tokens, version %ld\n", co.arrivals(), co.tokens(), co.version()); return 0;
+}
+// synczero island --coordinator HOST:PORT --data FILE_OR_DIR [--id NAME] [--local-steps 25] [--rounds 0] [--batch 4] [--lr 3e-3] [--f32] [--coordinator-key KEY] [--key FILE] [--delay-ms N]
+static int cmd_island() {
+  islands::IslandOpts o; const std::string co = opt("--coordinator", "127.0.0.1:7200"); const size_t cp = co.rfind(':'); if (cp == std::string::npos) { fprintf(stderr, "--coordinator HOST:PORT\n"); return 2; }
+  o.host = co.substr(0, cp); o.port = atoi(co.c_str() + cp + 1); o.data = opt("--data", ""); if (o.data.empty()) { fprintf(stderr, "synczero island needs --data FILE_OR_DIR: the text this island trains on\n"); return 2; }
+  o.id = opt("--id", "island-" + net::random_id().substr(0, 6)); o.local_steps = (int)optd("--local-steps", 25); o.rounds = (int)optd("--rounds", 0); o.batch = (int)optd("--batch", 4); o.lr = (float)optd("--lr", 3e-3); o.delay_ms = (int)optd("--delay-ms", 0); o.q8 = !has_flag("--f32"); o.coordinator_key = opt("--coordinator-key", "");
+  const std::string kf = opt("--key", os::home_dir() + "/.synczero/island.key"); crypto::KeyPair k; if (!auth::load_key(kf, k)) { std::filesystem::create_directories(std::filesystem::path(kf).parent_path()); k = crypto::KeyPair::generate(); auth::save_key(kf, k); }
+  net::set_identity(k); printf("island %s: key %s (the owner of the coordinator allows it with --allow %s)\n", o.id.c_str(), k.pk_hex().c_str(), k.pk_hex().c_str()); fflush(stdout);
+  sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; }); o.stop = &g_islands_stop; o.say = [](const std::string& m) { printf("[island] %s\n", m.c_str()); fflush(stdout); };
+  const int n = islands::run_island(o); printf("[island] %d rounds done\n", n < 0 ? 0 : n); return n < 0 ? 1 : 0;
+}
 static int cmd_probe() {
   const std::string file = A.size() > 1 && A[1].rfind("--", 0) != 0 ? A[1] : ""; if (file.empty()) { fprintf(stderr, "usage: synczero probe FILE.jsonl [--node HOST:PORT] [--log FILE] [--quiet]\n"); return 2; }
   std::ifstream in(file); if (!in) { fprintf(stderr, "cannot read %s\n", file.c_str()); return 1; } const std::string addr = resolve_api(); const bool quiet = has_flag("--quiet");
@@ -1097,6 +1137,8 @@ int main(int argc, char** argv) {
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
     if (A[0] == "tokenizer") return cmd_tokenizer();
+    if (A[0] == "islands" && A.size() > 1 && A[1] == "serve") return cmd_islands_serve();   // training over slow links (experimental)
+    if (A[0] == "island") return cmd_island();
     if (A[0] == "backup") return cmd_backup();
     if (A[0] == "restore") return cmd_restore();
     if (A[0] == "ctl") {  // synczero ctl HOST:HTTPPORT status | health | replication N

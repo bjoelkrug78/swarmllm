@@ -1,0 +1,136 @@
+// Training over slow links: ISLANDS (docs/DESIGN.md, "Islands"; EXPERIMENTAL, off unless asked for). An island is a process that holds a FULL replica of the model and trains it locally for H steps; only the CHANGE of its
+// weights (the pseudo-gradient) goes to the coordinator, int8-compressed if you like, and the coordinator's OUTER step (Nesterov momentum SGD) moves the shared weights. Communication happens every H steps instead of every
+// step: 25 to 100 times less (tests/islands_spike.cpp measured what it costs in loss).
+//   synczero islands serve --master HOST:PORT --islands N [--port 7200] [--allow KEY,...|--allow-any] [--publish-every K]    the COORDINATOR: pulls the swarm's model, applies the outer steps, publishes it back
+//   synczero island --coordinator HOST:PORT --data FILE [--local-steps 25] [--rounds R]                                        an ISLAND (any machine that can reach the coordinator; byte-level or tokenizer models)
+// This first version applies the outer step at the coordinator (the owner's machine), as the leader's side of the plan; the shard holders can take it over later without changing what an island does.
+// Protocol (over the secure channel, src/secure.hpp; the island checks the coordinator's key if it is given one):
+//   ISLAND HELLO <id>                      -> OK <vocab d layers heads ctx ff> <version>   payload: the tokenizer (empty: byte-level)
+//   ISLAND PULL                            -> OK <version>                                  payload: every tensor, float32, in model_specs order
+//   ISLAND PUSH <base version> <f32|q8> <tokens>  payload: base - theta per tensor   -> OK <new version> <staleness> <scale>
+// An arrival is applied AS IT ARRIVES with weight 1/N / (1 + staleness)^alpha (staleness: how many outer steps happened since the weights it started from were pulled). Every arrival is logged.
+#pragma once
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include "bpe.hpp"
+#include "model.hpp"
+#include "net.hpp"
+#include "train.hpp"
+
+namespace swarm::islands {
+using Getter = std::function<float*(const std::string&)>;
+using CGetter = std::function<const float*(const std::string&)>;
+using Tensors = std::map<std::string, std::vector<float>>;
+
+inline std::string pack_weights(const Config& c, const CGetter& get) { std::string o; for (auto& s : model_specs(c)) o.append((const char*)get(s.name), spec_numel(s) * 4); return o; }
+inline bool unpack_weights(const Config& c, const std::string& pl, const Getter& dst) {
+  size_t total = 0; for (auto& s : model_specs(c)) total += spec_numel(s) * 4; if (pl.size() != total) return false;
+  size_t off = 0; for (auto& s : model_specs(c)) { memcpy(dst(s.name), pl.data() + off, spec_numel(s) * 4); off += spec_numel(s) * 4; } return true;
+}
+// base - theta, per tensor: raw float32, or int8 with one float scale per tensor (scale = max|d| / 127, rounded half away from zero).
+inline std::string encode_delta(const Config& c, const CGetter& base, const CGetter& theta, bool q8) {
+  std::string o;
+  for (auto& s : model_specs(c)) {
+    const size_t n = spec_numel(s); const float *b = base(s.name), *t = theta(s.name); std::vector<float> d(n); float mx = 0; for (size_t i = 0; i < n; i++) { d[i] = b[i] - t[i]; mx = std::max(mx, std::fabs(d[i])); }
+    if (!q8) { o.append((const char*)d.data(), n * 4); continue; }
+    const float sc = mx / 127.f; o.append((const char*)&sc, 4);
+    for (size_t i = 0; i < n; i++) { int v = sc > 0 ? (int)std::lround(d[i] / sc) : 0; v = std::max(-127, std::min(127, v)); o.push_back((char)(int8_t)v); }
+  }
+  return o;
+}
+inline bool decode_delta(const Config& c, const std::string& pl, bool q8, Tensors& out) {
+  size_t off = 0; out.clear();
+  for (auto& s : model_specs(c)) {
+    const size_t n = spec_numel(s); auto& d = out[s.name]; d.resize(n);
+    if (!q8) { if (off + n * 4 > pl.size()) return false; memcpy(d.data(), pl.data() + off, n * 4); off += n * 4; continue; }
+    if (off + 4 + n > pl.size()) return false; float sc; memcpy(&sc, pl.data() + off, 4); off += 4; for (size_t i = 0; i < n; i++) d[i] = sc * (float)(int8_t)pl[off + i]; off += n;
+  }
+  return off == pl.size();
+}
+inline float stale_weight(long stale, float alpha) { return alpha > 0 && stale > 0 ? (float)std::pow(1.0 + (double)stale, -(double)alpha) : 1.f; }
+
+// ---- the coordinator -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+class Coordinator {
+ public:
+  Coordinator(Config c, Getter weights, int islands, float outer_lr, float momentum, float alpha, std::string tokenizer = "")
+      : c_(c), w_(std::move(weights)), n_((float)std::max(1, islands)), lr_(outer_lr), mom_(momentum), alpha_(alpha), tok_(std::move(tokenizer)) { for (auto& s : model_specs(c_)) v_[s.name].assign(spec_numel(s), 0.f); }
+  std::set<std::string> allow; bool allow_any = false; std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir;   // delta_dir: keep every arrival's payload (a run can be replayed from them)
+  long version() { std::lock_guard<std::mutex> lk(mu_); return version_; }
+  long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
+  double tokens() { std::lock_guard<std::mutex> lk(mu_); return tokens_; }
+  std::mutex& mutex() { return mu_; }
+  const Config& config() const { return c_; }
+  // One request. `peer`: the key of the other end (hex; empty: an unsecured connection). Returns the reply line; `out` the reply's payload.
+  std::string handle(const std::string& line, const std::string& payload, const std::string& peer, std::string& out) {
+    out.clear(); std::istringstream is(line); std::string a, cmd; is >> a >> cmd; if (a != "ISLAND") return "ERR not an island request";
+    if (!allow_any && !(peer.size() == 64 && allow.count(peer))) { log("refused " + (peer.empty() ? std::string("an unsecured connection") : "the key " + peer) + " (the owner allows it with --allow " + (peer.empty() ? "KEY" : peer) + ")"); return "ERR not allowed: your key is '" + peer + "'; the owner adds it with --allow"; }
+    if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined at version " + std::to_string(version_)); return "OK " + std::to_string(c_.vocab) + " " + std::to_string(c_.d) + " " + std::to_string(c_.layers) + " " + std::to_string(c_.heads) + " " + std::to_string(c_.ctx) + " " + ffs(c_) + " " + std::to_string(version_); }
+    if (cmd == "PULL") { std::lock_guard<std::mutex> lk(mu_); out = pack_weights(c_, [&](const std::string& n) { return (const float*)w_(n); }); return "OK " + std::to_string(version_); }
+    if (cmd == "PUSH") {
+      long base = -1; std::string fmt; double tokens = 0; is >> base >> fmt >> tokens; Tensors d;
+      if (fmt != "f32" && fmt != "q8") return "ERR format: f32 or q8";
+      if (!decode_delta(c_, payload, fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model";
+      std::lock_guard<std::mutex> lk(mu_); if (base < 0 || base > version_) return "ERR unknown base version";
+      const long stale = version_ - base; const float scale = (1.f / n_) * stale_weight(stale, alpha_);
+      for (auto& [n, dv] : d) { float* g = w_(n); auto& v = v_[n]; for (size_t i = 0; i < dv.size(); i++) { const float x = dv[i] * scale; v[i] = mom_ * v[i] + x; g[i] -= lr_ * (x + mom_ * v[i]); } }
+      version_++; arrivals_++; tokens_ += tokens;
+      char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), base, stale, scale, tokens, version_); log(buf);
+      if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(base) + "-" + fmt + ".bin", std::ios::binary); f.write(payload.data(), (std::streamsize)payload.size()); }
+      return "OK " + std::to_string(version_) + " " + std::to_string(stale) + " " + std::to_string(scale);
+    }
+    return "ERR unknown island request";
+  }
+ private:
+  Config c_; Getter w_; float n_, lr_, mom_, alpha_; std::string tok_; Tensors v_; std::mutex mu_; long version_ = 0, arrivals_ = 0; double tokens_ = 0;
+};
+inline void serve_connection(Coordinator& co, int fd) {
+  net::Conn c(fd); net::set_timeout(fd, 600000); if (!net::accept_kind(c)) return; std::string line, pl, out;
+  while (net::recv_msg(c, line, pl)) { const std::string r = co.handle(line, pl, c.peer, out); if (!net::send_msg(c, r, out)) break; }
+}
+inline void run_server(Coordinator& co, int listen_fd, std::atomic<bool>& stop) {
+  while (!stop) { pollfd p{}; p.fd = listen_fd; p.events = POLLIN; if (sock::poll(&p, 1, 200) <= 0) continue; const int fd = accept(listen_fd, nullptr, nullptr); if (fd < 0) continue; std::thread([&co, fd] { try { serve_connection(co, fd); } catch (std::exception&) {} }).detach(); }
+}
+
+// ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+struct IslandOpts {
+  std::string host = "127.0.0.1", id = "island", data, coordinator_key; int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = true;
+  std::function<void(const std::string&)> say = [](const std::string&) {}; const std::atomic<bool>* stop = nullptr;
+};
+// Trains until `rounds` are done (or stop). Returns the number of rounds pushed, -1 on a failure to reach the coordinator.
+inline int run_island(const IslandOpts& o) {
+  auto call = [&](const std::string& line, const std::string* pl) { return net::rpc(o.host, o.port, line, pl, 3000, o.io_ms, o.coordinator_key); };
+  net::Reply h = call("ISLAND HELLO " + o.id, nullptr); if (!h.ok || h.line.rfind("OK", 0) != 0) { o.say("cannot join the coordinator: " + (h.line.empty() ? std::string("no answer") : h.line)); return -1; }
+  Config c; { std::istringstream is(h.line.substr(2)); long v; is >> c.vocab >> c.d >> c.layers >> c.heads >> c.ctx >> FfTok{c} >> v; }
+  std::unique_ptr<bpe::Tokenizer> tk; if (!h.payload.empty()) { tk = std::make_unique<bpe::Tokenizer>(); if (!bpe::Tokenizer::parse(h.payload, *tk)) { o.say("the swarm's tokenizer cannot be read"); return -1; } }
+  const std::string data = load_corpus(o.data); if (data.size() < (size_t)c.ctx * 4 + 64) { o.say("--data has too little text"); return -1; }
+  const size_t ntr = data.size() * 9 / 10; std::map<std::string, std::vector<float>> store, base; for (auto& s : model_specs(c)) { store[s.name].assign(spec_numel(s), 0.f); base[s.name].assign(spec_numel(s), 0.f); }
+  Model m(c, [&](const std::string& n) { return store.at(n).data(); });
+  uint64_t seed = 1469598103934665603ull; for (char ch : o.id) { seed ^= (unsigned char)ch; seed *= 1099511628211ull; } seed %= 1000000007ull;
+  long local = 0; int done = 0;
+  for (; (o.rounds <= 0 || done < o.rounds) && !(o.stop && o.stop->load()); done++) {
+    net::Reply p = call("ISLAND PULL", nullptr); if (!p.ok || p.line.rfind("OK", 0) != 0) { o.say("pull failed: " + p.line); return done; }
+    const long ver = atol(p.line.c_str() + 3); if (!unpack_weights(c, p.payload, [&](const std::string& n) { return store.at(n).data(); })) { o.say("the weights have the wrong size"); return done; }
+    for (auto& [n, v] : store) base[n] = v;
+    float loss = 0;
+    for (int k = 0; k < o.local_steps; k++) {
+      m.zero_grads(); const auto b = tk ? sample_batch_tokens(*tk, data, ntr, c.ctx, o.batch, seed, (int)local) : sample_batch(data, ntr, c.ctx, o.batch, seed, (int)local); loss = (float)m.fwd_bwd_groups(b, c.ctx, 1) / o.batch;
+      m.adam_step(lr_at((int)local + 1, 0, o.lr)); local++;
+    }
+    if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
+    const std::string d = encode_delta(c, [&](const std::string& n) { return base.at(n).data(); }, [&](const std::string& n) { return store.at(n).data(); }, o.q8);
+    net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)o.local_steps * o.batch * c.ctx), &d);
+    if (!r.ok || r.line.rfind("OK", 0) != 0) { o.say("push failed: " + r.line); return done; }
+    o.say("round " + std::to_string(done + 1) + ": trained " + std::to_string(o.local_steps) + " steps from version " + std::to_string(ver) + " (loss " + std::to_string(loss).substr(0, 5) + "), pushed " + std::to_string(d.size() / 1024) + " KB -> " + r.line.substr(3));
+  }
+  return done;
+}
+
+}  // namespace swarm::islands
