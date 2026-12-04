@@ -6,6 +6,7 @@
 #   - ten seconds after the run (three here) the process is back to what it was before the run, plus a few MB: freed memory goes back to the operating system
 #   - what is left on disk is exactly the weights and the two Adam moments - 3 x the weights - and nothing is left in /dev/shm: no snapshot set, no staged file
 export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47321}   # a private beacon port: never mix with a real swarm on this network
+export SYNCZERO_NO_INT8=1                                      # (this demo measures what TRAINING leaves in memory and on disk: the int8 serving copies, which nodes make on purpose, would count as files - tests/int8_demo.sh checks those)
 export SYNCZERO_TRIM_IDLE_S=3                                 # free memory goes back after 3 s of quiet here (10 s by default)
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_memory}; NP=(); fail=0
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
