@@ -205,7 +205,7 @@ class Master {
   // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
   // disk copies alone and publishes snapshot sets; the model is then served at an EPOCH = a version every shard can be read at (live copy or set).
   std::atomic<int> repairs_pending_{0};   // shards the reconciler would copy or drop if training did not hold it back (the trainer opens a repair window when there are some)
-  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; bool int8_ = true; double q8_behind_since_ = 0; /* int8_: serve from the int8 copies when every shard has one (the owner: `ctl serve int8 on|off`) */ std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
+  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; bool int8_ = true; bool cool_ = true; std::atomic<bool> cooling_{false}; double cool_t_ = 0, cool_note_t_ = 0; double q8_behind_since_ = 0; /* int8_: serve from the int8 copies when every shard has one (the owner: `ctl serve int8 on|off`) */ std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -232,7 +232,7 @@ class Master {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
       f << "format " << formats::state_write_format(cfg.arch) << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
-      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\nint8 " << (int8_ ? 1 : 0) << "\n";
+      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\nint8 " << (int8_ ? 1 : 0) << "\ncool " << (cool_ ? 1 : 0) << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
       for (auto& d : distrust_) f << "distrust " << d << "\n";   // nodes an audit caught giving wrong answers
@@ -259,7 +259,7 @@ class Master {
       std::istringstream f(line); std::string k; if (!(f >> k)) continue;
       if (k == "format") { int n = 0; f >> n; if (n > formats::kState()) throw std::runtime_error("the swarm's state is in format " + std::to_string(n) + ", written by a newer synczero; this program reads format " + std::to_string(formats::kState()) + " at most and must not lead it (it would lose what it does not understand): update this node"); continue; }
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> FfTok{cfg};
-      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "int8") { int v = 1; f >> v; int8_ = v != 0; } else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
+      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "int8") { int v = 1; f >> v; int8_ = v != 0; } else if (k == "cool") { int v = 1; f >> v; cool_ = v != 0; } else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
       else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
       else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; std::string rest; std::getline(f, rest); std::istringstream rs(rest); long fw = 0; double av = 1; if (rs >> fw >> av) known_[a] = {fw, av}; }
       else if (k == "bind") { std::string a, b; f >> a >> b; bound_pk_[a] = b; }
@@ -576,7 +576,7 @@ class Master {
       else if (a.kind == "DREBUILD") { nd_set(nodes[a.target], a.name, a.size); lost_seen_.erase(a.name); log("DREBUILD %s on %s (from the other blocks of its group)", a.name.c_str(), net::disp(a.target).c_str()); }
       else { nd_set(nodes[a.target], a.name, a.size); log("DFETCH %s -> %s from %s", a.name.c_str(), net::disp(a.target).c_str(), net::disp(a.source).c_str()); }
         });
-    audit_pass(c);
+    audit_pass(c); auto_cool_tick();
     std::lock_guard<std::mutex> lk(mu_); update_budget_locked(); if (now() - save_t_ > 120) { save_t_ = now(); dirty_ = true; }   // (the state is also saved every couple of minutes: it carries how long each node has been around)
     if (totals_dirty_.exchange(false)) dirty_ = true;
     if (dirty_) { save(); dirty_ = false; }
@@ -938,17 +938,36 @@ class Master {
     log("corpus: %zu chunk(s) added, now %zu chunks, %zu bytes", add.size(), data_.size(), total);
     return Json::object().set("ok", true).set("shards", data_.size()).set("bytes", total);
   }
+  // ---- automatic cooling (docs/DESIGN.md, "Cooling the corpus"): when the corpus fills the disks, the oldest chunks go into erasure groups, so that each is stored once (plus parity) instead of R times ------------------
+  // The decision is a function of numbers (tests/test_cooling.cpp): cooling is wanted when the corpus uses more than `above` of the swarm's disk quota. The newest 20% of the chunks stay as they are (the trainer has not
+  // read them yet, and a young swarm may still be placing them); at most 4 groups per minute (each costs the coder node a read of K chunks); group size by the number of live nodes (every block on another node).
+  static double cool_above() { const char* e = getenv("SYNCZERO_COOL_ABOVE"); const double v = e ? atof(e) : 0.6; return v > 0 ? v : 0.6; }
+  static bool cooling_wanted(double stored_bytes, double quota_bytes, double above) { return quota_bytes > 0 && stored_bytes / quota_bytes > above; }
+  static bool cool_shape(int nalive, int& k, int& m) { if (nalive >= 14) { k = 10; m = 4; return true; } if (nalive >= 8) { k = 6; m = 2; return true; } if (nalive >= 6) { k = 4; m = 2; return true; } k = m = 0; return false; }
+  void auto_cool_tick() {
+    if (!cool_ || cooling_.load()) return; const double t = now(); if (t - cool_t_ < 60) return; cool_t_ = t;
+    int k = 0, m = 0;
+    { std::lock_guard<std::mutex> lk(mu_); if (training_ || maintenance_ || !quorum_ || data_.empty()) return;
+      int nalive = 0; double stored = 0, quota = 0; bool always = false; for (auto& [x, n] : nodes) if (alive(n)) { nalive++; quota += (double)n.quota; always = always || n.always_on; for (auto& [dn, sz] : n.data) stored += (double)sz; }
+      if (!cooling_wanted(stored, quota, cool_above())) return;
+      if (always) { if (t - cool_note_t_ > 3600) { cool_note_t_ = t; log("corpus cooling: the disks are %.0f%% full, but an always-on node keeps a copy of every chunk (so that the seed can wake the swarm alone): coding the others would save nothing", 100 * stored / quota); } return; }
+      if (!cool_shape(nalive, k, m)) return; }
+    cooling_ = true; std::thread([this, k, m] { int code = 0; try { Json r = data_cool(k, m, code, 4, 0.2); if (r.get("groups").num(0) > 0) log("corpus cooling: %d group(s) made (disks above %.0f%% full)", (int)r.get("groups").num(0), 100 * cool_above()); } catch (std::exception&) {} cooling_ = false; }).detach();
+  }
+  bool set_cool(bool on) { std::lock_guard<std::mutex> lk(mu_); if (cool_ == on) return true; cool_ = on; dirty_ = true; log("automatic corpus cooling %s", on ? "on" : "off"); return true; }
+  bool cool_enabled() { std::lock_guard<std::mutex> lk(mu_); return cool_; }
   // POST /admin/data/cool {"k":K,"m":M}: the chunks of the corpus that are not yet in an erasure group are put into groups of K (a last, shorter batch stays as it is). For each group one node that holds many of its chunks
   // makes the M parity chunks (DENCODE); the repair loop then spreads the blocks over different nodes and drops the surplus copies: afterwards every block exists once instead of R times (docs/DESIGN.md "Surviving churn").
-  Json data_cool(int k, int m, int& code) {
+  Json data_cool(int k, int m, int& code, int max_groups = 0, double keep_recent = 0.0) {   // max_groups > 0: at most that many groups; keep_recent: the newest share of the chunks stays outside (the automatic pass)
     auto fail = [&](int c, const std::string& msg) { code = c; return Json::object().set("ok", false).set("message", msg); };
     if (k < 2 || m < 1 || k + m > 64) return fail(400, "K must be at least 2, M at least 1, K + M at most 64");
     struct Plan { std::vector<std::string> names, hashes, holders, outn; std::vector<size_t> sizes; size_t len = 0; Node coder; };
     std::vector<Plan> plans;
     { std::lock_guard<std::mutex> lk(mu_); int nalive = 0; for (auto& [x, n] : nodes) if (alive(n)) { nalive++; if (n.always_on) return fail(409, "an always-on node keeps a copy of every chunk (so that the seed can wake the swarm alone): erasure coding would save nothing"); }
       if (nalive < k + m) return fail(409, "a group of " + std::to_string(k) + " + " + std::to_string(m) + " blocks needs that many live nodes (every block on another one); " + std::to_string(nalive) + " are alive");
-      std::vector<const data::Shard*> loose; for (auto& d : data_) if (!group_of_.count(d.name)) loose.push_back(&d);
-      for (size_t i = 0; i + (size_t)k <= loose.size(); i += (size_t)k) {
+      std::vector<const data::Shard*> loose; const size_t hot_from = keep_recent > 0 ? (size_t)((double)data_.size() * (1.0 - keep_recent)) : data_.size(); size_t pos = 0;
+      for (auto& d : data_) { if (pos++ < hot_from && !group_of_.count(d.name)) loose.push_back(&d); }   // (data_ is in the order the chunks were added: the newest ones are the last)
+      for (size_t i = 0; i + (size_t)k <= loose.size() && (max_groups <= 0 || (int)plans.size() < max_groups); i += (size_t)k) {
         Plan p; bool ok = true; std::map<std::string, int> score;
         for (int j = 0; j < k; j++) { const data::Shard& d = *loose[i + (size_t)j]; std::string hold; for (auto& [x, n] : nodes) if (alive(n)) { auto it = n.data.find(d.name); if (it != n.data.end() && it->second == d.size) { hold += (hold.empty() ? "" : ",") + n.host + ":" + std::to_string(n.port); score[x]++; } }
           if (hold.empty()) { ok = false; break; } p.names.push_back(d.name); p.sizes.push_back(d.size); p.hashes.push_back(d.hash); p.holders.push_back(hold); p.len = std::max(p.len, d.size); }
@@ -1211,7 +1230,7 @@ class Master {
         .set("sum_of_budgets", rates_.sum()).set("load", ledger_.load_rate_now(now())).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("nodes", nl); }
     size_t data_total = 0; for (auto& d : data_) data_total += d.size;
     Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans).set("heartbeats", (long)inv_hellos_.load()).set("full_lists", (long)inv_fulls_.load()).set("erasure_groups", groups_.size()).set("parity_bytes", dstats_.parity_bytes).set("rebuilding", dstats_.rebuilding);
-    { size_t stored = 0; for (auto& [x, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) stored += sz; dj.set("stored_bytes", stored); if (!groups_.empty()) dj.set("erasure_k", groups_[0].k).set("erasure_m", groups_[0].m); }
+    { size_t stored = 0; for (auto& [x, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) stored += sz; dj.set("stored_bytes", stored).set("cooling", cool_).set("cooling_running", cooling_.load()); if (!groups_.empty()) dj.set("erasure_k", groups_[0].k).set("erasure_m", groups_[0].m); }
     { Json srcs = Json::array(); for (auto& s : sources_) srcs.push(Json::parse(s)); dj.set("sources", srcs); }
     any_deg |= dstats_.under > 0 || dstats_.lost > 0;   // a corpus that is not fully replicated is a degraded swarm
     Json life = Json::object();   // the organism's state (docs/DESIGN.md, "A living model that hibernates"): awake when the whole model can be served; trainer = who trains it, and why not
@@ -1289,6 +1308,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/cool") { try { const Json b = Json::parse(body); if (b.get("on").t == Json::Bool) m_.set_cool(b.get("on").b); out = Json::object().set("ok", true).set("on", m_.cool_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/forgive") { try { const bool had = m_.forgive(Json::parse(body).get("node").s); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/unbind") {   // the owner frees a node ID from the key it is bound to (a node that lost its key file)
       try { const std::string id = Json::parse(body).get("node").s; const bool had = m_.unbind(id); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }

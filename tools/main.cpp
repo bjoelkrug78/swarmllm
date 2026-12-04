@@ -1152,6 +1152,7 @@ int main(int argc, char** argv) {
         return 0;
       }
       if (what == "serve" && k + 2 < A.size() && A[k + 1] == "int8" && (A[k + 2] == "on" || A[k + 2] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"int8\":") + (A[k + 2] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // serve the model from its int8 copies (default) or in float32
+      if (what == "cool" && k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/cool", std::string("{\"on\":") + (A[k + 1] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // automatic corpus cooling (on by default)
       if (what == "forgive" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/forgive", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }   // the owner trusts a node again that an audit had distrusted
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
