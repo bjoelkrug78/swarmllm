@@ -60,6 +60,7 @@ class Gateway {
     const size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
     if (sp1 == std::string::npos || sp2 == std::string::npos) { reply(c, 400, "Bad Request", "{\"error\":\"not an HTTP request\"}"); return; }
     const std::string path = head.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (!net::api_public_ok(peer_ip(c), head.substr(0, sp1), path)) { refused++; reply(c, 403, "Forbidden", "{\"error\":\"from outside this network only what other nodes need is served here: the dashboard and the chat API are for this machine and your local network (SYNCZERO_API_PUBLIC=open opens them)\"}"); return; }
     if (!allow_admin_ && path.rfind("/admin/", 0) == 0) { refused++; reply(c, 403, "Forbidden", "{\"error\":\"the admin endpoints are not available through a gateway\"}"); return; }
     int b = -1;
     for (int attempt = 0; attempt < 2 && b < 0; attempt++) {

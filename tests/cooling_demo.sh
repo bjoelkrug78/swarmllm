@@ -40,7 +40,7 @@ $T ctl $API cool off > /dev/null; sleep 4; G1=$(status | jget "d['data'].get('er
 [ "$G1" = "$G2" ] && ok "cooling is off: $G1 groups, and still $G2 after 25 s" || bad "groups grew while off: $G1 -> $G2"
 $T ctl $API cool on > /dev/null; sleep 12; G3=$(status | jget "d['data'].get('erasure_groups',0)")
 ST2=$(status | jget "d['data']['stored_bytes']"); python3 -I -c "import sys; sys.exit(0 if $ST2 < 0.6 * $Q else 1)" && [ "$G3" = "$G2" ] && ok "on again, the disks are below 60% ($(python3 -I -c "print('%.0f%%' % (100*$ST2/$Q))")): nothing more to cool, $G3 groups" || bad "on again: $G2 -> $G3 groups, stored $ST2"
-head -c 9437184 $D/corpus/a.txt | tr 'a-y' 'b-z' > $D/more.txt; mkdir -p $D/more; mv $D/more.txt $D/more/b.txt; $T data add $D/more --chunk 1048576 > $D/add2.log 2>&1   # (9 MiB more text: the disks fill past 60% again)
+head -c 4194304 $D/corpus/a.txt | tr 'a-y' 'b-z' > $D/more.txt; mkdir -p $D/more; mv $D/more.txt $D/more/b.txt; $T data add $D/more --chunk 1048576 > $D/add2.log 2>&1   # (4 MiB more text: 87.3 MB + 2 x 4.2 MB = 64% of the quota: above 60% again, not so full that the parity has no room)
 for i in $(seq 1 240); do G4=$(status | jget "d['data'].get('erasure_groups',0)"); [ "$G4" -gt "$G3" ] 2>/dev/null && break; sleep 1; done
 [ "$G4" -gt "$G3" ] && ok "the corpus grew and the disks are above 60% again: cooling started by itself again ($G3 -> $G4 groups)" || bad "no more groups after the corpus grew ($G3 -> $G4)"
 WANT2=$($T data cat 2>/dev/null | sha256sum | cut -c1-16); [ "$(readback)" = "$WANT2" ] && ok "and the corpus (now with the new text) reads back consistently" || bad "readback differs at the end"

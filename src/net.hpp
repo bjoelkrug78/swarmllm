@@ -87,6 +87,21 @@ inline Identity& identity() {   // a process that has not been given a key (a co
   return id;
 }
 inline void set_identity(const crypto::KeyPair& k) { Identity& i = identity(); i = Identity(i.xs, k.seed, k.pk); }   // a node speaks with its own key (call before the first connection)
+// Who may use the HTTP API of a leader or a node (src/server.hpp, src/gateway.hpp). The API port is also where OTHER NODES fetch what they need (the swarm's status, a release, the tokenizer), so it may have to be reachable from the
+// internet - and the dashboard and the chat API are on the same port. So: from this machine and from private addresses (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16: your own network) everything is served; from anywhere
+// else only what a node or the owner's tools need: GET /status, /health, /update, /tokenizer, /data/manifest, POST /data/holders and /admin/* (every admin call is signed with the owner's key and checked by the leader).
+// The dashboard (/ui), the chat API (/v1/*), /metrics and /status/full stay local. SYNCZERO_API_PUBLIC=open serves everything to everybody (a public chat).
+inline bool private_address(const std::string& ip) {
+  unsigned a = 0, b = 0, c = 0, d = 0; if (sscanf(ip.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return ip.empty() || ip == "::1";
+  return a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254);
+}
+inline bool api_public_ok(const std::string& ip, const std::string& method, std::string path) {
+  if (private_address(ip)) return true; const char* e = getenv("SYNCZERO_API_PUBLIC"); if (e && std::string(e) == "open") return true;
+  const size_t q = path.find('?'); if (q != std::string::npos) path.resize(q);
+  if (method == "GET") return path == "/status" || path == "/health" || path == "/update" || path == "/tokenizer" || path == "/data/manifest";
+  if (method == "POST") return path == "/data/holders" || path.rfind("/admin/", 0) == 0;
+  return false;
+}
 inline bool is_loopback(const std::string& host) { return host == "localhost" || host.rfind("127.", 0) == 0; }
 inline const char* secure_mode() { static const char* m = [] { const char* e = getenv("SYNCZERO_SECURE"); return e && *e ? e : "auto"; }(); return m; }
 inline bool want_secure(const std::string& host) { const std::string m = secure_mode(); return m == "always" || (m != "never" && !is_loopback(host)); }

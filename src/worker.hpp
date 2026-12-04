@@ -75,6 +75,7 @@ struct WorkerOpts {
   int port = 0, master_port = net::default_ctl_port(), threads = 1, nice = 0;
   int api_port = 0; std::string api_host; bool api_admin = false;   // the dashboard and API of the swarm on THIS node (a gateway that follows the leader): api_port 0 = a free port, remembered in the data dir; -1 = off. api_host: where it listens (default: where the worker itself listens)
   bool no_inbound = false;
+  int http_map = 0;   // the leader's API port (--http-port): forwarded too when the node asks the router; from the internet it serves only what other nodes need (net::api_public_ok)
   bool upnp_force = false;   // --upnp: ask even when nothing says the node is meant to be reached from outside
   bool upnp = false;   // ask the router to forward this node's port (UPnP / NAT-PMP, src/upnp.hpp)
   std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
@@ -180,7 +181,7 @@ class Worker {
     forwarded_ = true; fprintf(stderr, "[worker %s] the router forwards port %d (%s): this node is reachable at %s:%d%s\n", net::disp(o_.name).c_str(), o_.port, r.method.c_str(), r.external_ip.c_str(), r.external_port, o_.relay.empty() ? "" : " - no relay needed"); fflush(stderr);
     if (o_.advertise.empty() && !r.external_ip.empty()) { o_.advertise = r.external_ip; o_.host = r.external_ip; }
     o_.relay.clear();   // reached directly now
-    std::vector<int> ports = {o_.port}; if (o_.ctl_port > 0) ports.push_back(o_.ctl_port);
+    std::vector<int> ports = {o_.port}; if (o_.ctl_port > 0) ports.push_back(o_.ctl_port); if (o_.http_map > 0) ports.push_back(o_.http_map);
     const std::string me = net::disp(o_.name); fwd_ = std::make_unique<upnp::Forwarder>(upnp_options()); fwd_->start(ports, [me](const std::string& m) { fprintf(stderr, "[worker %s] %s\n", me.c_str(), m.c_str()); fflush(stderr); });
   }
   std::mutex hmu_; std::string host_now() { std::lock_guard<std::mutex> lk(hmu_); return o_.host; }

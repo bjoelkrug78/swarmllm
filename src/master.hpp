@@ -954,7 +954,7 @@ class Master {
       if (!cooling_wanted(stored, quota, cool_above())) return;
       if (always) { if (t - cool_note_t_ > 3600) { cool_note_t_ = t; log("corpus cooling: the disks are %.0f%% full, but an always-on node keeps a copy of every chunk (so that the seed can wake the swarm alone): coding the others would save nothing", 100 * stored / quota); } return; }
       if (!cool_shape(nalive, k, m)) return; }
-    cooling_ = true; std::thread([this, k, m] { int code = 0; try { Json r = data_cool(k, m, code, 4, 0.2); if (r.get("groups").num(0) > 0) log("corpus cooling: %d group(s) made (disks above %.0f%% full)", (int)r.get("groups").num(0), 100 * cool_above()); } catch (std::exception&) {} cooling_ = false; }).detach();
+    cooling_ = true; std::thread([this, k, m] { int code = 0; try { Json r = data_cool(k, m, code, 4, 0.2); const int made = (int)r.get("groups").num(0), bad = (int)r.get("failed").num(0) + (int)r.get("skipped_no_room").num(0); if (made > 0) log("corpus cooling: %d group(s) made (disks above %.0f%% full)", made, 100 * cool_above()); if (made == 0 && bad > 0) { cool_t_ = now() + 300; log("corpus cooling: %d group(s) could not be made (%d failed, %d without room for the parity on the nodes that hold the chunks): trying again in about 5 minutes", bad, (int)r.get("failed").num(0), (int)r.get("skipped_no_room").num(0)); } } catch (std::exception&) {} cooling_ = false; }).detach();
   }
   bool set_cool(bool on) { std::lock_guard<std::mutex> lk(mu_); if (cool_ == on) return true; cool_ = on; dirty_ = true; log("automatic corpus cooling %s", on ? "on" : "off"); return true; }
   bool cool_enabled() { std::lock_guard<std::mutex> lk(mu_); return cool_; }
@@ -964,7 +964,7 @@ class Master {
     auto fail = [&](int c, const std::string& msg) { code = c; return Json::object().set("ok", false).set("message", msg); };
     if (k < 2 || m < 1 || k + m > 64) return fail(400, "K must be at least 2, M at least 1, K + M at most 64");
     struct Plan { std::vector<std::string> names, hashes, holders, outn; std::vector<size_t> sizes; size_t len = 0; Node coder; };
-    std::vector<Plan> plans;
+    std::vector<Plan> plans; int skipped_for_room = 0;
     { std::lock_guard<std::mutex> lk(mu_); int nalive = 0; for (auto& [x, n] : nodes) if (alive(n)) { nalive++; if (n.always_on) return fail(409, "an always-on node keeps a copy of every chunk (so that the seed can wake the swarm alone): erasure coding would save nothing"); }
       if (nalive < k + m) return fail(409, "a group of " + std::to_string(k) + " + " + std::to_string(m) + " blocks needs that many live nodes (every block on another one); " + std::to_string(nalive) + " are alive");
       std::vector<const data::Shard*> loose; const size_t hot_from = keep_recent > 0 ? (size_t)((double)data_.size() * (1.0 - keep_recent)) : data_.size(); size_t pos = 0;
@@ -974,7 +974,12 @@ class Master {
         for (int j = 0; j < k; j++) { const data::Shard& d = *loose[i + (size_t)j]; std::string hold; for (auto& [x, n] : nodes) if (alive(n)) { auto it = n.data.find(d.name); if (it != n.data.end() && it->second == d.size) { hold += (hold.empty() ? "" : ",") + n.host + ":" + std::to_string(n.port); score[x]++; } }
           if (hold.empty()) { ok = false; break; } p.names.push_back(d.name); p.sizes.push_back(d.size); p.hashes.push_back(d.hash); p.holders.push_back(hold); p.len = std::max(p.len, d.size); }
         if (!ok) continue;
-        std::string best; int bs = -1; for (auto& [x, sc] : score) if (sc > bs) { bs = sc; best = x; } p.coder = nodes[best];
+        std::string best; int bs = -1;   // the coder: the node that holds most of the group's chunks AND has room for the M parity blocks it will store (a full node answers "quota exceeded")
+        for (auto& [x, sc] : score) { const Node& cn = nodes[x]; const size_t need = (size_t)m * p.len; if (cn.quota && (double)cn.quota < (double)cn.used + (double)cn.pending + (double)need) continue; if (sc > bs) { bs = sc; best = x; } }
+        if (best.empty()) {   // nobody that holds these chunks has room: any live node with room will do - DENCODE fetches the chunks from their holders (it only costs traffic)
+          double bf = -1; for (auto& [x, n] : nodes) { if (!alive(n)) continue; const double fr = n.quota ? (double)n.quota - n.used - n.pending : 1e18; if (fr >= (double)((size_t)m * p.len) && fr > bf) { bf = fr; best = x; } } }
+        if (best.empty()) { skipped_for_room++; continue; }   // (no node has room for the parity at all: the group waits)
+        p.coder = nodes[best];
         for (int j = 0; j < m; j++) p.outn.push_back(data::shard_name(next_data_++));
         plans.push_back(std::move(p)); } }
     int made = 0, failed = 0; size_t chunks = 0, parity = 0;
@@ -989,7 +994,7 @@ class Master {
       for (auto& d : par) { parity_[d.name] = d; g.names.push_back(d.name); nd_set(nodes[p.coder.name], d.name, d.size); parity += d.size; }
       groups_.push_back(g); index_groups(); dirty_ = true; made++; chunks += p.names.size();
       log("corpus: %d chunks and %d parity chunks (%zu bytes each) are an erasure group; the repair loop spreads them over different nodes", k, m, p.len); }
-    code = 200; return Json::object().set("ok", true).set("groups", made).set("failed", failed).set("chunks", chunks).set("parity_bytes", parity)
+    code = 200; return Json::object().set("ok", true).set("groups", made).set("failed", failed).set("skipped_no_room", skipped_for_room).set("chunks", chunks).set("parity_bytes", parity)
         .set("message", made == 0 && failed == 0 ? "nothing to do: fewer than " + std::to_string(k) + " chunks are left outside a group" : std::to_string(made) + " groups of " + std::to_string(k) + " + " + std::to_string(m) + " blocks made" + (failed ? ", " + std::to_string(failed) + " failed (see the leader's log)" : "") + "; the swarm now spreads the blocks and drops the extra copies");
   }
   // POST /admin/data/source {dataset, revision, license, url, ...,"offset","bytes"}: where a part of the corpus came from - provenance the owner can read back (`synczero data sources`), kept in the replicated state.
