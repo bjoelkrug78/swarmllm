@@ -36,6 +36,7 @@ run_variant() {   # run_variant VARIANT: every shape, one directory each
     bin/$v train "m_${v}_$name" --data corpus.txt --steps $steps --batch 8 --lr 3e-3 --seed 11 --log-every 1000000 > "train_${v}_$name.log" 2>&1
     bin/$v sum "m_${v}_$name" | cut -d' ' -f1 > "fp_${v}_$name"
     bin/$v sample "m_${v}_$name" --prompt "static " --n 150 --temp 0.9 --seed 5 2>/dev/null | md5sum | cut -c1-16 > "sample_${v}_$name"
+    bin/$v sample "m_${v}_$name" --prompt "static " --n 150 --temp 0.9 --seed 5 --int8 2>/dev/null | md5sum | cut -c1-16 > "sample8_${v}_$name"   # served in int8 (src/quant.hpp)
   done
 }
 echo; echo "== every build trains the same model"
@@ -44,6 +45,8 @@ for s in "${SHAPES[@]}"; do IFS='|' read -r name opts steps <<< "$s"
   ref=$(cat fp_avx512_$name); refs=$(cat sample_avx512_$name); same=1; samples=1; line=""
   for v in $ORDER; do f=$(cat fp_${v}_$name 2>/dev/null); t=$(cat sample_${v}_$name 2>/dev/null); line="$line $v:${f:0:8}"; [ -n "$f" ] && [ "$f" = "$ref" ] || same=0; [ -n "$t" ] && [ "$t" = "$refs" ] || samples=0; done
   [ $same = 1 ] && ok "$name ($opts, $steps steps): the weights of all ${#CMD[@]} builds are identical: $ref" || bad "$name: weights differ:$line"
+  r8=$(cat sample8_avx512_$name); s8=1; for v in $ORDER; do [ "$(cat sample8_${v}_$name 2>/dev/null)" = "$r8" ] || s8=0; done
+  [ $s8 = 1 ] && ok "$name: and so is the text sampled from its int8 copy" || bad "$name: the int8 text differs between builds"
   [ $samples = 1 ] && ok "$name: and the sampled text is identical ($(bin/avx512 sample m_avx512_$name --prompt 'static ' --n 150 --temp 0.9 --seed 5 2>/dev/null | head -c 60 | tr '\n' ' ')...)" || bad "$name: the sampled text differs between builds"
 done
 echo; echo "== the thread count does not matter either"

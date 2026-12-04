@@ -16,6 +16,7 @@
 #include "activation.hpp"
 #include "attention.hpp"
 #include "fmath.hpp"
+#include "quant.hpp"
 #include "gemm.hpp"
 #include "prof.hpp"
 #include "weight_store.hpp"
@@ -129,7 +130,11 @@ inline void rope_row(float* row, int H, int KH, int hd, int d, const RopeTable& 
 inline float silu1(float x) { return x / (1.f + fm::exp(-x)); }
 inline float silu_grad1(float x) { const float s = 1.f / (1.f + fm::exp(-x)); return s * (1.f + x * (1.f - s)); }
 
-struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; };
+struct QW { const int8_t* q = nullptr; const float* s = nullptr; };   // an int8 matrix (src/quant.hpp) and its column scales
+// The weights of one block. For a serving copy in int8 the five matrices are in qwqkv .. qw2 (their float pointers are null); the norms are always float.
+struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; bool is_q8() const { return qwqkv.q != nullptr; } };
+// y[M][N] = x[M][K] w[K][N] with float weights (the production kernel) or with int8 ones; either way one fma chain per output.
+inline void gemm_w(const float* x, const float* w, const QW& q, float* y, int M, int N, int K) { if (q.q) q8::gemm(x, M, K, N, q.q, q.s, y); else sgemm(x, w, y, M, N, K); }
 
 // Attention of ONE query row at position p over keys/values 0..p of one head. K/V point at the head
 // slice of position 0 with row strides kst/vst (floats) - so the same code serves the packed qkv
@@ -162,7 +167,7 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
   a.pr.resize((size_t)H * T * T); a.o.assign((size_t)T * d, 0.f);   // pr: only u <= t of each row is ever written or read
   lap("f.alloc+copy");
   rms_fwd(x, w.norm1, a.xn1.data(), a.r1.data(), T, d); lap("f.rms");
-  sgemm(a.xn1.data(), w.wqkv, a.qkv.data(), T, qs, d); lap("f.gemm qkv");
+  gemm_w(a.xn1.data(), w.wqkv, w.qwqkv, a.qkv.data(), T, qs, d); lap("f.gemm qkv");
   if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); float* q = a.qkv.data(); for_blocks((size_t)T, 16, (double)T * d >= 32768, [&](size_t lo, size_t hi) { for (size_t t = lo; t < hi; t++) rope_row(q + t * qs, H, KH, hd, d, rt, (int)t, false); }); lap("f.rope"); }
   // tasks = (head, block of 16 query rows), latest rows first (they cost the most); rows are independent, so the bits do not depend on the split
   const int RB = 16; const long nrb = (T + RB - 1) / RB;
@@ -174,20 +179,20 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
   };
   if ((double)H * T * T * hd >= 5e5) pool().parallel_for(H * nrb, rows); else for (long i = 0; i < H * nrb; i++) rows(i);
   lap("f.attention");
-  sgemm(a.o.data(), w.wo, tmp, T, d, d); lap("f.gemm wo");
+  gemm_w(a.o.data(), w.wo, w.qwo, tmp, T, d, d); lap("f.gemm wo");
   a.x1.resize((size_t)T * d);
   for_blocks(a.x1.size(), 16384, a.x1.size() >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) a.x1[i] = x[i] + tmp[i]; });
   a.xn2.resize((size_t)T * d); a.r2.resize(T);
   lap("f.residual");
   rms_fwd(a.x1.data(), w.norm2, a.xn2.data(), a.r2.data(), T, d); lap("f.rms");
   a.h1.resize((size_t)T * ff); a.a.resize((size_t)T * ff);
-  sgemm(a.xn2.data(), w.w1, a.h1.data(), T, ff, d); lap("f.gemm w1");
+  gemm_w(a.xn2.data(), w.w1, w.qw1, a.h1.data(), T, ff, d); lap("f.gemm w1");
   if (c.llama()) {
-    a.h3.resize((size_t)T * ff); sgemm(a.xn2.data(), w.w3, a.h3.data(), T, ff, d); lap("f.gemm w3");
+    a.h3.resize((size_t)T * ff); gemm_w(a.xn2.data(), w.w3, w.qw3, a.h3.data(), T, ff, d); lap("f.gemm w3");
     const float *g = a.h1.data(), *u = a.h3.data(); float* o = a.a.data();
     for_blocks(a.a.size(), 16384, a.a.size() >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) o[i] = silu1(g[i]) * u[i]; }); lap("f.swiglu");
   } else { act::gelu_forward(a.h1.data(), a.a.data(), a.a.size()); lap("f.gelu"); }
-  sgemm(a.a.data(), w.w2, tmp, T, d, ff); lap("f.gemm w2");
+  gemm_w(a.a.data(), w.w2, w.qw2, tmp, T, d, ff); lap("f.gemm w2");
   for_blocks((size_t)T * d, 16384, (size_t)T * d >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) x[i] = a.x1[i] + tmp[i]; });
   lap("f.residual");
 }
@@ -211,7 +216,7 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   for (auto& sq : seqs) if (sq.kv->k.size() < (size_t)c.ctx * kvd) { sq.kv->k.resize((size_t)c.ctx * kvd); sq.kv->v.resize((size_t)c.ctx * kvd); }
   std::vector<float> xn1((size_t)R * d), r1(R), qkv((size_t)R * qs), o((size_t)R * d, 0.f), tmp((size_t)R * d), x1((size_t)R * d), xn2((size_t)R * d), r2(R), h1((size_t)R * ff);
   rms_fwd(x, w.norm1, xn1.data(), r1.data(), R, d);
-  sgemm(xn1.data(), w.wqkv, qkv.data(), R, qs, d);
+  gemm_w(xn1.data(), w.wqkv, w.qwqkv, qkv.data(), R, qs, d);
   if (c.llama()) { const RopeTable& rt = rope_table(hd, c.ctx); for (int i = 0; i < S; i++) for (int t = 0; t < seqs[i].n; t++) rope_row(&qkv[(size_t)(row0[i] + t) * qs], H, KH, hd, d, rt, seqs[i].pos + t, false); }
   for (int i = 0; i < S; i++)
     for (int t = 0; t < seqs[i].n; t++) {
@@ -226,13 +231,13 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   double work = 0; for (auto& sq : seqs) work += (double)H * sq.n * (sq.pos + sq.n) * hd;
   if (work >= 5e5) pool().parallel_for((long)S * H, task); else for (long id = 0; id < (long)S * H; id++) task(id);
   for (auto& sq : seqs) sq.kv->len = sq.pos + sq.n;
-  sgemm(o.data(), w.wo, tmp.data(), R, d, d);
+  gemm_w(o.data(), w.wo, w.qwo, tmp.data(), R, d, d);
   for (size_t i = 0; i < x1.size(); i++) x1[i] = x[i] + tmp[i];
   rms_fwd(x1.data(), w.norm2, xn2.data(), r2.data(), R, d);
-  sgemm(xn2.data(), w.w1, h1.data(), R, ff, d);
-  if (c.llama()) { std::vector<float> h3((size_t)R * ff); sgemm(xn2.data(), w.w3, h3.data(), R, ff, d); for (size_t i = 0; i < h1.size(); i++) h1[i] = silu1(h1[i]) * h3[i]; }
+  gemm_w(xn2.data(), w.w1, w.qw1, h1.data(), R, ff, d);
+  if (c.llama()) { std::vector<float> h3((size_t)R * ff); gemm_w(xn2.data(), w.w3, w.qw3, h3.data(), R, ff, d); for (size_t i = 0; i < h1.size(); i++) h1[i] = silu1(h1[i]) * h3[i]; }
   else act::gelu_forward(h1.data(), h1.data(), h1.size());
-  sgemm(h1.data(), w.w2, tmp.data(), R, d, ff);
+  gemm_w(h1.data(), w.w2, w.qw2, tmp.data(), R, d, ff);
   for (size_t i = 0; i < x1.size(); i++) x[i] = x1[i] + tmp[i];
 }
 // One sequence: n new rows at positions pos.. (decode n=1, prefill pos=0).
@@ -252,13 +257,13 @@ inline void window_advance(WindowState& w, int hist, int ctx) {
   if (hist - w.start > ctx) { w.start = hist - std::max(1, ctx / 2); w.have = 0; }
 }
 // final norm + output projection for B rows (the last position of each sequence in a batch) -> logits [B, vocab].
-inline void head_rows(const Config& c, const float* final_norm, const float* lm_head, const float* x_rows, int B, float* logits) {
+inline void head_rows(const Config& c, const float* final_norm, const float* lm_head, const float* x_rows, int B, float* logits, const QW& qh = QW{}) {
   std::vector<float> xf((size_t)B * c.d), r(B);
   rms_fwd(x_rows, final_norm, xf.data(), r.data(), B, c.d);
-  sgemm(xf.data(), lm_head, logits, B, c.vocab, c.d);
+  gemm_w(xf.data(), lm_head, qh, logits, B, c.vocab, c.d);
 }
 // ... for ONE position (what generation needs).
-inline void head_last(const Config& c, const float* final_norm, const float* lm_head, const float* x_last, float* logits) { head_rows(c, final_norm, lm_head, x_last, 1, logits); }
+inline void head_last(const Config& c, const float* final_norm, const float* lm_head, const float* x_last, float* logits, const QW& qh = QW{}) { head_rows(c, final_norm, lm_head, x_last, 1, logits, qh); }
 inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, std::mt19937_64& rng) {
   const int V = (int)lg.size();
   if (temp <= 0) return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
@@ -275,6 +280,13 @@ inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, st
 
 struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; };   // gradient buffers of one block (same shapes as LayerW)
 template <class F> inline LayerW layer_w(const Config& c, int l, F get) { return LayerW{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), get(lname(l, "w1")), get(lname(l, "w2")), c.llama() ? get(lname(l, "w3")) : nullptr}; }
+// Like layer_w, for weights that may be int8: getq(name) returns the int8 matrix of that tensor if there is one (then the float pointer stays null).
+template <class F, class Q> inline LayerW layer_wq(const Config& c, int l, F getf, Q getq) {
+  LayerW w{getf(lname(l, "norm1")), nullptr, nullptr, getf(lname(l, "norm2")), nullptr, nullptr, nullptr};
+  auto one = [&](const char* part, const float*& f, QW& q) { const std::string n = lname(l, part); q = getq(n); f = q.q ? nullptr : getf(n); };
+  one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo); one("w1", w.w1, w.qw1); one("w2", w.w2, w.qw2); if (c.llama()) one("w3", w.w3, w.qw3);
+  return w;
+}
 template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return LayerG{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), get(lname(l, "w1")), get(lname(l, "w2")), c.llama() ? get(lname(l, "w3")) : nullptr}; }
 
 // Backward through one transformer block for ONE sequence. `a` = the activations saved by layer_forward; dx [T,d] holds the
@@ -390,6 +402,16 @@ class Model {
     for (auto& s : model_specs(c)) { size_t n = spec_numel(s); p[s.name] = P{n, resolve(s.name), {}, {}, {}}; }
   }
   float* W(const std::string& n) { return p.at(n).w; }
+  // Serving in int8 (src/quant.hpp): the five matrices of every block and the head are quantized into private copies, and forward / forward_kv use them. Training must not run in this mode.
+  struct QT { std::vector<int8_t> q; std::vector<float> s; };
+  std::map<std::string, QT> qt_; bool int8_ = false;
+  void enable_int8(float levels = q8::levels()) {
+    auto one = [&](const std::string& n, int K, int N) { QT& t = qt_[n]; t.q.resize(q8::qbytes(K, N)); t.s.resize(q8::sfloats(N)); q8::quantize(W(n), K, N, t.q.data(), t.s.data(), levels); };
+    for (int l = 0; l < c.layers; l++) { one(lname(l, "wqkv"), c.d, c.qkv_w()); one(lname(l, "wo"), c.d, c.d); one(lname(l, "w1"), c.d, c.ff); one(lname(l, "w2"), c.ff, c.d); if (c.llama()) one(lname(l, "w3"), c.d, c.ff); }
+    one("lm_head", c.d, c.vocab); int8_ = true;
+  }
+  QW qw(const std::string& n) { auto it = qt_.find(n); return int8_ && it != qt_.end() ? QW{it->second.q.data(), it->second.s.data()} : QW{}; }
+  LayerW lw(int l) { return int8_ ? layer_wq(c, l, [&](const std::string& n) { return W(n); }, [&](const std::string& n) { return qw(n); }) : layer_w(c, l, [&](const std::string& n) { return W(n); }); }
   float* G(const std::string& n) { return p.at(n).g.data(); }
 
   void init_random(uint64_t seed, float stddev = 0.02f) {
@@ -406,12 +428,12 @@ class Model {
     std::vector<float> x((size_t)T * d);
     embed_forward(c, W("tok_emb"), c.llama() ? nullptr : W("pos_emb"), tok, T, x.data());
     for (int l = 0; l < c.layers; l++) {
-      LayerW w = layer_w(c, l, [&](const std::string& n) { return W(n); });
+      LayerW w = lw(l);
       layer_forward(c, w, x.data(), T, A.L[l]);
     }
     A.xl = x; A.xf.resize((size_t)T * d); A.rf.resize(T); A.logits.resize((size_t)T * V);
     rms_fwd(x.data(), W("final_norm"), A.xf.data(), A.rf.data(), T, d);
-    sgemm(A.xf.data(), W("lm_head"), A.logits.data(), T, V, d);
+    gemm_w(A.xf.data(), W("lm_head"), qw("lm_head"), A.logits.data(), T, V, d);
   }
 
   // seq has T+1 tokens: inputs seq[0..T), targets seq[1..T]. If scale>0, accumulates grads
@@ -471,12 +493,12 @@ class Model {
     std::vector<float> x((size_t)n * d);
     embed_forward(c, W("tok_emb"), c.llama() ? nullptr : W("pos_emb"), tok, n, x.data(), pos);
     for (int l = 0; l < c.layers; l++) {
-      LayerW w = layer_w(c, l, [&](const std::string& n) { return W(n); });
+      LayerW w = lw(l);
       if (pos > kv.layers[l].len) throw std::runtime_error("KV cache behind position");
       layer_forward_kv(c, w, x.data(), n, pos, kv.layers[l]);
     }
     logits.resize(c.vocab);
-    head_last(c, W("final_norm"), W("lm_head"), &x[(size_t)(n - 1) * d], logits.data());
+    head_last(c, W("final_norm"), W("lm_head"), &x[(size_t)(n - 1) * d], logits.data(), qw("lm_head"));
   }
 
   // Autoregressive sampling with a KV cache. emit(byte) returns false to stop.

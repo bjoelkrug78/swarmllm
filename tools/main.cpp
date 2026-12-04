@@ -484,6 +484,7 @@ static void print_cluster(const Json& s) {
       printf("pipeline: %d hops: %s\n", (int)pl.get("hops").num(), r.c_str()); }
     else printf("pipeline: UNAVAILABLE (%s)\n", pl.get("error").s.c_str());
   }
+  { auto& sv = s.get("serving"); if (!sv.is_null() && sv.get("precision").s == "int8") printf("serving: int8 weights of version %ld (a quarter of the bytes: faster answers; training and audits stay float32)%s\n", (long)sv.get("version").num(), sv.get("mode").s == "training" ? ", published snapshots while it trains" : ""); }
   { auto& sv = s.get("serving"); if (!sv.is_null() && sv.get("mode").s != "live")   // live is the normal case; say it when the model is being served from a snapshot or is out of service
       printf("serving: %s%s\n", sv.get("mode").s == "training" ? "the model keeps answering while it trains - requests get version " : "out of service (a weight update is running)", sv.get("mode").s == "training" ? std::to_string((long)sv.get("version").num()).c_str() : ""); }
   { auto& pf = s.get("perf"); if (!pf.is_null() && pf.get("hops_done").num() > 0)
@@ -1143,6 +1144,7 @@ int main(int argc, char** argv) {
         if (!lf.get("note").s.empty()) printf("%s\n", lf.get("note").s.c_str());
         return 0;
       }
+      if (what == "serve" && k + 2 < A.size() && A[k + 1] == "int8" && (A[k + 2] == "on" || A[k + 2] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"int8\":") + (A[k + 2] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // serve the model from its int8 copies (default) or in float32
       if (what == "forgive" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/forgive", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }   // the owner trusts a node again that an audit had distrusted
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
@@ -1184,6 +1186,7 @@ int main(int argc, char** argv) {
     if (tk && tk->vocab() != cl.cfg.vocab) { fprintf(stderr, "error: %s has %d symbols but the model's vocabulary is %d\n", tokenizer_file(dir).c_str(), tk->vocab(), cl.cfg.vocab); return 1; }
     if (cmd == "status") { print_status(cl); if (tk) printf("tokenizer: %d symbols (hash %.16s)\n", tk->vocab(), tk->hash().c_str()); return 0; }
     Model m(cl.cfg, cl.resolver());
+    if (has_flag("--int8") && (cmd == "sample" || cmd == "eval" || cmd == "serve")) { m.enable_int8(); fprintf(stderr, "(int8 weights: the matrices of every block and the head are quantized in memory; the model on disk is untouched)\n"); }
     if (cmd == "diff") {   // synczero diff DIR_A DIR_B : per tensor, how many weights differ (bitwise) and by how much
       Cluster cb; cb.open(A.size() > 2 ? A[2] : ""); Model mb(cb.cfg, cb.resolver()); size_t nd_total = 0;
       for (auto& sp : model_specs(cl.cfg)) {

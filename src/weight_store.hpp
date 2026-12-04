@@ -120,6 +120,9 @@ class WeightStore {
     idx_.clear();
   }
 
+  bool has(const std::string& name) const { return idx_.count(name) > 0; }
+  std::vector<std::string> names() const { auto* h = (const Header*)base_; auto* e = (const Entry*)(base_ + sizeof(Header)); std::vector<std::string> v; for (uint64_t i = 0; i < h->n_entries; i++) v.push_back(e[i].name); return v; }   // in file order
+  std::vector<uint32_t> shape(const std::string& name) { const Entry& e = at(name); return std::vector<uint32_t>(e.shape, e.shape + e.ndim); }
   float* data(const std::string& name) { return (float*)(base_ + at(name).offset); }
   size_t numel(const std::string& name) { return at(name).nbytes / 4; }
   void prefetch(const std::string& name) { auto& e = at(name); os::advise_willneed(base_ + e.offset, e.nbytes); }

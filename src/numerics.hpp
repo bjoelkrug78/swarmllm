@@ -53,7 +53,7 @@ inline uint64_t numerics_fingerprint() {
 
 // The same for the Llama-style blocks (arch 1): SwiGLU's silu, the rotary tables, and models of head size 16 and 12 trained and sampled. A separate hash, so that the one above - and with it
 // every swarm of the original architecture - is untouched by the addition of arch 1.
-constexpr uint64_t kNumericsFingerprintLlama = 0x57adc2d2f0d1aa6full;
+constexpr uint64_t kNumericsFingerprintLlama = 0xbe8162ee2cdf8a4aull;
 inline uint64_t numerics_fingerprint_llama() {
   SerialScope serial;
   uint64_t h = 14695981039346656037ull;
@@ -62,6 +62,18 @@ inline uint64_t numerics_fingerprint_llama() {
   std::mt19937_64 r(2025);
   for (int i = 0; i < 2000; i++) { const float x = (float)((int64_t)(r() % 4000001ull) - 2000000) / 100000.f; mixf(silu1(x)); mixf(silu_grad1(x)); }
   for (int hd : {16, 12, 64}) { const RopeTable& t = rope_table(hd, 100); for (size_t i = 0; i < t.cs.size(); i += 7) { mixf(t.cs[i]); mixf(t.sn[i]); } }
+  { // the int8 serving kernel (src/quant.hpp): quantize a matrix, multiply a few rows
+    for (auto [K, N] : {std::pair{40, 70}, {33, 32}}) {
+      std::vector<float> w((size_t)K * N), x((size_t)3 * K); for (auto& v : w) v = (float)((int64_t)(r() % 2001) - 1000) / 5000.f; for (auto& v : x) v = (float)((int64_t)(r() % 2001) - 1000) / 700.f;
+      std::vector<int8_t> q(q8::qbytes(K, N)); std::vector<float> sc(q8::sfloats(N)), y((size_t)3 * N); q8::quantize(w.data(), K, N, q.data(), sc.data(), 127.f); q8::gemm(x.data(), 3, K, N, q.data(), sc.data(), y.data());
+      for (int8_t b : q) mix((uint32_t)(uint8_t)b); for (float v : sc) mixf(v); for (float v : y) mixf(v);
+    }
+    Config c; c.vocab = 40; c.heads = 4; c.kvh = 2; c.d = 64; c.layers = 2; c.ctx = 24; c.ff = 48; c.arch = 1;   // a whole small model served in int8: logits of a prefill and a generation
+    std::map<std::string, std::vector<float>> store; for (auto& s : model_specs(c)) store[s.name].assign(spec_numel(s), 0.f);
+    Model m(c, [&](const std::string& n) { return store[n].data(); }); m.init_random(3, 0.1f); m.enable_int8(127.f);
+    std::vector<int> seq(c.ctx); for (auto& t : seq) t = (int)(r() % (uint64_t)c.vocab); Model::Acts A; m.forward(seq.data(), c.ctx, A); for (size_t i = 0; i < A.logits.size(); i += 5) mixf(A.logits[i]);
+    std::mt19937_64 rg(4); m.generate({1, 2, 3}, 10, 0.8f, 8, rg, [&](int b) { mix((uint32_t)b); return true; });
+  }
   for (int shape = 0; shape < 3; shape++) {   // head sizes 16 and 12; and 16 with grouped-query attention (4 query heads, 2 key/value heads)
     const int hd = shape == 1 ? 12 : 16;
     Config c; c.vocab = 40; c.heads = shape == 2 ? 4 : 2; c.kvh = shape == 2 ? 2 : 0; c.d = c.heads * hd; c.layers = 2; c.ctx = 24; c.ff = hd == 16 ? 48 : 36; c.arch = 1;

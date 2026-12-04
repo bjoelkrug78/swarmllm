@@ -142,7 +142,7 @@ class Worker {
     }
     printf("[worker %s] write budget: %s per 24 h for deferrable writes (periodic snapshots); the data directory is on %s storage\n", net::disp(o_.name).c_str(), write_budget_ ? fmt(write_budget_).c_str() : "unlimited", media_.c_str());
     fflush(stdout);
-    std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); if (++hk_tick % 60 == 1) housekeeping(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
+    std::thread([this] { for (;;) { hello(); update_tick(); ping_one_peer(); maybe_elect(); check_rival(); ram_settle(); writes_save(); expire_sessions(120.0); snap_gc_pending(); trim_idle(); if (++hk_tick % 60 == 1) housekeeping(); if (hk_tick % 2 == 0) q8_tick(); std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach();
     if (!o_.relay.empty()) {
       agent_ = std::make_unique<relay::Agent>(relay_host, relay_port, [this](int fd) { handle(fd); }, o_.relay_key); agent_->start();
       printf("[worker %s] reached through the relay %s:%d, as %s\n", net::disp(o_.name).c_str(), relay_host.c_str(), relay_port, o_.host.c_str()); fflush(stdout);
@@ -610,9 +610,62 @@ class Worker {
     const auto hash = key.find('#'); if (hash != std::string::npos) return path(key.substr(0, hash), ".bin");
     const auto at = key.find('@'); if (at == std::string::npos) return dpath(key, ".bin");
     const std::string sh = key.substr(0, at); const long E = atol(key.c_str() + at + 1);
+    if (q8::is_epoch(E)) return q8path(sh, q8::epoch_version(E));   // the int8 copy of that version
     if (disk_version(sh) == E) return dpath(sh, ".bin");
     for (auto& [n, st, v] : snap_list()) if (n == sh && v == E) return dpath(sh, ".s" + std::to_string(st) + ".bin");
     return dpath(sh, ".no-such-epoch");   // the load fails with a clear error
+  }
+  // ---- the int8 copy of a shard (src/quant.hpp; docs/DESIGN.md, "int8 serving") ------------------------------------------------------------------------------------------------------
+  // Training and the audits stay float32. For serving, a node makes - in the background, a few seconds after a shard's live copy changes version - <shard>.v<version>.q8: the same tensors, except that the
+  // matrices of a block (wqkv wo w1 w3 w2) and lm_head are int8 with a scale per column. The bytes are a function of the float shard alone, so every replica makes the same file; nodes tell the leader
+  // about it as the epoch (version | kEpochBit), and the leader serves the model from it when every shard has one (Master::update_epoch_locked). The newest three are kept.
+  std::string q8path(const std::string& s, long v) { return dpath(s, ".v" + std::to_string(v) + ".q8"); }
+  std::mutex q8mu_; std::map<std::string, std::set<long>> q8_have_; std::atomic<bool> q8_busy_{false}; bool q8_scanned_ = false;
+  bool q8_enabled() const { static const bool off = getenv("SYNCZERO_NO_INT8") != nullptr; return !off; }
+  void q8_scan() {   // (once) the copies a former run left
+    std::lock_guard<std::mutex> lk(q8mu_); if (q8_scanned_) return; q8_scanned_ = true; std::error_code ec;
+    for (auto& e : fs::directory_iterator(o_.dir + "/shards", ec)) if (e.path().extension() == ".q8") { const std::string st = e.path().stem().string(); const size_t d = st.rfind(".v"); if (d == std::string::npos) continue; q8_have_[st.substr(0, d)].insert(atol(st.c_str() + d + 2)); }
+  }
+  std::vector<long> q8_versions(const std::string& s) { std::lock_guard<std::mutex> lk(q8mu_); auto it = q8_have_.find(s); return it == q8_have_.end() ? std::vector<long>() : std::vector<long>(it->second.begin(), it->second.end()); }
+  static bool q8_matrix(const std::string& name, const std::vector<uint32_t>& shape) {
+    if (shape.size() != 2) return false; if (name == "lm_head") return true;
+    const size_t dot = name.find('.'); if (dot == std::string::npos) return false; const std::string part = name.substr(dot + 1); return part == "wqkv" || part == "wo" || part == "w1" || part == "w2" || part == "w3";
+  }
+  // The file image of the int8 copy of the float shard file `src` ("" if the shard has nothing to quantize: the embeddings; they are served from the float file).
+  static std::string q8_image(const std::string& src) {
+    WeightStore ws; ws.open(src, false); std::vector<TensorSpec> specs; std::map<std::string, std::vector<float>> tmp; bool any = false;
+    for (auto& n : ws.names()) {
+      const auto sh = ws.shape(n);
+      if (q8_matrix(n, sh)) {
+        const int K = (int)sh[0], N = (int)sh[1]; std::vector<int8_t> q(q8::qbytes(K, N)); std::vector<float> sc(q8::sfloats(N)); q8::quantize(ws.data(n), K, N, q.data(), sc.data());
+        std::vector<float> qf(q8::qfloats(K, N)); memcpy(qf.data(), q.data(), q.size());
+        specs.push_back({n + ".q", {(uint32_t)qf.size()}}); specs.push_back({n + ".s", {(uint32_t)sc.size()}}); tmp[n + ".q"] = std::move(qf); tmp[n + ".s"] = std::move(sc); any = true;
+      } else { specs.push_back({n, sh}); tmp[n].assign(ws.data(n), ws.data(n) + ws.numel(n)); }
+    }
+    if (!any) return "";
+    return WeightStore::build(specs, [&](const std::string& n) { return tmp.at(n).data(); });
+  }
+  bool q8_make(const std::string& s, long v) {
+    std::string img; try { img = q8_image(dpath(s, ".bin")); } catch (std::exception&) { return false; }
+    if (disk_version(s) != v) return false;   // the live copy moved on while we were reading it: next time
+    std::error_code ec;
+    if (img.empty()) { fs::remove(q8path(s, v), ec); if (os::hard_link(dpath(s, ".bin"), q8path(s, v)) != 0) return false; }   // nothing to quantize: the same file (a hard link costs nothing)
+    else {
+      { std::lock_guard<std::mutex> lk(mu_); if (o_.disk_quota && used() + img.size() > o_.disk_quota) return false; }
+      if (!write_budget_check(img.size(), false).empty()) return false;
+      if (!write_atomic(q8path(s, v), img).empty()) return false;
+    }
+    { std::lock_guard<std::mutex> lk(q8mu_); auto& h = q8_have_[s]; h.insert(v); while (h.size() > 3) { const long old = *h.begin(); h.erase(h.begin()); fs::remove(q8path(s, old), ec); cache_.invalidate(s + "@" + std::to_string(q8::epoch_of(old))); } }
+    return true;
+  }
+  void q8_tick() {   // from the once-a-second loop: quantize what has no int8 copy yet (one thread at a time)
+    if (!q8_enabled() || q8_busy_.exchange(true)) return;
+    std::thread([this] {
+      try { q8_scan(); std::set<std::string> sh; { std::lock_guard<std::mutex> lk(mu_); sh = present_shards(); }
+        for (auto& s : sh) { long v; { std::lock_guard<std::mutex> lk(mu_); v = disk_version(s); } if (v < 0) continue;
+          { std::lock_guard<std::mutex> lk(q8mu_); if (q8_have_[s].count(v)) continue; } q8_make(s, v); } } catch (std::exception&) {}
+      q8_busy_ = false;
+    }).detach();
   }
   // The files at path(s, ...) changed. In RAM mode that is the training state only: the disk copies and snapshot sets, which serving reads, are untouched and
   // stay cached (a training step must not throw the served model out of the cache). Otherwise every key of the shard goes.
@@ -620,7 +673,8 @@ class Worker {
     bool ram; { std::lock_guard<std::mutex> lk(rmu_); ram = ramset_.count(s) > 0; }
     if (ram) cache_.invalidate(s + "#t"); else cache_.invalidate_family(s);
   }
-  bool epoch_available(const std::string& shard, long e) {   // this node can read `shard` at version e (live copy or snapshot set)
+  bool epoch_available(const std::string& shard, long e) {   // this node can read `shard` at version e (live copy or snapshot set, or its int8 copy)
+    if (q8::is_epoch(e)) { std::error_code ec; return fs::exists(q8path(shard, q8::epoch_version(e)), ec); }
     if (disk_version(shard) == e) return true;
     for (auto& [n, st, v] : snap_list()) if (n == shard && v == e) return true;
     return false;
@@ -990,7 +1044,7 @@ class Worker {
       auto& ws = *ls.ws;
       if (nm == "head") {
         if (i + 1 != names.size()) return "head must be the last shard";
-        std::vector<float> lg(cf.vocab); head_last(cf, ws.data("final_norm"), ws.data("lm_head"), &x[(size_t)(n - 1) * d], lg.data());
+        std::vector<float> lg(cf.vocab); head_last(cf, ws.data("final_norm"), ws.has("lm_head") ? ws.data("lm_head") : nullptr, &x[(size_t)(n - 1) * d], lg.data(), q8_of(ws, "lm_head"));
         out.assign((const char*)lg.data(), lg.size() * 4); return "";
       }
       if (nm.size() < 2 || nm[0] != 'l' || !isdigit((unsigned char)nm[1])) return "bad shard name " + nm;
@@ -998,7 +1052,7 @@ class Worker {
       KVLayer* kv = sp ? &sp->layers[l] : &tmpkv;
       if (pos > kv->len) return "nocache " + std::to_string(kv->len);
       if (sp) { err = ensure_kv(*sp, l, cf); if (!err.empty()) return err; }
-      LayerW w = layer_w(cf, l, [&](const std::string& n) { return ws.data(n); });
+      LayerW w = layer_ws(cf, ws, l);
       layer_forward_kv(cf, w, x.data(), n, pos, *kv);
     }
     out.assign((const char*)x.data(), x.size() * 4); return "";
@@ -1053,7 +1107,7 @@ class Worker {
         if (i + 1 != names.size()) return "head must be the last shard";
         std::vector<float> last((size_t)B * d), lg((size_t)B * cf.vocab);
         for (int k = 0; k < B; k++) memcpy(&last[(size_t)k * d], &x[(size_t)(row0[k + 1] - 1) * d], d * sizeof(float));
-        head_rows(cf, ws.data("final_norm"), ws.data("lm_head"), last.data(), B, lg.data());
+        head_rows(cf, ws.data("final_norm"), ws.has("lm_head") ? ws.data("lm_head") : nullptr, last.data(), B, lg.data(), q8_of(ws, "lm_head"));
         out.assign((const char*)lg.data(), lg.size() * 4); return "";
       }
       if (nm.size() < 2 || nm[0] != 'l' || !isdigit((unsigned char)nm[1])) return "bad shard name " + nm;
@@ -1065,7 +1119,7 @@ class Worker {
         err = ensure_kv(*ss[k], l, cf); if (!err.empty()) return err;
         refs[k] = SeqRef{q[k].n, q[k].pos, kv};
       }
-      LayerW w = layer_w(cf, l, [&](const std::string& n) { return ws.data(n); });
+      LayerW w = layer_ws(cf, ws, l);
       layer_forward_kv_multi(cf, w, x.data(), refs);
     }
     out.assign((const char*)x.data(), x.size() * 4); return "";
@@ -1076,6 +1130,7 @@ class Worker {
     { std::lock_guard<std::mutex> lk(mu_);
       for (auto& sn : present_shards()) { long v = disk_version(sn); if (v >= 0) pl += sn + " " + std::to_string(v) + "\n"; }   // serving truth: the disk copies (the RAM training state is for the trainer: TVER)
       for (auto& [sn, st, v] : snap_list()) pl += sn + "@" + std::to_string(v) + " " + std::to_string(v) + "\n";   // published epochs: "shard@version"
+      for (auto& sn : present_shards()) for (long v : q8_versions(sn)) { const long e = q8::epoch_of(v); pl += sn + "@" + std::to_string(e) + " " + std::to_string(e) + "\n"; }   // the int8 copies: "shard@(version | kEpochBit)"
       { data_ensure(); std::lock_guard<std::mutex> dl(dmu_);   // the corpus: always one number (and how many chunks), the whole list only if the leader asked for it ("data/name size" per chunk, after a "datafull" line)
         pl += "datainv " + std::to_string((unsigned long long)(data_hash_ & data::kInvMask)) + "\ndatacount " + std::to_string(data_inv_.size()) + "\n";
         if (send_full_.exchange(false)) { pl += "datafull 1\n"; for (auto& [dn, sz] : data_inv_) pl += "data/" + dn + " " + std::to_string(sz) + "\n"; } }
@@ -1168,6 +1223,10 @@ class Worker {
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
     if (shard.size() < 2 || shard[0] != 'l' || !isdigit((unsigned char)shard[1])) return "";
     const int l = atoi(shard.c_str() + 1);
+    if (ws.has(lname(l, "w1") + ".q")) {   // an int8 copy: the sizes of the quantized matrices
+      auto ok = [&](const char* part, int K, int N) { const std::string n = lname(l, part); return ws.has(n + ".q") && ws.numel(n + ".q") == q8::qfloats(K, N) && ws.numel(n + ".s") == q8::sfloats(N); };
+      return ok("wqkv", cf.d, cf.qkv_w()) && ok("wo", cf.d, cf.d) && ok("w1", cf.d, cf.ff) && ok("w2", cf.ff, cf.d) && (!cf.llama() || ok("w3", cf.d, cf.ff)) ? "" : "shard " + shard + " has another shape than the model (an int8 copy of another model?)";
+    }
     return ws.numel(lname(l, "w1")) == (size_t)cf.d * cf.ff && (!cf.llama() || ws.numel(lname(l, "w3")) == (size_t)cf.d * cf.ff) && ws.numel(lname(l, "wqkv")) == (size_t)cf.d * cf.qkv_w() && ws.numel(lname(l, "w2")) == (size_t)cf.ff * cf.d ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet)";
   }
 
@@ -1188,6 +1247,8 @@ class Worker {
     return "";
   }
   float* grad(const std::string& tensor, size_t n) { auto& v = tgrad_[tensor]; if (v.size() != n) v.assign(n, 0.f); return v.data(); }
+  static QW q8_of(WeightStore& ws, const std::string& n) { return ws.has(n + ".q") ? QW{(const int8_t*)ws.data(n + ".q"), ws.data(n + ".s")} : QW{}; }
+  static LayerW layer_ws(const Config& cf, WeightStore& ws, int l) { return layer_wq(cf, l, [&](const std::string& n) { return ws.data(n); }, [&](const std::string& n) { return q8_of(ws, n); }); }   // float or int8, as the file has it
   static LayerW layer_weights(const Config& cf, WeightStore& ws, int l) { return layer_w(cf, l, [&](const std::string& n) { return ws.data(n); }); }
   LayerG layer_grads(const Config& cf, WeightStore& ws, int l) { return layer_g(cf, l, [&](const std::string& n) { return grad(n, ws.numel(n)); }); }
   void clear_staged() {

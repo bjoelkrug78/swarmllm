@@ -194,7 +194,7 @@ class Master {
   // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
   // disk copies alone and publishes snapshot sets; the model is then served at an EPOCH = a version every shard can be read at (live copy or set).
   std::atomic<int> repairs_pending_{0};   // shards the reconciler would copy or drop if training did not hold it back (the trainer opens a repair window when there are some)
-  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
+  std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; bool int8_ = true; double q8_behind_since_ = 0; /* int8_: serve from the int8 copies when every shard has one (the owner: `ctl serve int8 on|off`) */ std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
   static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -221,7 +221,7 @@ class Master {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
       f << "format " << formats::state_write_format(cfg.arch) << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
-      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\n";
+      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\nint8 " << (int8_ ? 1 : 0) << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
       for (auto& d : distrust_) f << "distrust " << d << "\n";   // nodes an audit caught giving wrong answers
@@ -248,7 +248,7 @@ class Master {
       std::istringstream f(line); std::string k; if (!(f >> k)) continue;
       if (k == "format") { int n = 0; f >> n; if (n > formats::kState()) throw std::runtime_error("the swarm's state is in format " + std::to_string(n) + ", written by a newer synczero; this program reads format " + std::to_string(formats::kState()) + " at most and must not lead it (it would lose what it does not understand): update this node"); continue; }
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> FfTok{cfg};
-      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
+      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "int8") { int v = 1; f >> v; int8_ = v != 0; } else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
       else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
       else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; std::string rest; std::getline(f, rest); std::istringstream rs(rest); long fw = 0; double av = 1; if (rs >> fw >> av) known_[a] = {fw, av}; }
       else if (k == "bind") { std::string a, b; f >> a >> b; bound_pk_[a] = b; }
@@ -359,7 +359,7 @@ class Master {
     struct H { std::string name, host; int port; bool trusted; };
     std::string shard; std::vector<H> hs;
     { std::lock_guard<std::mutex> lk(mu_);
-      if (training_ || maintenance_ || !quorum_ || epoch_ >= 0) return;   // (the live model is changing: replicas are only comparable at rest)
+      if (training_ || maintenance_ || !quorum_) return;   // (the live model is changing: replicas are only comparable at rest)
       const auto names = shard_names(c); if (names.empty()) return;
       for (size_t k = 0; k < names.size(); k++) {
         const std::string& s = names[(audit_next_ + k) % names.size()]; std::vector<H> v; long vv = -1; bool same = true;
@@ -603,22 +603,39 @@ class Master {
     for (auto& shard : shard_names(cfg)) { bool any = false; for (auto& [nm, n] : nodes) if (alive(n) && ok_on(n, shard, e)) { any = true; break; } if (!any) return false; }
     return true;
   }
-  void update_epoch_locked() {   // while training: the newest version among those the live nodes hold that every shard can be served at
-    long best = -1;
+  // Which version is served, and in which precision (epoch < 0: the live float model). Float epochs exist while training (the published snapshots); int8 epochs (version | kEpochBit, src/quant.hpp) exist when every shard
+  // has an int8 copy of a version on some live node. With int8 on, the newest complete int8 epoch is served as long as it is not older than what could be served in float - or, while training, for q8_grace_s
+  // seconds after a newer float version appeared (the nodes quantize a new version within seconds; serving does not flap between the two precisions for that). Not training: only the live version itself.
+  static constexpr double q8_grace_s = 60;
+  void update_epoch_locked() {
+    long best_f = -1, best_q = -1;
     if (training_) {
-      std::set<long> cand; for (auto& [nm, n] : nodes) if (alive(n)) { for (auto& [s, v] : n.shards) cand.insert(v); for (auto& [s, vs] : n.sets) cand.insert(vs.begin(), vs.end()); }
-      for (auto it = cand.rbegin(); it != cand.rend(); ++it) if (epoch_complete_locked(*it)) { best = *it; break; }
+      std::set<long> cand; for (auto& [nm, n] : nodes) if (alive(n)) { for (auto& [s, v] : n.shards) cand.insert(v); for (auto& [s, vs] : n.sets) for (long e : vs) if (!q8::is_epoch(e)) cand.insert(e); }
+      for (auto it = cand.rbegin(); it != cand.rend(); ++it) if (epoch_complete_locked(*it)) { best_f = *it; break; }
     }
+    if (int8_) {
+      std::set<long> cq; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [s, vs] : n.sets) for (long e : vs) if (q8::is_epoch(e)) cq.insert(e);
+      for (auto it = cq.rbegin(); it != cq.rend(); ++it) if (epoch_complete_locked(*it)) { best_q = *it; break; }
+    }
+    long best = best_f;
+    if (best_q >= 0) {
+      const long live_v = model_version_locked(), ref = training_ ? (best_f >= 0 ? best_f : live_v) : live_v, vq = q8::epoch_version(best_q);
+      if (vq >= ref) { best = best_q; q8_behind_since_ = 0; }
+      else if (training_) { if (q8_behind_since_ == 0) q8_behind_since_ = now(); if (now() - q8_behind_since_ < q8_grace_s) best = best_q; }
+    } else q8_behind_since_ = 0;
     if (best != epoch_) {
-      if (training_) { if (best >= 0) log("serving the model at version %ld (was %ld)", best, epoch_); else log("no complete version of the model can be served now (was %ld)", epoch_); }
+      if (training_ || int8_) {
+        if (best >= 0) log("serving the model at version %ld%s (was %s)", q8::is_epoch(best) ? q8::epoch_version(best) : best, q8::is_epoch(best) ? ", int8" : "", epoch_ < 0 ? "the live model" : (std::to_string(q8::is_epoch(epoch_) ? q8::epoch_version(epoch_) : epoch_) + (q8::is_epoch(epoch_) ? " int8" : "")).c_str());
+        else if (training_) log("no complete version of the model can be served now (was %ld)", epoch_);
+        else log("serving the live model in float32 again (was int8 version %ld)", q8::epoch_version(epoch_)); }
       epoch_ = best; }
   }
   // The epoch for a route that is being planned: a session keeps its own as long as every shard can still be served at it (its KV caches belong to that
   // version), otherwise it moves to the current one (its caches are cold anyway: the step restarts as a full prefill).
   long pick_epoch_locked(long prev) {
     if (prev >= 0 && epoch_complete_locked(prev)) return prev;
-    if (training_) update_epoch_locked();   // from the views as they are NOW (the once-a-second pass may be stale when snapshots come quickly)
-    return training_ ? epoch_ : -1;
+    if (training_ || int8_) update_epoch_locked();   // from the views as they are NOW (the once-a-second pass may be stale when snapshots come quickly)
+    return epoch_;
   }
   // A worker answered "noepoch <shard> <version>": it no longer holds that version (a snapshot set was deleted, or its live copy moved on). Correct our view of it
   // until its next heartbeat, so the next route avoids it; that is not a failure of the node.
@@ -640,6 +657,8 @@ class Master {
   }
  public:
   void set_advertise(const std::string& a) { advertise_ = a; }
+  bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
+  bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
   bool forgive(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); std::string hit; for (auto& d : distrust_) if (d == id || d.rfind(id, 0) == 0) { hit = d; break; } if (hit.empty()) return false; distrust_.erase(hit); auto it = nodes.find(hit); if (it != nodes.end()) it->second.distrusted = false; dirty_ = true; log("node %s is trusted again (the owner forgave it)", net::disp(hit).c_str()); return true; }
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
@@ -1072,7 +1091,7 @@ class Master {
           release_route_locked(s);
           const long e = pick_epoch_locked(s.epoch);   // while training: the model keeps being served at a published version (a session keeps its own while it can)
           if (!plan_route_locked(bad, s.route, err, e)) throw std::runtime_error("pipeline unavailable: " + err);
-          s.epoch = e; planned_version = e >= 0 ? e : model_version_locked(); if (s.version >= 0 && s.version != planned_version) s.moves++; s.version = planned_version;
+          s.epoch = e; planned_version = e >= 0 ? q8::epoch_version(e) : model_version_locked(); if (s.version >= 0 && s.version != planned_version) s.moves++; s.version = planned_version;
           s.route_ok = true; for (auto& sg : s.route) { nodes[sg.node].sessions++; bool seen = false; for (auto& t : s.touched) if (t.node == sg.node) seen = true; if (!seen) s.touched.push_back(sg); }
           if (pos > 0) prefill = true;   // new route => its KV caches are cold
         } }
@@ -1140,9 +1159,9 @@ class Master {
     }
     Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
-    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", training_ && epoch_ >= 0 ? epoch_ : model_version_locked()).set("training", training_.load());
+    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("int8", int8_).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
-    Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, training_ ? epoch_ : -1); if (!ok) pipe.set("error", err);
+    Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, epoch_); if (!ok) pipe.set("error", err);
       for (auto& seg : segs) { Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); }
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
@@ -1257,6 +1276,7 @@ class DistBackend : public Backend {
       try { out = m_.set_budget(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
+    if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/forgive") { try { const bool had = m_.forgive(Json::parse(body).get("node").s); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/unbind") {   // the owner frees a node ID from the key it is bound to (a node that lost its key file)
       try { const std::string id = Json::parse(body).get("node").s; const bool had = m_.unbind(id); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
