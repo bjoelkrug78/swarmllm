@@ -16,3 +16,4 @@ __pycache__/
 !/models/demo/node0/weights.bin
 build-release/
 dist/
+.nfs*
