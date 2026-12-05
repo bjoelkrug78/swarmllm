@@ -54,4 +54,25 @@ Look: `./synczero ctl status` (the MODEL, TOTALS, RATES lines: size, tokens trai
 - **Backups to a drive you can unplug:** add `--backup-dir /mnt/drive --backup-every 24 --backup-keep 3` to the node's arguments (README, "Backups"): the seed then backs itself up every day, verifies each backup, and keeps the newest three. The drive must not be the one the model lives on. `./synczero backup /path/to/drive` makes one by hand.
 - **Watching it:** `http://127.0.0.1:7080/metrics` in the Prometheus text format (health, nodes, tokens trained and answered, loss, corpus, int8) for Grafana or `curl`; the dashboard is at `/ui`.
 
+## A small computer (4 cores, 16 GB): an example for an Intel Core i5-4690K on Ubuntu
+
+Give it half the memory and all threads but one, start with a small model (the width can grow later: `ctl grow --widen`), and look after the disk. Speed figures are rough estimates, not measurements: low hundreds of training tokens per second for a model of about 25 million parameters, tens for 135 million; `./synczero ctl status` shows the real rate.
+
+1. **The disk.** The model, the corpus and the optimizer state live in `--dir`: put it on the most reliable drive (`sudo apt install smartmontools; sudo smartctl -a /dev/sdX`), and the backups (`--backup-dir`, daily, the newest three kept) on ANOTHER drive.
+2. **Download and check** (section 1): `sha256sum -c ...sha256`, unpack, `./synczero version` must say `arithmetic: portable-1`. The package picks the AVX2 build for this CPU by itself.
+3. **The tokenizer first** (the vocabulary cannot change later; see the README, "Towards a general model"). Recent Ubuntu refuses a global `pip install`: `python3 -m venv ~/venv && . ~/venv/bin/activate && pip install pyarrow`. For a small model learn 16,384 symbols (`synczero tokenizer train tok --vocab 16384 --out general.bpe`): with 32,768 the embeddings and the head would be most of the model.
+4. **Start the node** (on this computer only; section 3 adds the ports for others):
+```
+./synczero node --new --always-on --force-quota \
+    --dir /path/on/the/good/drive/synczero \
+    --threads 3 --ram 8G --disk 300G \
+    --arch llama --d 384 --layers 8 --heads 6 --kv-heads 2 --ctx 256 \
+    --tokenizer general.bpe --replication 2 \
+    --backup-dir /mnt/other-drive --backup-every 24 --backup-keep 3
+```
+`--ff` is chosen for you (1024). Back up `<dir>/owner.key` at once. With one node and `--replication 2` the swarm may show yellow until a second node joins.
+5. **Text and training:** `scripts/corpus_feed.py --dry-run`, then without `--dry-run` (Ctrl+C stops it, running it again goes on); `./synczero ctl train on --batch 16 --lr 1e-3 --grow` (a batch of 16, not 64: a step of 64 sequences takes far too long on three threads).
+6. **Start by itself after a reboot:** `./synczero service install`, then `loginctl enable-linger $USER` so that the user service runs without anyone logged in.
+7. **Let others join, later:** add `--advertise NAME_OR_IP --port 7100 --control-port 7000 --http-port 7080` (the node asks the router to forward the ports by UPnP and says so in its log - look for "is forwarded by the router"; if it does not, forward them by hand; with `ufw` on: `sudo ufw allow 7100,7000,7080/tcp`), and hand out `./synczero link --host NAME --port 7100`. The leader's dashboard and `/metrics` answer only machines on private addresses; `/status` and `/health` answer everybody.
+
 If something looks wrong: `./synczero ctl status` first, then the node's log (the terminal, or `~/.synczero/service.log` when it runs as a service).
