@@ -1123,7 +1123,8 @@ class Worker {
     if (sid) { sp = get_session(sid, cf); sl = std::unique_lock<std::mutex>(sp->m);
       if (sp->epoch != epoch) { if (pos > 0) return "nocache: the session was started on another epoch"; sp->epoch = epoch; } }   // KV caches only mean something for the model they were computed with
     KVLayer tmpkv;   // sid == 0: stateless call, throwaway cache
-    std::vector<float> x((size_t)n * d); size_t i = 0; std::string err;
+    const bool first_group = shard_is_group(names[0]); const size_t Wf = first_group ? (size_t)moe_fw(cf) : (size_t)d;   // (a block whose experts are in group shards travels as an open record, src/model.hpp)
+    std::vector<float> x((size_t)n * d), rec; bool open = false; size_t i = 0; std::string err;
     if (names.size() > 1) cache_.prefetch(acq(names[1]), ring);
     if (names[0] == "emb") {
       if (in.size() != (size_t)n * 4) return "bad token payload";
@@ -1132,8 +1133,8 @@ class Worker {
       auto ls = cache_.acquire(acq("emb"), ring, err); if (!ls) return acquire_err(err, "emb", epoch);
       embed_forward(cf, ls.ws->data("tok_emb"), cf.llama() ? nullptr : ls.ws->data("pos_emb"), tok.data(), n, x.data(), pos); i = 1;
     } else {
-      if (in.size() != (size_t)n * d * 4) return "bad activation payload";
-      memcpy(x.data(), in.data(), in.size());
+      if (in.size() != (size_t)n * Wf * 4) return "bad activation payload";
+      if (first_group) { rec.resize((size_t)n * Wf); memcpy(rec.data(), in.data(), in.size()); open = true; } else memcpy(x.data(), in.data(), in.size());
     }
     for (; i < names.size(); i++) {
       const std::string& nm = names[i];
@@ -1142,7 +1143,7 @@ class Worker {
       { const std::string se = shape_err(*ls.ws, cf, nm); if (!se.empty()) return se; }
       auto& ws = *ls.ws;
       if (nm == "head") {
-        if (i + 1 != names.size()) return "head must be the last shard";
+        if (i + 1 != names.size()) return "head must be the last shard"; if (open) return "the head needs the closed stream";
         std::vector<float> lg(cf.vocab); head_last(cf, ws.data("final_norm"), ws.has("lm_head") ? ws.data("lm_head") : nullptr, &x[(size_t)(n - 1) * d], lg.data(), q8_of(ws, "lm_head"));
         out.assign((const char*)lg.data(), lg.size() * 4); return "";
       }
@@ -1151,9 +1152,16 @@ class Worker {
       KVLayer* kv = sp ? &sp->layers[l] : &tmpkv;
       if (pos > kv->len) return "nocache " + std::to_string(kv->len);
       if (sp) { err = ensure_kv(*sp, l, cf); if (!err.empty()) return err; }
-      LayerW w = layer_ws(cf, ws, l);
-      layer_forward_kv(cf, w, x.data(), n, pos, *kv);
+      if (shard_is_group(nm)) {
+        int gl = 0, gi = 0; shard_group(nm, gl, gi); if (!open) return "a group shard needs the record of its block"; MoeAct ma; std::vector<float> xn2b; const bool last = gi + 1 >= cf.groups();
+        moe_group_forward(cf, group_ws(cf, ws, gl, gi), gi * cf.egroup, std::min(cf.experts, (gi + 1) * cf.egroup), rec.data(), n, ma, xn2b, last, x.data()); if (last) open = false; continue;
+      }
+      if (open) return "a block cannot start inside another";
+      const bool front = block_is_front(cf, nm); LayerW w = layer_ws(cf, ws, l, front);
+      if (front) { rec.assign((size_t)n * moe_fw(cf), 0.f); layer_forward_kv(cf, w, x.data(), n, pos, *kv, rec.data()); open = true; }
+      else layer_forward_kv(cf, w, x.data(), n, pos, *kv);
     }
+    if (open) { out.assign((const char*)rec.data(), rec.size() * 4); return ""; }
     out.assign((const char*)x.data(), x.size() * 4); return "";
   }
 
@@ -1182,7 +1190,8 @@ class Worker {
     std::vector<int> ord(B); std::iota(ord.begin(), ord.end(), 0); std::sort(ord.begin(), ord.end(), [&](int a, int b) { return q[a].sid < q[b].sid; });
     std::vector<std::unique_lock<std::mutex>> locks; for (int i : ord) locks.emplace_back(ss[i]->m);   // sid order: no deadlock between overlapping batches
     for (int i = 0; i < B; i++) if (ss[i]->epoch != epoch) { if (q[i].pos > 0) return "nocache: a session was started on another epoch"; ss[i]->epoch = epoch; }
-    std::vector<float> x((size_t)total * d); std::string err; size_t i = 0;
+    const bool first_group = shard_is_group(names[0]); const size_t Wf = first_group ? (size_t)moe_fw(cf) : (size_t)d;   // (an open record when the first shard is a group of experts)
+    std::vector<float> x((size_t)total * d), rec; bool open = false; std::string err; size_t i = 0;
     const char* rows = in.data() + tab; const size_t rowbytes = in.size() - tab;
     if (names.size() > 1) cache_.prefetch(acq(names[1]), ring);
     if (names[0] == "emb") {
@@ -1193,8 +1202,8 @@ class Worker {
       for (int k = 0; k < B; k++) embed_forward(cf, ls.ws->data("tok_emb"), cf.llama() ? nullptr : ls.ws->data("pos_emb"), &tok[row0[k]], q[k].n, &x[(size_t)row0[k] * d], q[k].pos);
       i = 1;
     } else {
-      if (rowbytes != (size_t)total * d * 4) return "bad activation payload";
-      memcpy(x.data(), rows, rowbytes);
+      if (rowbytes != (size_t)total * Wf * 4) return "bad activation payload";
+      if (first_group) { rec.resize((size_t)total * Wf); memcpy(rec.data(), rows, rowbytes); open = true; } else memcpy(x.data(), rows, rowbytes);
     }
     for (; i < names.size(); i++) {
       const std::string& nm = names[i];
@@ -1203,7 +1212,7 @@ class Worker {
       { const std::string se = shape_err(*ls.ws, cf, nm); if (!se.empty()) return se; }
       auto& ws = *ls.ws;
       if (nm == "head") {
-        if (i + 1 != names.size()) return "head must be the last shard";
+        if (i + 1 != names.size()) return "head must be the last shard"; if (open) return "the head needs the closed stream";
         std::vector<float> last((size_t)B * d), lg((size_t)B * cf.vocab);
         for (int k = 0; k < B; k++) memcpy(&last[(size_t)k * d], &x[(size_t)(row0[k + 1] - 1) * d], d * sizeof(float));
         head_rows(cf, ws.data("final_norm"), ws.has("lm_head") ? ws.data("lm_head") : nullptr, last.data(), B, lg.data(), q8_of(ws, "lm_head"));
@@ -1211,6 +1220,11 @@ class Worker {
       }
       if (nm.size() < 2 || nm[0] != 'l' || !isdigit((unsigned char)nm[1])) return "bad shard name " + nm;
       int l = atoi(nm.c_str() + 1); if (l >= cf.layers) return "layer out of range";
+      if (shard_is_group(nm)) {
+        int gl = 0, gi = 0; shard_group(nm, gl, gi); if (!open) return "a group shard needs the record of its block"; MoeAct ma; std::vector<float> xn2b; const bool last = gi + 1 >= cf.groups();
+        moe_group_forward(cf, group_ws(cf, ws, gl, gi), gi * cf.egroup, std::min(cf.experts, (gi + 1) * cf.egroup), rec.data(), total, ma, xn2b, last, x.data()); if (last) open = false; continue;
+      }
+      if (open) return "a block cannot start inside another";
       std::vector<SeqRef> refs(B);
       for (int k = 0; k < B; k++) {
         KVLayer* kv = &ss[k]->layers[l];
@@ -1218,9 +1232,11 @@ class Worker {
         err = ensure_kv(*ss[k], l, cf); if (!err.empty()) return err;
         refs[k] = SeqRef{q[k].n, q[k].pos, kv};
       }
-      LayerW w = layer_ws(cf, ws, l);
-      layer_forward_kv_multi(cf, w, x.data(), refs);
+      const bool front = block_is_front(cf, nm); LayerW w = layer_ws(cf, ws, l, front);
+      if (front) { rec.assign((size_t)total * moe_fw(cf), 0.f); layer_forward_kv_multi(cf, w, x.data(), refs, rec.data()); open = true; }
+      else layer_forward_kv_multi(cf, w, x.data(), refs);
     }
+    if (open) { out.assign((const char*)rec.data(), rec.size() * 4); return ""; }
     out.assign((const char*)x.data(), x.size() * 4); return "";
   }
 
@@ -1322,9 +1338,15 @@ class Worker {
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
     if (shard.size() < 2 || shard[0] != 'l' || !isdigit((unsigned char)shard[1])) return "";
     const int l = atoi(shard.c_str() + 1);
-    if (cf.moe()) {   // a router and E experts (float32 in every copy), attention matrices float or int8
+    if (shard_is_group(shard)) {   // a group shard: only its experts
+      int gl = 0, gi = 0; shard_group(shard, gl, gi); const int e0 = gi * cf.egroup, e1 = std::min(cf.experts, (gi + 1) * cf.egroup); if (e0 >= cf.experts) return "no such group shard " + shard;
+      for (int e : {e0, e1 - 1}) { const std::string n = ename(cf, gl, e, "w1"); if (!(ws.has(n + ".q") ? ws.numel(n + ".q") == q8::qfloats(cf.d, cf.ff) : ws.has(n) && ws.numel(n) == (size_t)cf.d * cf.ff)) return "shard " + shard + " has another shape than the model (a replica that has not been repaired yet?)"; }
+      return "";
+    }
+    if (cf.moe()) {   // a router and E experts (float32 in every copy; in group shards: the router only), attention matrices float or int8
       const size_t dd = (size_t)cf.d; const std::string bad = "shard " + shard + " has another shape than the model (a replica that has not been repaired yet?)";
-      if (!(ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && (ws.has(ename(cf, l, cf.experts - 1, "w1")) || ws.has(ename(cf, l, cf.experts - 1, "w1") + ".q")) && (ws.has(ename(cf, l, 0, "w1") + ".q") ? ws.numel(ename(cf, l, 0, "w1") + ".q") == q8::qfloats(cf.d, cf.ff) : ws.numel(ename(cf, l, 0, "w1")) == dd * cf.ff))) return bad;
+      auto expert_ok = [&]() { const std::string last = ename(cf, l, cf.experts - 1, "w1"), first = ename(cf, l, 0, "w1"); if (!(ws.has(last) || ws.has(last + ".q"))) return false; return ws.has(first + ".q") ? ws.numel(first + ".q") == q8::qfloats(cf.d, cf.ff) : ws.numel(first) == dd * cf.ff; };
+      if (!(ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && (cf.egroup > 0 || expert_ok()))) return bad;
       const std::string qkv = lname(l, "wqkv"); if (ws.has(qkv + ".q")) return ws.numel(qkv + ".q") == q8::qfloats(cf.d, cf.qkv_w()) && ws.numel(qkv + ".s") == q8::sfloats(cf.qkv_w()) ? "" : bad;
       return ws.numel(qkv) == dd * cf.qkv_w() ? "" : bad;
     }
@@ -1353,9 +1375,22 @@ class Worker {
   }
   float* grad(const std::string& tensor, size_t n) { auto& v = tgrad_[tensor]; if (v.size() != n) v.assign(n, 0.f); return v.data(); }
   static QW q8_of(WeightStore& ws, const std::string& n) { return ws.has(n + ".q") ? QW{(const int8_t*)ws.data(n + ".q"), ws.data(n + ".s")} : QW{}; }
-  static LayerW layer_ws(const Config& cf, WeightStore& ws, int l) { return layer_wq(cf, l, [&](const std::string& n) { return ws.data(n); }, [&](const std::string& n) { return q8_of(ws, n); }); }   // float or int8, as the file has it
-  static LayerW layer_weights(const Config& cf, WeightStore& ws, int l) { return layer_w(cf, l, [&](const std::string& n) { return ws.data(n); }); }
-  LayerG layer_grads(const Config& cf, WeightStore& ws, int l) { return layer_g(cf, l, [&](const std::string& n) { return grad(n, ws.numel(n)); }); }
+  static LayerW layer_ws(const Config& cf, WeightStore& ws, int l, bool front = false) { return layer_wq(cf, l, [&](const std::string& n) { return ws.data(n); }, [&](const std::string& n) { return q8_of(ws, n); }, front); }
+  static LayerW group_ws(const Config& cf, WeightStore& ws, int l, int g) { return layer_wg(cf, l, g, [&](const std::string& n) { return ws.data(n); }, [&](const std::string& n) { return q8_of(ws, n); }); }   // float or int8, as the file has it
+  static LayerW layer_weights(const Config& cf, WeightStore& ws, int l, bool front = false) { return layer_w(cf, l, [&](const std::string& n) { return ws.data(n); }, front); }
+  LayerG layer_grads(const Config& cf, WeightStore& ws, int l, bool front = false) { return layer_g(cf, l, [&](const std::string& n) { return grad(n, ws.numel(n)); }, front); }
+  static LayerW group_weights(const Config& cf, WeightStore& ws, int l, int g) { return layer_wg(cf, l, g, [&](const std::string& n) { return ws.data(n); }, [](const std::string&) { return QW{}; }); }
+  LayerG group_grads(const Config& cf, WeightStore& ws, int l, int g) { return layer_gg(cf, l, g, [&](const std::string& n) { return grad(n, ws.numel(n)); }); }
+  // What a hop of a chain takes in and gives out, in floats per row: d for the ordinary stream, moe_fw / moe_bw for the open record of a block whose experts are in group shards (src/model.hpp) when the hop
+  // starts or ends in the middle of such a block. in / out: forward; bin / bout: backward (the gradient at the hop's output / input).
+  struct HopW { int in, out, bin, bout; bool first_group, last_open; };
+  static HopW hop_widths(const Config& cf, const std::vector<std::string>& names) {
+    HopW h{cf.d, cf.d, cf.d, cf.d, false, false}; if (names.empty()) return h;
+    h.first_group = shard_is_group(names.front()); const std::string& z = names.back(); int l = 0, g = 0;
+    h.last_open = block_is_front(cf, z) || (shard_is_group(z) && (shard_group(z, l, g), g + 1 < cf.groups()));
+    if (h.first_group) { h.in = moe_fw(cf); h.bout = moe_bw(cf); } if (h.last_open) { h.out = moe_fw(cf); h.bin = moe_bw(cf); }
+    return h;
+  }
   void clear_staged() {
     for (auto& e : fs::directory_iterator(o_.dir + "/shards")) if (e.path().extension() == ".next") fs::remove(e.path());
     std::lock_guard<std::mutex> lk(rmu_); std::error_code ec; if (!ramdir_.empty()) for (auto& e : fs::directory_iterator(ramdir_, ec)) if (e.path().extension() == ".next") fs::remove(e.path(), ec);
@@ -1381,7 +1416,8 @@ class Worker {
     auto sp = parse_specs(specs); if (sp.empty()) return "no shards";
     if (S < 1 || T < 1 || T > cf.ctx) return "bad batch shape";
     const size_t rows = (size_t)S * T, d = cf.d; const bool has_emb = sp.front().first == "emb", last = rest == "-";
-    const size_t isz = has_emb ? rows * 4 : rows * d * 4;
+    std::vector<std::string> hn; for (auto& q : sp) if (q.first != "emb" && q.first != "head") hn.push_back(q.first); const HopW hw = hop_widths(cf, hn);
+    const size_t isz = has_emb ? rows * 4 : rows * hw.in * 4;
     if (in.size() != isz + rows * 4) return "bad chain payload";   // [this hop's input][the targets, which travel along to the last hop]
     float scale; memcpy(&scale, &scale_bits, 4);
     if (last) {
@@ -1401,7 +1437,7 @@ class Worker {
     const std::string pl = act + tgt;
     auto r = net::rpc(f[1], atoi(f[2].c_str()), line, &pl, 2000, 600000);   // the next hop does ITS forward, everything after it, and its backward; no lock of ours is held
     if (!r.ok) return r.line.rfind("ERR @", 0) == 0 ? r.line.substr(4) : "@" + f[0] + ": " + r.line.substr(0, 200);
-    if (r.payload.size() != (size_t)S * 4 + rows * d * 4) return "@" + f[0] + ": bad reply size";
+    if (r.payload.size() != (size_t)S * 4 + rows * hw.bin * 4) return "@" + f[0] + ": bad reply size";
     if (!turns_.wait(rid, g, h, 1, m)) return "stale attempt";
     std::string dx; err = train_chain(1, cf, specs, S, T, scale, hop_in + r.payload.substr((size_t)S * 4), dx, rid); turns_.pass(rid, g, h, 1);
     if (!err.empty()) return err;
@@ -1422,40 +1458,61 @@ class Worker {
     const bool has_emb = names.front() == "emb", has_head = names.back() == "head";
     if ((mode == 2) != has_head) return mode == 2 ? "TSTEP needs a chain that ends with head" : "a chain with head must use TSTEP";
     const size_t k0 = has_emb ? 1 : 0, k1 = names.size() - (has_head ? 1 : 0);
+    const HopW hw = hop_widths(cf, std::vector<std::string>(names.begin() + (long)k0, names.begin() + (long)k1)); const int Wf = hw.in;   // (the shards between emb and head decide what flows in and out)
     for (size_t k = k0; k < k1; k++) if (names[k].size() < 2 || names[k][0] != 'l' || !isdigit((unsigned char)names[k][1]) || atoi(names[k].c_str() + 1) >= cf.layers) return "bad shard " + names[k];
     size_t off = 0; std::vector<int32_t> tok, tg; std::vector<float> xin, dy;
     if (has_emb) { if (in.size() < rows * 4) return "bad token payload"; tok.resize(rows); memcpy(tok.data(), in.data(), rows * 4); off = rows * 4; for (int t : tok) if (t < 0 || t >= cf.vocab) return "token out of range"; }
-    else { if (in.size() < rows * d * 4) return "bad activation payload"; xin.resize(rows * d); memcpy(xin.data(), in.data(), rows * d * 4); off = rows * d * 4; }
-    if (mode == 1) { if (in.size() != off + rows * d * 4) return "bad gradient payload"; dy.resize(rows * d); memcpy(dy.data(), in.data() + off, rows * d * 4); }
+    else { if (in.size() < rows * Wf * 4) return "bad activation payload"; xin.resize(rows * Wf); memcpy(xin.data(), in.data(), rows * Wf * 4); off = rows * Wf * 4; }
+    if (mode == 1) { if (in.size() != off + rows * hw.bin * 4) return "bad gradient payload"; dy.resize(rows * hw.bin); memcpy(dy.data(), in.data() + off, rows * hw.bin * 4); }
     else if (mode == 2) { if (in.size() != off + rows * 4) return "bad target payload"; tg.resize(rows); memcpy(tg.data(), in.data() + off, rows * 4); for (int t : tg) if (t < 0 || t >= cf.vocab) return "target out of range"; }
     else if (in.size() != off) return "bad payload size";
     std::lock_guard<std::mutex> tl(tmu_);
     if (rid && !turns_.valid(rid)) return "stale attempt";   // a chain of an attempt that was aborted must not touch the gradients of the next one (TZERO/TABORT hold tmu_ while they change the attempt)
-    std::vector<float> outx((mode == 0 || !has_emb) ? rows * d : 0), losses(mode == 2 ? S : 0);
+    std::vector<float> outx(mode == 0 ? rows * hw.out : !has_emb ? rows * hw.bout : 0), losses(mode == 2 ? S : 0);
     for (int s = 0; s < S; s++) {
-      std::vector<float> x((size_t)T * d);
+      std::vector<float> x((size_t)T * d), rec; bool open = false;   // x: the ordinary stream; rec: the open record of a block whose experts are in group shards
       if (has_emb) { auto ls = cache_.acquire("emb#t", ring, err); if (!ls) return err; embed_forward(cf, ls.ws->data("tok_emb"), cf.llama() ? nullptr : ls.ws->data("pos_emb"), &tok[(size_t)s * T], T, x.data(), 0); }
+      else if (hw.first_group) { rec.assign(xin.begin() + (long)((size_t)s * T * Wf), xin.begin() + (long)((size_t)(s + 1) * T * Wf)); open = true; }
       else memcpy(x.data(), &xin[(size_t)s * T * d], (size_t)T * d * 4);
       std::vector<LayerAct> acts(mode == 0 ? 1 : k1 - k0);   // forward-only keeps nothing; backward modes keep this sequence's activations
       for (size_t k = k0; k < k1; k++) {
         auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
-        layer_forward(cf, layer_weights(cf, *ls.ws, atoi(names[k].c_str() + 1)), x.data(), T, acts[mode == 0 ? 0 : k - k0]);
+        LayerAct& ac = acts[mode == 0 ? 0 : k - k0];
+        if (shard_is_group(names[k])) {
+          int gl = 0, gi = 0; shard_group(names[k], gl, gi); if (!open) return "a group shard needs the record of its block";
+          const bool last = gi + 1 >= cf.groups(); moe_group_forward(cf, group_weights(cf, *ls.ws, gl, gi), gi * cf.egroup, std::min(cf.experts, (gi + 1) * cf.egroup), rec.data(), T, ac.moe, ac.xn2, last, x.data()); if (last) open = false;
+        } else if (block_is_front(cf, names[k])) {
+          if (open) return "a block cannot start inside another"; layer_forward(cf, layer_weights(cf, *ls.ws, atoi(names[k].c_str() + 1), true), x.data(), T, ac, true);
+          rec.assign((size_t)T * moe_fw(cf), 0.f); std::vector<float> zero((size_t)T * d, 0.f); moe_pack(cf, ac.x1.data(), ac.xn2.data(), zero.data(), ac.moe, T, rec.data()); open = true;
+        } else {
+          if (open) return "a block cannot start inside another"; layer_forward(cf, layer_weights(cf, *ls.ws, atoi(names[k].c_str() + 1)), x.data(), T, ac);
+        }
       }
-      if (mode == 0) { memcpy(&outx[(size_t)s * T * d], x.data(), (size_t)T * d * 4); continue; }
-      std::vector<float> dx((size_t)T * d);
+      if (mode == 0) { memcpy(&outx[(size_t)s * T * hw.out], open ? (const void*)rec.data() : (const void*)x.data(), (size_t)T * hw.out * 4); continue; }
+      std::vector<float> dx((size_t)T * d); MoeBack mb; bool bopen = false;
       if (mode == 2) {
+        if (open) return "the head needs the closed stream";
         auto ls = cache_.acquire("head#t", ring, err); if (!ls) return err;
         losses[s] = head_loss_backward(cf, ls.ws->data("final_norm"), ls.ws->data("lm_head"), grad("final_norm", ls.ws->numel("final_norm")), grad("lm_head", ls.ws->numel("lm_head")),
                                        x.data(), &tg[(size_t)s * T], T, scale, dx.data());
-      } else memcpy(dx.data(), &dy[(size_t)s * T * d], (size_t)T * d * 4);
+      } else if (hw.last_open) { moe_back_unpack(cf, &dy[(size_t)s * T * hw.bin], T, mb); bopen = true; }
+      else memcpy(dx.data(), &dy[(size_t)s * T * d], (size_t)T * d * 4);
       for (size_t k = k1; k-- > k0;) {
         auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
-        int l = atoi(names[k].c_str() + 1);
-        layer_backward(cf, layer_weights(cf, *ls.ws, l), layer_grads(cf, *ls.ws, l), acts[k - k0], dx.data(), T, scale);
+        int l = atoi(names[k].c_str() + 1); LayerAct& ac = acts[k - k0];
+        if (shard_is_group(names[k])) {
+          int gl = 0, gi = 0; shard_group(names[k], gl, gi); const bool last = gi + 1 >= cf.groups();
+          if (!bopen) { if (!last) return "the gradient of a group shard must arrive as a record"; moe_back_start(cf, dx.data(), T, mb); bopen = true; }
+          moe_experts_backward(cf, group_weights(cf, *ls.ws, gl, gi), group_grads(cf, *ls.ws, gl, gi), gi * cf.egroup, std::min(cf.experts, (gi + 1) * cf.egroup), ac.moe, mb, T);
+        } else if (block_is_front(cf, names[k])) {
+          if (!bopen) return "a block's shard needs the gradient record of its groups";
+          layer_backward(cf, layer_weights(cf, *ls.ws, l, true), layer_grads(cf, *ls.ws, l, true), ac, mb.dy.data(), T, scale, &mb); memcpy(dx.data(), mb.dy.data(), (size_t)T * d * 4); bopen = false;
+        } else layer_backward(cf, layer_weights(cf, *ls.ws, l), layer_grads(cf, *ls.ws, l), ac, dx.data(), T, scale);
       }
       if (has_emb) embed_backward(cf, grad("tok_emb", (size_t)cf.vocab * d), cf.llama() ? nullptr : grad("pos_emb", (size_t)cf.ctx * d), &tok[(size_t)s * T], dx.data(), T);
+      else if (bopen) moe_back_pack(cf, mb, T, &outx[(size_t)s * T * hw.bout]);
       else memcpy(&outx[(size_t)s * T * d], dx.data(), (size_t)T * d * 4);
     }
     out.assign((const char*)losses.data(), losses.size() * 4); out.append((const char*)outx.data(), outx.size() * 4);

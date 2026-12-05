@@ -47,10 +47,12 @@ static void apply_arch(Config& c) {   // --arch and --kv-heads of a new swarm (t
   }
   const int ex = (int)optd("--experts", 0), tk = (int)optd("--topk", 2);   // a mixture of experts: every block's MLP is --experts parallel MLPs, each token uses the best --topk (docs/DESIGN.md, "Mixture of experts")
   if (ex > 0) { if (ex < 2 || ex > 256 || tk < 1 || tk > ex) { fprintf(stderr, "--experts N (2..256) and --topk K (1..N, default 2)\n"); exit(2); } c.experts = ex; c.topk = tk; }
+  const int eg = (int)optd("--expert-group", 0);   // experts per GROUP SHARD: every block's experts are spread over shards of their own (placed on any node), a chain passes a block's record from shard to shard (docs/DESIGN.md)
+  if (eg > 0) { if (ex < 2 || eg >= ex) { fprintf(stderr, "--expert-group G (1..experts-1) needs --experts N\n"); exit(2); } c.egroup = eg; }
 }
 static std::string arch_args(const Config& c) {   // for the `node --new` line that describes a shape
   std::string r = c.llama() ? std::string(" --arch llama") + (c.kvh > 0 && c.kvh != c.heads ? " --kv-heads " + std::to_string(c.kvh) : std::string()) : std::string();
-  if (c.moe()) r += " --experts " + std::to_string(c.experts) + " --topk " + std::to_string(c.topk); return r;
+  if (c.moe()) r += " --experts " + std::to_string(c.experts) + " --topk " + std::to_string(c.topk) + (c.egroup > 0 ? " --expert-group " + std::to_string(c.egroup) : std::string()); return r;
 }
 static bool has_flag(const char* f) { for (auto& a : A) if (a == f) return true; return false; }
 static std::string resolve_http(const std::string& given);   // (below: the leader's API address, from any node's, or found on the network)
@@ -151,7 +153,7 @@ static int cmd_backup() {
   const std::string http = resolve_http(opt("--master", ""));
   std::string err; TrainPause tp; tp.http = http; if (!tp.pause(has_flag("--no-pause"), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config"); if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
-  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0); c.kvh = (int)cj.get("kv_heads").num(0); c.experts = (int)cj.get("experts").num(0); c.topk = (int)cj.get("topk").num(0); if (c.kvh == c.heads) c.kvh = 0;
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0); c.kvh = (int)cj.get("kv_heads").num(0); c.experts = (int)cj.get("experts").num(0); c.topk = (int)cj.get("topk").num(0); c.egroup = (int)cj.get("egroup").num(0); if (c.kvh == c.heads) c.kvh = 0;
   if (st.get("health").s == "red") throw std::runtime_error("the model is not complete (health RED): wake the swarm first - start more nodes");
   backup::Header h; h.id = net::random_id().substr(0, 16); h.swarm_id = st.get("master").get("swarm_id").s; h.created = (long)time(nullptr); h.replication = (int)st.get("replication").num(2); h.weights_only = weights_only; h.corpus = corpus;
   h.config = std::to_string(c.vocab) + " " + std::to_string(c.d) + " " + std::to_string(c.layers) + " " + std::to_string(c.heads) + " " + std::to_string(c.ctx) + " " + ffs(c);
@@ -211,7 +213,7 @@ static int cmd_restore() {
   std::istringstream cs(c.h.config); Config bc; cs >> bc.vocab >> bc.d >> bc.layers >> bc.heads >> bc.ctx >> FfTok{bc};
   const std::string http = resolve_http(opt("--master", "")); Json st = Json::parse(http_call(http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("the leader did not report a model config");
-  if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff || (int)cj.get("arch").num(0) != bc.arch || (int)cj.get("experts").num(0) != bc.experts || (cj.get("kv_heads").num(0) != 0 && (int)cj.get("kv_heads").num(0) != bc.kv_heads())) {
+  if ((int)cj.get("vocab").num() != bc.vocab || (int)cj.get("d").num() != bc.d || (int)cj.get("layers").num() != bc.layers || (int)cj.get("heads").num() != bc.heads || (int)cj.get("ctx").num() != bc.ctx || (int)cj.get("ff").num() != bc.ff || (int)cj.get("arch").num(0) != bc.arch || (int)cj.get("experts").num(0) != bc.experts || (int)cj.get("egroup").num(0) != bc.egroup || (cj.get("kv_heads").num(0) != 0 && (int)cj.get("kv_heads").num(0) != bc.kv_heads())) {
     fprintf(stderr, "the swarm's model has another shape than the backup's (swarm %s; backup d=%d layers=%d heads=%d ctx=%d ff=%d).\nA swarm of the backup's shape: synczero node --new --d %d --layers %d --heads %d --ctx %d --ff %d%s ...\n", cj.dump().c_str(), bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, bc.d, bc.layers, bc.heads, bc.ctx, bc.ff, arch_args(bc).c_str()); return 1; }
   { std::string bt; for (auto& m : c.manifest) if (m.kind == "meta" && m.name == "tokenizer.bpe") { auto f = c.files.find("meta/tokenizer.bpe"); if (f != c.files.end()) backup::read_file(f->second, bt); }
     bpe::Tokenizer btk; const std::string have = !bt.empty() && bpe::Tokenizer::parse(bt, btk) ? btk.hash() : "", want = st.get("master").get("tokenizer").is_null() ? "" : st.get("master").get("tokenizer").get("hash").s;
@@ -426,7 +428,7 @@ static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0f
 static int cmd_pull(const std::string& local_dir, const std::string& master_http) {
   Json st = Json::parse(http_call(master_http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
-  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0); c.kvh = (int)cj.get("kv_heads").num(0); c.experts = (int)cj.get("experts").num(0); c.topk = (int)cj.get("topk").num(0); if (c.kvh == c.heads) c.kvh = 0;
+  Config c; c.vocab = (int)cj.get("vocab").num(); c.d = (int)cj.get("d").num(); c.layers = (int)cj.get("layers").num(); c.heads = (int)cj.get("heads").num(); c.ctx = (int)cj.get("ctx").num(); c.ff = (int)cj.get("ff").num(); c.arch = (int)cj.get("arch").num(0); c.kvh = (int)cj.get("kv_heads").num(0); c.experts = (int)cj.get("experts").num(0); c.topk = (int)cj.get("topk").num(0); c.egroup = (int)cj.get("egroup").num(0); if (c.kvh == c.heads) c.kvh = 0;
   if (!std::filesystem::exists(local_dir + "/cluster.txt")) Cluster::create(local_dir, c, 1);
   if (!st.get("master").get("tokenizer").is_null()) { const std::string txt = http_call(master_http, "GET", "/tokenizer"); std::ofstream(tokenizer_file(local_dir), std::ios::binary) << txt; }   // a model that reads tokens comes with its tokenizer
   Cluster cl; cl.open(local_dir); Model m(cl.cfg, cl.resolver());

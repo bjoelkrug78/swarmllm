@@ -1226,7 +1226,7 @@ class Master {
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
     perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);
-    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff).set("arch", cfg.arch).set("kv_heads", cfg.kv_heads()).set("experts", cfg.experts).set("topk", cfg.topk);
+    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff).set("arch", cfg.arch).set("kv_heads", cfg.kv_heads()).set("experts", cfg.experts).set("topk", cfg.topk).set("egroup", cfg.egroup);
     Json net = Json::object();
     net.set("nodes_alive", nalive).set("nodes_total", nodes.size()).set("nodes_listed", listed_alive + listed_dead).set("machines", machines.size()).set("threads_configured", net_threads).set("hw_threads_total", net_hw)
         .set("disk_quota_bytes", total_quota).set("disk_quota_unlimited_nodes", unlimited).set("disk_used_bytes", net_used)

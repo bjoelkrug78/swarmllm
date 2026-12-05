@@ -412,7 +412,7 @@ class DistTrainer {
     const Hold h = hold_; hold_ = Hold::None;
     if (h == Hold::Serving) set_training(false); else if (h == Hold::Maintenance) set_maintenance(false);
   }
-  void read_config(const Json& st) { const Json& c = st.get("config"); cfg_.vocab = (int)c.get("vocab").num(); cfg_.d = (int)c.get("d").num(); cfg_.layers = (int)c.get("layers").num(); cfg_.heads = (int)c.get("heads").num(); cfg_.ctx = (int)c.get("ctx").num(); cfg_.ff = (int)c.get("ff").num(); cfg_.arch = (int)c.get("arch").num(0); cfg_.kvh = (int)c.get("kv_heads").num(0); cfg_.experts = (int)c.get("experts").num(0); cfg_.topk = (int)c.get("topk").num(0); if (cfg_.kvh == cfg_.heads) cfg_.kvh = 0; }
+  void read_config(const Json& st) { const Json& c = st.get("config"); cfg_.vocab = (int)c.get("vocab").num(); cfg_.d = (int)c.get("d").num(); cfg_.layers = (int)c.get("layers").num(); cfg_.heads = (int)c.get("heads").num(); cfg_.ctx = (int)c.get("ctx").num(); cfg_.ff = (int)c.get("ff").num(); cfg_.arch = (int)c.get("arch").num(0); cfg_.kvh = (int)c.get("kv_heads").num(0); cfg_.experts = (int)c.get("experts").num(0); cfg_.topk = (int)c.get("topk").num(0); cfg_.egroup = (int)c.get("egroup").num(0); if (cfg_.kvh == cfg_.heads) cfg_.kvh = 0; }
   std::string cfgs() const { return std::to_string(cfg_.vocab) + " " + std::to_string(cfg_.d) + " " + std::to_string(cfg_.layers) + " " + std::to_string(cfg_.heads) + " " + std::to_string(cfg_.ctx) + " " + ffs(cfg_); }
   std::string specs(const Hop& h) const { std::string r; for (auto& s : h.shards) r += (r.empty() ? "" : ",") + s + "@" + std::to_string(ver_.at(s)); return r; }
   static unsigned bits(float f) { unsigned u; memcpy(&u, &f, 4); return u; }

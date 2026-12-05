@@ -274,6 +274,7 @@ inline void moe_mlp_backward(const Config& c, const LayerW& w, const LayerG& g, 
 // x = x1 + partial. Backwards the record is [dy | dxn2 so far | dgate] (2 d + topk): the groups run in reverse and the block's shard finishes with the router.
 inline int moe_fw(const Config& c) { return 3 * c.d + 2 * c.topk; }
 inline int moe_bw(const Config& c) { return 2 * c.d + c.topk; }
+inline bool block_is_front(const Config& c, const std::string& n) { return c.moe() && c.egroup > 0 && n.size() > 1 && n[0] == 'l' && isdigit((unsigned char)n[1]) && n.find('g') == std::string::npos; }   // "l3" of a swarm with group shards
 inline bool shard_is_group(const std::string& n) { return n.size() > 3 && n[0] == 'l' && isdigit((unsigned char)n[1]) && n.find('g') != std::string::npos; }   // "l3g1"
 inline void shard_group(const std::string& n, int& l, int& g) { l = atoi(n.c_str() + 1); g = atoi(n.c_str() + n.find('g') + 1); }
 inline void moe_pack(const Config& c, const float* x1, const float* xn2, const float* partial, const MoeAct& m, int R, float* rec) {
@@ -348,7 +349,7 @@ struct SeqRef { int n, pos; KVLayer* kv; };
 // memory/disk-bandwidth bound: extra rows are nearly free) - while attention stays per sequence over its own
 // KV cache. Row-wise arithmetic is unchanged, so results are bit-identical to running sequences one by one.
 // Prefill = pos 0, n = prompt; decode = n = 1. Rows of all sequences are stored back to back in x.
-[[gnu::noinline]] inline void layer_forward_kv_multi(const Config& c, const LayerW& w, float* x, const std::vector<SeqRef>& seqs) {
+[[gnu::noinline]] inline void layer_forward_kv_multi(const Config& c, const LayerW& w, float* x, const std::vector<SeqRef>& seqs, float* front_rec = nullptr) {   // front_rec (experts in group shards): stop after the router and write the open record there (x is not changed)
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, S = (int)seqs.size(), KH = c.kv_heads(), G = H / KH, kvd = c.kvd(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   std::vector<int> row0(S + 1, 0); for (int i = 0; i < S; i++) row0[i + 1] = row0[i] + seqs[i].n;
@@ -374,7 +375,7 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   gemm_w(o.data(), w.wo, w.qwo, tmp.data(), R, d, d);
   for (size_t i = 0; i < x1.size(); i++) x1[i] = x[i] + tmp[i];
   rms_fwd(x1.data(), w.norm2, xn2.data(), r2.data(), R, d);
-  if (c.moe()) { MoeAct ma; moe_mlp_forward(c, w, xn2.data(), R, tmp.data(), ma); }
+  if (c.moe()) { MoeAct ma; if (front_rec) { moe_front(c, w, xn2.data(), R, ma); std::vector<float> zero((size_t)R * d, 0.f); moe_pack(c, x1.data(), xn2.data(), zero.data(), ma, R, front_rec); return; } moe_mlp_forward(c, w, xn2.data(), R, tmp.data(), ma); }
   else {
   gemm_w(xn2.data(), w.w1, w.qw1, h1.data(), R, ff, d);
   if (c.llama()) { std::vector<float> h3((size_t)R * ff); gemm_w(xn2.data(), w.w3, w.qw3, h3.data(), R, ff, d); for (size_t i = 0; i < h1.size(); i++) h1[i] = silu1(h1[i]) * h3[i]; }
@@ -384,8 +385,8 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   for (size_t i = 0; i < x1.size(); i++) x[i] = x1[i] + tmp[i];
 }
 // One sequence: n new rows at positions pos.. (decode n=1, prefill pos=0).
-inline void layer_forward_kv(const Config& c, const LayerW& w, float* x, int n, int pos, KVLayer& kv) {
-  layer_forward_kv_multi(c, w, x, {SeqRef{n, pos, &kv}});
+inline void layer_forward_kv(const Config& c, const LayerW& w, float* x, int n, int pos, KVLayer& kv, float* front_rec = nullptr) {
+  layer_forward_kv_multi(c, w, x, {SeqRef{n, pos, &kv}}, front_rec);
 }
 [[gnu::noinline]] inline void embed_forward(const Config& c, const float* tok_emb, const float* pos_emb, const int* tok, int T, float* x, int pos0 = 0) {
   for (int t = 0; t < T; t++) for (int j = 0; j < c.d; j++) x[(size_t)t * c.d + j] = pos_emb ? tok_emb[(size_t)tok[t] * c.d + j] + pos_emb[(size_t)(pos0 + t) * c.d + j] : tok_emb[(size_t)tok[t] * c.d + j];
@@ -428,9 +429,9 @@ template <class F, class Q> inline void moe_experts_w(const Config& c, int l, in
   for (int e = e0; e < e1; e++) { ex(e, "w1", w.ew1, w.eq1); ex(e, "w2", w.ew2, w.eq2); if (c.llama()) ex(e, "w3", w.ew3, w.eq3); }
 }
 // All the weights of block l as ONE process holds them (a mixture's router and every expert, wherever its shard is called).
-template <class F> inline LayerW layer_w(const Config& c, int l, F get) {
+template <class F> inline LayerW layer_w(const Config& c, int l, F get, bool front = false) {
   const bool mo = c.moe(); LayerW w{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), mo ? nullptr : get(lname(l, "w1")), mo ? nullptr : get(lname(l, "w2")), c.llama() && !mo ? get(lname(l, "w3")) : nullptr};
-  w.layer = l; if (mo) { w.router = get(lname(l, "router")); moe_experts_w(c, l, 0, c.experts, get, [](const std::string&) { return QW{}; }, w); }
+  w.layer = l; if (mo) { w.router = get(lname(l, "router")); if (!front) moe_experts_w(c, l, 0, c.experts, get, [](const std::string&) { return QW{}; }, w); }
   return w;
 }
 // Like layer_w, for weights that may be int8: getq(name) returns the int8 matrix of that tensor if there is one (then the float pointer stays null). The router stays float32.
