@@ -722,7 +722,9 @@ static int cmd_islands_replay() {
   printf("replayed %ld arrivals (version %ld) into %s\n", n, co.version(), out.c_str()); return 0;
 }
 // synczero islands serve --master HOST:PORT --islands N [--port 7200] [--host 0.0.0.0] [--allow KEY,KEY...|--allow-any] [--outer-lr 1.0] [--momentum 0.5] [--stale-alpha 0.5] [--publish-every 20] [--max-arrivals N] [--dir WORK] [--keep-deltas DIR] [--max-stale N]
+static int cmd_islands_serve_holders();
 static int cmd_islands_serve() {
+  if (has_flag("--at-holders")) return cmd_islands_serve_holders();
   const std::string work = opt("--dir", os::home_dir() + "/.synczero/islands"), http = resolve_http(opt("--master", "")); std::filesystem::create_directories(work);
   const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "synczero islands serve needs the owner's key (it publishes the model into the swarm): --owner-key FILE or $SYNCZERO_OWNER_KEY\n"); return 2; }
   net::set_identity(*ok);   // islands check the coordinator by the OWNER's key (--coordinator-key)
@@ -747,6 +749,32 @@ static int cmd_islands_serve() {
     if (publish_every > 0 && arr - published >= publish_every) publish("periodic"); if (max_arrivals > 0 && arr >= max_arrivals) break; }
   g_islands_stop = true; srv.join(); sock::close(ls); publish("final");
   printf("[islands] done: %ld arrivals, %.0f training tokens, version %ld\n", co.arrivals(), co.tokens(), co.version()); return 0;
+}
+// synczero islands serve --at-holders ...: the same coordinator protocol, but the outer step is applied WHERE THE SHARDS LIVE (src/dtrain.hpp, outer mode): this process keeps no model and no momentum; it queues the arrivals,
+// serves pulls from the model the swarm serves (its last snapshot, every --publish-every arrivals) and runs the swarm's trainer in outer mode. Same options as without --at-holders; the model stays in service throughout.
+static int cmd_islands_serve_holders() {
+  const std::string work = opt("--dir", os::home_dir() + "/.synczero/islands"), http = resolve_http(opt("--master", "")); std::filesystem::create_directories(work);
+  const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "synczero islands serve needs the owner's key (it trains the swarm's model): --owner-key FILE or $SYNCZERO_OWNER_KEY\n"); return 2; }
+  net::set_identity(*ok);
+  const int N = std::max(1, (int)optd("--islands", 2)), port = (int)optd("--port", 7200); const long publish_every = std::max(1L, (long)optd("--publish-every", 10)), max_arrivals = (long)optd("--max-arrivals", 0);
+  printf("islands (experimental), outer step at the shard holders: coordinator for %d islands\n", N); fflush(stdout);
+  const std::string gdir = work + "/config"; std::filesystem::remove_all(gdir); cmd_pull(gdir, http);   // (once: the model's shape and tokenizer; the weights come from the swarm at every pull)
+  Cluster cl0; cl0.open(gdir, true); const Config cfg = cl0.cfg; std::string tok; { std::ifstream f(tokenizer_file(gdir), std::ios::binary); if (f) tok.assign(std::istreambuf_iterator<char>(f), {}); }
+  auto pull = [&](std::string& w) -> bool { const std::string d = work + "/pulled"; try { std::filesystem::remove_all(d); cmd_pull(d, http); Cluster cl; cl.open(d, true); Model m(cl.cfg, cl.resolver()); w = islands::pack_weights(cl.cfg, [&](const std::string& n) { return (const float*)m.W(n); }); return true; } catch (std::exception& e) { fprintf(stderr, "[islands] cannot pull the model: %s\n", e.what()); return false; } };
+  islands::HolderFront front(cfg, tok, pull);
+  { std::string a = opt("--allow", ""), k; for (size_t i = 0; i <= a.size(); i++) { if (i == a.size() || a[i] == ',') { if (k.size() == 64) front.allow.insert(k); else if (!k.empty()) { fprintf(stderr, "--allow: '%s' is not a key (64 hex characters)\n", k.c_str()); return 2; } k.clear(); } else k += a[i]; } }
+  front.allow_any = has_flag("--allow-any"); front.max_arrivals = max_arrivals; front.delta_dir = opt("--keep-deltas", ""); if (!front.delta_dir.empty()) std::filesystem::create_directories(front.delta_dir);
+  front.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
+  front.on_done = [] { DistTrainer::request_stop(); };
+  const int ls = net::listen_on(opt("--host", "0.0.0.0"), port); if (ls < 0) { perror("islands: listen"); return 1; }
+  printf("[islands] listening on port %d; coordinator key %s (islands pass it as --coordinator-key)\n", net::bound_port(ls), ok->pk_hex().c_str());
+  if (!front.allow_any && front.allow.empty()) printf("[islands] nobody is allowed yet: an island prints its key when it starts; add it with --allow KEY (or --allow-any on a network you trust)\n");
+  fflush(stdout); sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; DistTrainer::request_stop(); });
+  std::thread srv([&] { islands::run_server(front, ls, g_islands_stop); });
+  DTrainOpts o; o.master = http; o.steps = 0; o.ram = true; o.snapshot_every = (int)publish_every; o.outer = &front; o.outer_p = islands::OuterParams{(float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5), N, (long)optd("--max-stale", 0)}; o.trainer = "islands";
+  const int rc = DistTrainer(o).run();
+  g_islands_stop = true; srv.join(); sock::close(ls);
+  printf("[islands] done: %ld arrivals, %.0f training tokens, version %ld\n", front.arrivals(), front.tokens(), front.version()); return rc;
 }
 // synczero island --coordinator HOST:PORT --data FILE_OR_DIR [--id NAME] [--local-steps 25] [--rounds 0] [--batch 4] [--lr 3e-3] [--f32] [--coordinator-key KEY] [--key FILE] [--delay-ms N]
 static int cmd_island() {

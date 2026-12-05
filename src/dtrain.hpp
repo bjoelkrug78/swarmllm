@@ -27,12 +27,15 @@
 #include "json.hpp"
 #include "net.hpp"
 #include "shards.hpp"
+#include "islands.hpp"
 #include "signals.hpp"
 #include "train.hpp"
 
 namespace swarm {
+using islands::OuterArrival; using islands::OuterFeed; using islands::OuterParams;
 
 struct DTrainOpts {
+  OuterFeed* outer = nullptr; OuterParams outer_p;   // outer mode (see above); steps must be 0 (a standing run)
   std::string master = "127.0.0.1:" + std::to_string(net::default_http_port()), data;   // data: the corpus on THIS machine (a file, or a directory of files); empty: the corpus that lives in the swarm (synczero data add)
   int steps = 100, batch = 8, retries = 6, log_every = 1, stop_after = 0;   // stop_after: pause after this step (the schedule still covers `steps`); run again to continue
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
@@ -61,8 +64,8 @@ class DistTrainer {
     const bool standing = o_.steps <= 0;
     if (standing && !o_.ram) { fprintf(stderr, "--steps 0 (a standing run) needs the training state in RAM: drop --no-ram\n"); return 1; }
     g_stop.store(false); g_active.store(true); struct Active { ~Active() { g_active.store(false); } } active;   // (a standing run is ended by SIGINT / SIGTERM, taken by one thread - see request_stop())
-    swarm_data_ = o_.data.empty();   // no --data: train on the corpus that lives in the swarm; the workers fetch the windows, this process never holds the text
-    std::string data, corpus_sig; if (!swarm_data_) { data = load_corpus(o_.data); corpus_sig = corpus_signature(o_.data); }
+    swarm_data_ = o_.data.empty() && !o_.outer;   // no --data: train on the corpus that lives in the swarm; the workers fetch the windows, this process never holds the text
+    std::string data, corpus_sig; if (!swarm_data_ && !o_.outer) { data = load_corpus(o_.data); corpus_sig = corpus_signature(o_.data); }
     Json st; try { st = status(); } catch (LeaderLost& e) { fprintf(stderr, "cannot reach the master: %s\n", e.what()); return 1; }
     read_config(st);
     if (!load_tokenizer(st)) { fprintf(stderr, "cannot get the swarm's tokenizer from the leader (or it does not fit the model's vocabulary)\n"); return 1; }
@@ -81,11 +84,12 @@ class DistTrainer {
     const int T = cfg_.ctx;
     if (swarm_data_) { std::string e; if (!load_layout(e)) { fprintf(stderr, "no corpus to train on: %s\n(give --data FILE, or put a corpus into the swarm first: synczero data add FILE)\n", e.c_str()); return 1; } }
     const size_t total = swarm_data_ ? layout_.total : data.size();
-    if ((int)total < 4 * (T + 1)) { fprintf(stderr, "need %s with at least %d bytes\n", swarm_data_ ? "a corpus in the swarm" : "--data", 4 * (T + 1)); return 1; }
+    if (!o_.outer && (int)total < 4 * (T + 1)) { fprintf(stderr, "need %s with at least %d bytes\n", swarm_data_ ? "a corpus in the swarm" : "--data", 4 * (T + 1)); return 1; }
     size_t ntr = total - total / 20;
     long done = 0; std::string err;
     struct Resume { DistTrainer* t; ~Resume() { t->release(); } } resume{this};
     try { if (!locate(done, err)) { fprintf(stderr, "cannot start: %s\n", err.c_str()); return 1; } } catch (LeaderLost& e) { fprintf(stderr, "cannot start: %s\n", e.what()); return 1; }
+    if (o_.outer) o_.outer->snapshot(done);   // (the model the swarm serves now is the one of this step: what an island pulls first)
     { Plan p0; Json st2 = status(); if (!plan(st2, p0, err)) { fprintf(stderr, "cannot plan a route: %s\n", err.c_str()); return 1; }
       printf("distributed training on %zu hops: %zu bytes of data%s, %zu parameters, batch %d x ctx %d, steps %ld..%d\n", p0.hops.size(), total, swarm_data_ ? (" (in the swarm: " + std::to_string(layout_.shards.size()) + " chunks, fetched by the first hop)").c_str() : "", count_params(cfg_), o_.batch, T, done + 1, o_.steps); }
     const int last = standing ? (o_.stop_after > 0 ? o_.stop_after : INT_MAX) : (o_.stop_after > 0 && o_.stop_after < o_.steps) ? o_.stop_after : o_.steps;
@@ -104,16 +108,16 @@ class DistTrainer {
       std::string lost;
       try {
         for (int step = (int)cur + 1; step <= last; step++) {
-          float gn = 0; const auto ts0 = std::chrono::steady_clock::now(); double loss = run_step(step, data, ntr, gn); cur = step; stall_s_ = 5;
+          float gn = 0; const auto ts0 = std::chrono::steady_clock::now(); double loss = o_.outer ? outer_step(step, gn) : run_step(step, data, ntr, gn); if (o_.outer && outer_idle_) break; cur = step; stall_s_ = 5;
           const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
           double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load(), (long)o_.batch * T);
           pace(step_s);
-          if (step % o_.log_every == 0 || step == (int)base + 1 || step == last) {
+          if (!o_.outer && (step % o_.log_every == 0 || step == (int)base + 1 || step == last)) {
             printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, (double)lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs); fflush(stdout);
           }
           if (ram_ && o_.snapshot_every > 0 && step >= next_snap && step != last) {
-            snapshot(step); next_snap = (step / snap_every_ + 1) * snap_every_;
+            { const bool snap_ok = snapshot(step); if (snap_ok && o_.outer) o_.outer->snapshot(step); } next_snap = (step / snap_every_ + 1) * snap_every_;
             if (standing && swarm_data_ && o_.rescan_s > 0 && now() - last_scan_ >= o_.rescan_s) {   // chunks may have been added to the swarm's corpus
               last_scan_ = now(); const size_t was = layout_.total; std::string e;
               if (load_layout(e) && layout_.total != was) { printf("the corpus in the swarm changed: %zu -> %zu bytes (new batches are drawn from all of it)\n", was, layout_.total); fflush(stdout); ntr = layout_.total - layout_.total / 20; }
@@ -553,6 +557,7 @@ class DistTrainer {
     auto nodes = alive_nodes(); ask_all(nodes, "TRESTORE " + std::to_string(step)); ram_ = false;   // the disk copies are now the final model
     release();                                                                                         // the master goes back to serving them (sessions on the last snapshot carry on: it is the same version)
     ask_all(nodes, "TSNAPGC 4611686018427387904");                                                     // and only now the snapshot sets can go
+    if (o_.outer) o_.outer->snapshot(step);
   }
   long common_snapshot(const std::vector<Addr>& nodes) {   // the newest step for which every shard has a complete set on some node, or -1
     std::map<std::string, std::set<long>> have;
@@ -601,6 +606,71 @@ class DistTrainer {
         std::this_thread::sleep_for(std::chrono::milliseconds(2500));   // let heartbeats settle, then re-plan
       }
     }
+  }
+
+  // ... then commit everywhere. From here the step is final: every shard must be committed on at least one node.
+  void commit_step(const Plan& P, int step, const std::string& all) {
+    std::map<std::string, int> committed;
+    { std::mutex cm; std::vector<std::function<void()>> jobs;
+      // (TCOMMIT is idempotent - a node that has committed a shard answers without it the second time - so a failed call is tried again; and a shard that no reply names is checked at the nodes before the step is
+      // called lost: a reply can be lost AFTER the node committed.)
+      for (auto& a : P.nodes) jobs.push_back([&, a] {
+        for (int attempt = 0; attempt < 3; attempt++) {
+          auto rc = rpc_t(a.host, a.port, "TCOMMIT " + std::to_string(step) + " " + all, nullptr, 2000, 120000);
+          if (rc.ok) { std::istringstream ls(rc.payload); std::string s; std::lock_guard<std::mutex> lk(cm); while (ls >> s) committed[s]++; return; }
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+      });
+      par(jobs); }
+    for (auto& hop : P.hops) for (auto& sh : hop.shards) if (!committed[sh]) {
+      bool there = false; for (auto& a : P.nodes) { auto r = rpc_t(a.host, a.port, "TINFO " + sh, nullptr, 2000, 20000); long v = 0, t = -1; if (r.ok && sscanf(r.line.c_str(), "OK %ld %ld", &v, &t) == 2 && t == step) { there = true; break; } }   // a node holds the shard at this step: it was committed
+      if (there) { committed[sh] = 1; continue; }
+      throw FatalStep("commit incomplete: no node committed shard " + sh + " for step " + std::to_string(step) + " - restore from a checkpoint");
+    }
+  }
+
+  // ---- outer mode: a step is an arrival of an island (see OuterFeed) ----------------------------------------------------------------------------------------------------------------------------------------------
+  bool outer_idle_ = false, outer_first_ = true;   // outer_idle_: stopped while waiting for an arrival (no step was taken); outer_first_: the next step starts the momentum from zero
+  double outer_step(int step, float& gn) {
+    gn = 0; outer_idle_ = false; OuterArrival a;
+    for (;;) {
+      for (;;) { if (g_stop.load()) { outer_idle_ = true; return 0; } if (o_.outer->next(a, 200)) break; }
+      const long stale = (long)step - 1 - a.base;
+      if (a.base < 0 || a.base > (long)step - 1) { o_.outer->refused(a, "unknown base version"); continue; }
+      if (o_.outer_p.max_stale > 0 && stale > o_.outer_p.max_stale) { o_.outer->refused(a, "your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(o_.outer_p.max_stale) + "): pull again"); continue; }
+      const float scale = (1.f / (float)std::max(1, o_.outer_p.islands)) * islands::stale_weight(stale, o_.outer_p.alpha);
+      for (int attempt = 0;; attempt++) {
+        try { outer_try(step, a, scale); break; }
+        catch (FatalStep& e) { o_.outer->failed(a, e.what()); throw; }
+        catch (LeaderLost& e) { o_.outer->failed(a, "the swarm's leader changed: push again"); throw; }
+        catch (std::exception& e) {
+          if (auto* sf = dynamic_cast<StepFailure*>(&e)) bad_until_[sf->node] = now() + 15;
+          fprintf(stderr, "outer step %d attempt %d failed: %s\n", step, attempt + 1, e.what()); abort_all(nullptr);
+          if (attempt >= o_.retries) { o_.outer->failed(a, std::string("giving up: ") + e.what()); throw std::runtime_error(std::string("giving up on outer step ") + std::to_string(step) + ": " + e.what()); }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        }
+      }
+      outer_first_ = false; o_.outer->applied(a, step, stale, scale);
+      printf("outer step %d: arrival from %.16s (started at version %ld, %ld outer steps old), weight %.4f\n", step, a.peer.c_str(), a.base, stale, (double)scale); fflush(stdout);
+      return 0;
+    }
+  }
+  void outer_try(int step, const OuterArrival& a, float scale) {
+    Json st = status(); Plan P; std::string err; if (!plan(st, P, err)) throw std::runtime_error("cannot plan a route: " + err);
+    const long rid = ++rid_;
+    { std::vector<std::function<void()>> jobs; for (auto& n : P.nodes) jobs.push_back([&, n] { call(n, "TZERO " + std::to_string(rid), nullptr, 30000); }); par(jobs); }   // clean slate: no staged updates anywhere
+    islands::Tensors d; if (!islands::decode_delta(cfg_, a.payload, a.fmt == "q8", d)) throw FatalStep("the pseudo-gradient does not fit this model");
+    std::string all; { std::vector<std::function<void()>> jobs; std::mutex wm;
+      for (auto& hop : P.hops) for (auto& sh : hop.shards) {
+        all += (all.empty() ? "" : ",") + sh;
+        std::string slice; for (auto& sp : shard_specs(cfg_, sh)) { auto it = d.find(sp.name); if (it == d.end() || it->second.size() != spec_numel(sp)) throw FatalStep("the pseudo-gradient has no tensor " + sp.name); slice.append((const char*)it->second.data(), it->second.size() * 4); }
+        std::string reps; for (auto& r : P.replicas[sh]) reps += " " + r.host + ":" + std::to_string(r.port);
+        const std::string line = "OUTERSTAGE " + cfgs() + " " + sh + "@" + std::to_string(ver_.at(sh)) + " " + std::to_string(step) + " " + std::to_string(bits(o_.outer_p.lr)) + " " + std::to_string(bits(o_.outer_p.mom)) + " " + std::to_string(bits(scale)) + " " + (outer_first_ ? "1" : "0") + reps;
+        jobs.push_back([&, ad = hop.a, sh, line, slice] { auto rs = call(ad, line, &slice, 600000);
+          if (!rs.payload.empty()) { std::lock_guard<std::mutex> lk(wm); fprintf(stderr, "warning: shard %s: replica(s) did not take the staged update (they will be repaired): %s\n", sh.c_str(), rs.payload.c_str()); } });
+      }
+      par(jobs); }
+    commit_step(P, step, all);
   }
 
   double try_step(int step, const std::string& data, size_t ntr, float& gnorm_out) {
@@ -722,25 +792,7 @@ class DistTrainer {
       }
       par(jobs); }
     lap("stage");
-    // ... then commit everywhere. From here the step is final: every shard must be committed on at least one node.
-    std::map<std::string, int> committed;
-    { std::mutex cm; std::vector<std::function<void()>> jobs;
-      // (TCOMMIT is idempotent - a node that has committed a shard answers without it the second time - so a failed call is tried again; and a shard that no reply names is checked at the nodes before the step is
-      // called lost: a reply can be lost AFTER the node committed.)
-      for (auto& a : P.nodes) jobs.push_back([&, a] {
-        for (int attempt = 0; attempt < 3; attempt++) {
-          auto rc = rpc_t(a.host, a.port, "TCOMMIT " + std::to_string(step) + " " + all, nullptr, 2000, 120000);
-          if (rc.ok) { std::istringstream ls(rc.payload); std::string s; std::lock_guard<std::mutex> lk(cm); while (ls >> s) committed[s]++; return; }
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        }
-      });
-      par(jobs); }
-    lap("commit"); if (timing) fprintf(stderr, "step %d:%s\n", step, tline.c_str());
-    for (auto& hop : P.hops) for (auto& sh : hop.shards) if (!committed[sh]) {
-      bool there = false; for (auto& a : P.nodes) { auto r = rpc_t(a.host, a.port, "TINFO " + sh, nullptr, 2000, 20000); long v = 0, t = -1; if (r.ok && sscanf(r.line.c_str(), "OK %ld %ld", &v, &t) == 2 && t == step) { there = true; break; } }   // a node holds the shard at this step: it was committed
-      if (there) { committed[sh] = 1; continue; }
-      throw FatalStep("commit incomplete: no node committed shard " + sh + " for step " + std::to_string(step) + " - restore from a checkpoint");
-    }
+    commit_step(P, step, all); lap("commit"); if (timing) fprintf(stderr, "step %d:%s\n", step, tline.c_str());
     gnorm_out = gnorm; return loss / B;
   }
 };

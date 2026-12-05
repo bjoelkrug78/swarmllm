@@ -10,10 +10,12 @@
 //   ISLAND PUSH <base version> <f32|q8> <tokens>  payload: base - theta per tensor   -> OK <new version> <staleness> <scale>
 // An arrival is applied AS IT ARRIVES with weight 1/N / (1 + staleness)^alpha (staleness: how many outer steps happened since the weights it started from were pulled). Every arrival is logged.
 #pragma once
+#include <condition_variable>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -28,6 +30,22 @@
 #include "train.hpp"
 
 namespace swarm::islands {
+// ---- the outer step of islands at the shard holders (docs/DESIGN.md, "Islands") -------------------------------------------------------------------------------------------------------------------------------
+// A standing run in OUTER mode takes no corpus and computes no gradient: every step is the next ARRIVAL of an island - its pseudo-gradient, split by shard and staged on the shard's holders (OUTERSTAGE: the Nesterov step
+// with its momentum in the shard's .opt), committed with the same TCOMMIT as training. So it has the lease on the training mode, the working state in the workers' RAM, snapshots (the model is served at the last one),
+// repair of a torn commit and recovery after a change of leader - all of the trainer's. The island front (src/islands.hpp, HolderFront) is where arrivals come from and replies go to.
+struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; };
+struct OuterFeed {
+  virtual ~OuterFeed() {}
+  virtual bool next(OuterArrival& a, int wait_ms) = 0;                                                     // the next arrival, in the order they came (waits up to wait_ms)
+  virtual void applied(const OuterArrival& a, long version, long stale, float scale) = 0;                  // it is part of the model now
+  virtual void refused(const OuterArrival& a, const std::string& why) = 0;                                 // not applied, and the island should pull again (too stale)
+  virtual void failed(const OuterArrival& a, const std::string& why) = 0;                                  // not applied (a step that could not be completed)
+  virtual void snapshot(long step) = 0;                                                                    // the swarm's served model is now the one of this step
+};
+struct OuterParams { float lr = 1.f, mom = 0.5f, alpha = 0.5f; int islands = 2; long max_stale = 0; };
+
+
 using Getter = std::function<float*(const std::string&)>;
 using CGetter = std::function<const float*(const std::string&)>;
 using Tensors = std::map<std::string, std::vector<float>>;
@@ -100,11 +118,11 @@ class Coordinator {
  private:
   Config c_; Getter w_; float n_, lr_, mom_, alpha_; std::string tok_; Tensors v_; std::mutex mu_; long version_ = 0, arrivals_ = 0; double tokens_ = 0;
 };
-inline void serve_connection(Coordinator& co, int fd) {
+template <class H> inline void serve_connection(H& co, int fd) {
   net::Conn c(fd); net::set_timeout(fd, 600000); if (!net::accept_kind(c)) return; std::string line, pl, out;
   while (net::recv_msg(c, line, pl)) { const std::string r = co.handle(line, pl, c.peer, out); if (!net::send_msg(c, r, out)) break; }
 }
-inline void run_server(Coordinator& co, int listen_fd, std::atomic<bool>& stop) {
+template <class H> inline void run_server(H& co, int listen_fd, std::atomic<bool>& stop) {
   while (!stop) { pollfd p{}; p.fd = listen_fd; p.events = POLLIN; if (sock::poll(&p, 1, 200) <= 0) continue; const int fd = accept(listen_fd, nullptr, nullptr); if (fd < 0) continue; std::thread([&co, fd] { try { serve_connection(co, fd); } catch (std::exception&) {} }).detach(); }
 }
 
@@ -122,6 +140,56 @@ inline long replay_arrivals(Coordinator& co, const std::string& dir, std::string
   }
   co.allow_any = was; return applied;
 }
+
+// ---- the front of the outer step at the shard holders ---------------------------------------------------------------------------------------------------------------------------------------------------
+// The same protocol as the Coordinator (an island does not know the difference), but this process keeps no model and no momentum: an arrival is queued and handed, in order, to the trainer in outer mode
+// (src/dtrain.hpp), which splits it by shard and has the holders apply it. A PULL is answered from the model the swarm serves (its last snapshot: `pull` reads it), and says which step that is; an arrival's
+// staleness is the number of outer steps since that step. Arrivals that were applied are kept like the Coordinator keeps them (`--keep-deltas`; numbered from the first one of this run), so `islands replay` reproduces the run.
+class HolderFront : public OuterFeed {
+ public:
+  HolderFront(Config c, std::string tokenizer, std::function<bool(std::string&)> pull) : c_(c), tok_(std::move(tokenizer)), pull_(std::move(pull)) {}
+  std::set<std::string> allow; bool allow_any = false; std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir; long max_arrivals = 0; std::function<void()> on_done; int timeout_s = 900;
+  long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
+  double tokens() { std::lock_guard<std::mutex> lk(mu_); return tokens_; }
+  long version() { std::lock_guard<std::mutex> lk(mu_); return committed_; }
+  std::string handle(const std::string& line, const std::string& payload, const std::string& peer, std::string& out) {
+    out.clear(); std::istringstream is(line); std::string a, cmd; is >> a >> cmd; if (a != "ISLAND") return "ERR not an island request";
+    if (!allow_any && !(peer.size() == 64 && allow.count(peer))) { log("refused " + (peer.empty() ? std::string("an unsecured connection") : "the key " + peer) + " (the owner allows it with --allow " + (peer.empty() ? "KEY" : peer) + ")"); return peer.empty() ? "ERR not allowed: this connection is not secured, so there is no key to check (between two machines it always is; on ONE machine set SYNCZERO_SECURE=always on both sides)" : "ERR not allowed: your key is '" + peer + "'; the owner adds it with --allow " + peer; }
+    if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined; the model it will pull is at step " + std::to_string(snap_));
+      return "OK " + std::to_string(c_.vocab) + " " + std::to_string(c_.d) + " " + std::to_string(c_.layers) + " " + std::to_string(c_.heads) + " " + std::to_string(c_.ctx) + " " + ffs(c_) + " " + std::to_string(snap_); }
+    if (cmd == "PULL") {
+      std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) return "ERR the trainer has not started yet: try again";
+      if (cache_ver_ != snap_ || cache_.empty()) { std::string w; if (!pull_(w)) return "ERR cannot read the model from the swarm"; cache_.swap(w); cache_ver_ = snap_; }
+      out = cache_; return "OK " + std::to_string(cache_ver_);
+    }
+    if (cmd == "PUSH") {
+      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens; p->a.payload = payload; p->a.peer = peer;
+      if (p->a.fmt != "f32" && p->a.fmt != "q8") return "ERR format: f32 or q8";
+      { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model"; }
+      std::unique_lock<std::mutex> lk(mu_); q_.push_back(p); cv_.notify_all();
+      if (!cv_.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return p->done; })) return "ERR timeout: the swarm did not apply the arrival in time";
+      return p->reply;
+    }
+    return "ERR unknown island request";
+  }
+  // OuterFeed (the trainer's side)
+  bool next(OuterArrival& a, int wait_ms) override { std::unique_lock<std::mutex> lk(mu_); if (!cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !q_.empty(); })) return false; cur_ = q_.front(); q_.pop_front(); a = cur_->a; return true; }
+  void applied(const OuterArrival& a, long version, long stale, float scale) override {
+    std::lock_guard<std::mutex> lk(mu_); committed_ = version; arrivals_++; tokens_ += a.tokens;
+    char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, a.peer.c_str(), a.base, stale, (double)scale, a.tokens, version); log(buf);
+    if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(a.base - start_) + "-" + a.fmt + ".bin", std::ios::binary); f.write(a.payload.data(), (std::streamsize)a.payload.size()); }
+    finish(std::string("OK ") + std::to_string(version) + " " + std::to_string(stale) + " " + std::to_string(scale));
+    if (max_arrivals > 0 && arrivals_ >= max_arrivals && on_done) on_done();
+  }
+  void refused(const OuterArrival& a, const std::string& why) override { std::lock_guard<std::mutex> lk(mu_); log("arrival from " + a.peer.substr(0, 16) + " refused: " + why); finish("ERR stale: " + why); }
+  void failed(const OuterArrival& a, const std::string& why) override { std::lock_guard<std::mutex> lk(mu_); log("arrival from " + a.peer.substr(0, 16) + " not applied: " + why); finish("ERR not applied: " + why); }
+  void snapshot(long step) override { std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) { start_ = step; committed_ = step; have_snap_ = true; } snap_ = step; }
+ private:
+  struct Pending { OuterArrival a; bool done = false; std::string reply; };
+  void finish(const std::string& r) { if (cur_) { cur_->reply = r; cur_->done = true; cur_.reset(); } cv_.notify_all(); }
+  Config c_; std::string tok_; std::function<bool(std::string&)> pull_; std::mutex mu_; std::condition_variable cv_; std::deque<std::shared_ptr<Pending>> q_; std::shared_ptr<Pending> cur_;
+  std::string cache_; long cache_ver_ = -1, snap_ = 0, start_ = 0, committed_ = 0, arrivals_ = 0; bool have_snap_ = false; double tokens_ = 0;
+};
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 struct IslandOpts {
