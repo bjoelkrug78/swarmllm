@@ -33,6 +33,7 @@ $T island --key $D/kA --id friend --coordinator 127.0.0.1:$CP --coordinator-key 
 grep -q "pushed" $D/friend.out && ok "the allowed island with the right pin trains and pushes" || bad "the friend was not served: $(tail -2 $D/friend.out)"
 kill $CPID 2>/dev/null; sleep 2   # (it waited for one more arrival: the first coordinator has done its job)
 echo "== 1) two islands, a coordinator, a published model"
+$T pull $D/start --master $API > /dev/null 2>&1   # (the weights the arrivals start from: a replay needs them)
 $T islands serve --master $API --islands 2 --port $CP --allow-any --max-arrivals 12 --publish-every 0 --dir $D/work --keep-deltas $D/deltas > $D/coord.log 2>&1 & CPID=$!
 for i in $(seq 1 90); do grep -q "listening on port" $D/coord.log && break; sleep 1; done
 $T island --key $D/kA --id fast --coordinator 127.0.0.1:$CP --data $D/text.txt --rounds 6 --local-steps 20 > $D/fast.out 2>&1 & P1=$!
@@ -47,4 +48,8 @@ grep "arrival" $D/coord.log | sed -n '1,3p;$p' | cut -c1-150 | sed 's/^/  /'
 ST=$(grep -o "stale [0-9]*" $D/coord.log | awk '{s+=$2; if ($2>m) m=$2} END {print s/NR, m}'); ok "staleness (mean, largest): $ST"
 echo "== 4) the deltas are kept"
 NDEL=$(ls $D/deltas 2>/dev/null | wc -l); [ "$NDEL" -ge 12 ] && ok "$NDEL pseudo-gradients kept in $D/deltas (a run can be replayed from them and the log)" || bad "only $NDEL deltas kept"
+echo "== 5) the replay: the kept arrivals applied to the starting model give the published model, bit for bit"
+$T islands replay --model $D/start --deltas $D/deltas --out $D/replayed --islands 2 > $D/replay.log 2>&1
+R1=$($T sum $D/replayed 2>/dev/null | cut -d' ' -f1); R2=$($T sum $D/after 2>/dev/null | cut -d' ' -f1)
+[ -n "$R1" ] && [ "$R1" = "$R2" ] && ok "$(cut -c1-90 $D/replay.log): the weights equal the swarm's ($R1)" || bad "replay $R1 vs swarm $R2: $(tail -2 $D/replay.log | cut -c1-150)"
 echo; [ $fail = 0 ] && echo "PASS: islands (experimental) train a shared model over rarely-used links and publish it" || { echo "FAIL"; exit 1; }
