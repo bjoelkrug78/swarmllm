@@ -27,7 +27,7 @@ for v in $ORDER; do if [ -f build_$v.failed ]; then bad "$v did not build: $(gre
 [ $fail = 0 ] || { echo "FAIL"; exit 1; }
 cat "$HERE"/src/*.hpp > all.txt; head -c 120000 all.txt > corpus.txt
 # shape name | init options | steps
-SHAPES=("hd16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 256|60" "hd12|--d 48 --heads 4 --layers 2 --ctx 24 --ff 100|50" "hd64|--d 128 --heads 2 --layers 2 --ctx 64 --ff 384|25" "llama16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 192 --arch llama|60" "llama12|--d 48 --heads 4 --layers 2 --ctx 24 --ff 100 --arch llama|50" "gqa16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 192 --arch llama --kv-heads 2|60" "gqa64|--d 128 --heads 2 --layers 2 --ctx 64 --ff 256 --arch llama --kv-heads 1|25")
+SHAPES=("hd16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 256|60" "hd12|--d 48 --heads 4 --layers 2 --ctx 24 --ff 100|50" "hd64|--d 128 --heads 2 --layers 2 --ctx 64 --ff 384|25" "llama16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 192 --arch llama|60" "llama12|--d 48 --heads 4 --layers 2 --ctx 24 --ff 100 --arch llama|50" "gqa16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 192 --arch llama --kv-heads 2|60" "gqa64|--d 128 --heads 2 --layers 2 --ctx 64 --ff 256 --arch llama --kv-heads 1|25" "moe16|--d 64 --heads 4 --layers 3 --ctx 32 --ff 128 --experts 4 --topk 2|40" "moegrp|--d 64 --heads 4 --layers 2 --ctx 32 --arch llama --kv-heads 2 --experts 4 --topk 2 --expert-group 2|30")
 declare -A FP SAMPLE LOSS
 run_variant() {   # run_variant VARIANT: every shape, one directory each
   local v=$1 s name opts steps
