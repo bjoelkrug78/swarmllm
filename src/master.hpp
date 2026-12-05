@@ -803,7 +803,7 @@ class Master {
     { std::lock_guard<std::mutex> lk(mu_);   // the new model: configuration, one version up everywhere, the new blocks to be created
       cfg = nc;
       for (auto& [shard, n] : staged) { sh[shard].version = newver; nodes[n.name].shards[shard] = newver; }
-      for (int l = oc.layers; l < nc.layers; l++) { Sh& g = sh["l" + std::to_string(l)]; g.created = false; g.version = newver; g.zero = true; g.gseed = gseed; g.ostep = ostep; }
+      for (int l = oc.layers; l < nc.layers; l++) for (int gi = -1; gi < nc.groups(); gi++) { Sh& g = sh["l" + std::to_string(l) + (gi >= 0 ? "g" + std::to_string(gi) : std::string())]; g.created = false; g.version = newver; g.zero = true; g.gseed = gseed; g.ostep = ostep; }   // (the block's shard and, with experts in group shards, its groups)
       save(); }
     log("GROW: %d new block(s), ff %d -> %d, d %d -> %d, every shard now at version %ld (optimizer step %ld)", add_layers, oc.ff, nc.ff, oc.d, nc.d, newver, ostep);
     for (int i = 0; i < 300; i++) { std::string m2; if (consistent(m2)) break; std::this_thread::sleep_for(std::chrono::milliseconds(200)); }   // the reconciler creates the new blocks

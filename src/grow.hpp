@@ -23,11 +23,21 @@ using TensorMap = std::map<std::string, std::vector<float>>;           // tensor
 
 inline Config grown_config(const Config& c, const GrowSpec& g) { if (g.widen > 1) return widened_config(c, g.widen); if (g.experts > 1) { Config n = c; n.experts = g.experts; n.topk = g.topk; return n; } Config n = c; n.layers += g.add_layers; if (g.new_ff > 0) n.ff = g.new_ff; return n; }
 
+// A block tensor's name: "l3.wo", "l3.e5.w1" or, with the experts in group shards, "l3g1.e5.w1" - the layer, the group suffix ("" or "g1"), the rest ("e5.w1") and the base part ("w1": the expert's number dropped).
+struct BlockName { int layer = -1; std::string suffix, rest, part; };
+inline BlockName split_block_name(const std::string& name) {
+  BlockName b; const size_t dot = name.find('.'); if (dot == std::string::npos || name.size() < 2 || name[0] != 'l' || !isdigit((unsigned char)name[1])) return b;
+  size_t i = 1; while (i < dot && isdigit((unsigned char)name[i])) i++; b.layer = atoi(name.c_str() + 1); b.suffix = name.substr(i, dot - i); b.rest = name.substr(dot + 1); b.part = b.rest;
+  if (b.part.size() > 3 && b.part[0] == 'e' && isdigit((unsigned char)b.part[1])) b.part = b.part.substr(b.part.find('.') + 1);
+  return b;
+}
+inline std::string block_name(int layer, const std::string& suffix, const std::string& rest) { return "l" + std::to_string(layer) + suffix + "." + rest; }
 // One tensor of a block that already existed, in the model grown to nc.ff (`name` = its name there, `ov` = the old tensor).
 inline std::vector<float> grow_block_tensor(const Config& oc, const Config& nc, const std::string& name, const std::string& part, const std::vector<float>& ov, bool weights, uint64_t seed) {
-  if (nc.ff == oc.ff || (part != "w1" && part != "w2" && part != "w3")) return ov;
+  const std::string bp = split_block_name(name).part.empty() ? part : split_block_name(name).part;   // (an expert's matrix is grown like the dense one)
+  if (nc.ff == oc.ff || (bp != "w1" && bp != "w2" && bp != "w3")) return ov;
   std::vector<float> v((size_t)nc.d * nc.ff, 0.f);
-  if (part == "w1" || part == "w3") {   // [d, ff]: extra columns, random for weights, zero for moments
+  if (bp == "w1" || bp == "w3") {   // [d, ff]: extra columns, random for weights, zero for moments
     if (weights) init_tensor(nc, name, v.data(), v.size(), seed);
     for (int r = 0; r < oc.d; r++) std::copy(ov.begin() + (size_t)r * oc.ff, ov.begin() + (size_t)(r + 1) * oc.ff, v.begin() + (size_t)r * nc.ff);
   } else std::copy(ov.begin(), ov.end(), v.begin());   // w2 [ff, d]: extra rows at the end stay zero
@@ -35,7 +45,8 @@ inline std::vector<float> grow_block_tensor(const Config& oc, const Config& nc, 
 }
 // One tensor of a NEW block: wo and w2 zero (so the block adds nothing to the residual stream), norm gains 1, wqkv and w1 random; moments zero.
 inline std::vector<float> new_block_tensor(const Config& nc, const std::string& name, const std::string& part, size_t n, bool weights, uint64_t seed) {
-  std::vector<float> v(n, 0.f); if (weights && part != "wo" && part != "w2") init_tensor(nc, name, v.data(), n, seed); return v;
+  const std::string bp = split_block_name(name).part.empty() ? part : split_block_name(name).part;
+  std::vector<float> v(n, 0.f); if (weights && bp != "wo" && bp != "w2") init_tensor(nc, name, v.data(), n, seed); return v;
 }
 // The tensors of ONE block shard ("l3") grown to nc.ff, from the shard's old tensors by name.
 inline TensorMap grow_shard_tensors(const Config& oc, const Config& nc, const std::string& shard, const TensorMap& old, bool weights, uint64_t seed) {
@@ -67,10 +78,10 @@ inline TensorMap grow_tensors(const Config& oc, const GrowSpec& g, const TensorM
   for (auto& s : model_specs(nc)) {
     const size_t n = spec_numel(s); const std::string& name = s.name;
     if (name[0] == 'l' && isdigit((unsigned char)name[1])) {
-      const int li = atoi(name.c_str() + 1); const std::string part = name.substr(name.find('.') + 1);
+      const BlockName bn = split_block_name(name); const int li = bn.layer; const std::string part = name.substr(name.find('.') + 1);
       if (li >= at && li < at + add) out[name] = new_block_tensor(nc, name, part, n, weights, seed);
       else {
-        const int oi = li < at ? li : li - add; const std::vector<float>& ov = old.at(lname(oi, part.c_str()));
+        const int oi = li < at ? li : li - add; const std::vector<float>& ov = old.at(block_name(oi, bn.suffix, bn.rest));
         out[name] = grow_block_tensor(oc, nc, name, part, ov, weights, seed);
         if (out[name].size() != n) throw std::runtime_error("tensor " + name + " has an unexpected size");
       }

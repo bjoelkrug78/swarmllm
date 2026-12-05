@@ -3,7 +3,7 @@
 # and that training goes on and keeps improving. ARCH=llama KVH=2 runs it with the Llama-style blocks and grouped-query attention.
 export SYNCZERO_BEACON=off SYNCZERO_NO_UPNP=1
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_widen}; M=127.0.0.1:${SYNCZERO_HTTP_PORT:-7080}
-DIMS="--d 64 --heads 4 --layers 3 --ctx 32 ${ARCH:+--arch $ARCH} ${KVH:+--kv-heads $KVH}"; CPIDS=""
+DIMS="--d 64 --heads 4 --layers 3 --ctx 32 ${ARCH:+--arch $ARCH} ${KVH:+--kv-heads $KVH} ${EXPERTS:+--experts $EXPERTS --topk ${TOPK:-2}} ${EXGROUP:+--expert-group $EXGROUP}"; GROWARGS=${GROWARGS:---widen 2}; CPIDS=""
 wipe_ram() { for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; }
 rm -rf "$D"; mkdir -p "$D"; wipe_ram; trap 'kill $CPIDS 2>/dev/null; wipe_ram' EXIT; cat $HERE/src/*.hpp > $D/corpus.txt
 $T cluster-init --dir $D/master $DIMS --replication 2 --seed 1 > /dev/null; export SYNCZERO_OWNER_KEY=$D/master/owner.key
@@ -14,7 +14,7 @@ green || { echo "FAIL: cluster did not become green"; exit 1; }
 DT() { $T dtrain --master $M --data $D/corpus.txt --batch 4 --lr 3e-3 --log-every 1 "$@"; }
 loss() { grep -E "^step +$2 +loss" $1 | awk '{print $4}'; }
 echo "== train 40 steps at d=64"; DT --steps 40 > $D/t1.out 2>&1; L1=$(loss $D/t1.out 40); echo "  loss at step 40: $L1"
-sleep 3; echo "== ctl grow --widen 2"; $T ctl $M grow --widen 2 | tee $D/grow.out; grep -q "^grown" $D/grow.out || { echo "FAIL: the master did not grow the model"; exit 1; }
+sleep 3; echo "== ctl grow $GROWARGS"; $T ctl $M grow $GROWARGS | tee $D/grow.out; grep -q "^grown" $D/grow.out || { echo "FAIL: the master did not grow the model"; exit 1; }
 green || { echo "FAIL: the grown swarm did not become green"; exit 1; }
 DD=$($T ctl $M status | grep -o "d [0-9]*," | head -1); echo "  model after: $($T ctl $M status | grep '^MODEL' | cut -c1-110)"
 A=$(curl -s -m 60 localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d '{"max_tokens":20,"temperature":0,"messages":[{"role":"user","content":"The "}]}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d["content"][0]["text"]))' 2>/dev/null); echo "  the grown model answers ($A characters)"
