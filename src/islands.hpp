@@ -152,7 +152,20 @@ class HolderFront : public OuterFeed {
   long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
   double tokens() { std::lock_guard<std::mutex> lk(mu_); return tokens_; }
   long version() { std::lock_guard<std::mutex> lk(mu_); return committed_; }
+  // The coordinator is ending (the trainer has stopped): every arrival still waiting gets an answer, new ones are refused, and this waits (briefly) until no connection is inside handle() any more - the connection
+  // threads are detached and hold a reference to this object.
+  void shutdown() {
+    std::unique_lock<std::mutex> lk(mu_); stopping_ = true; const std::string why = "ERR stopping: the coordinator is ending; push to the next one";
+    for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); }
+    cv_.notify_all(); cv_.wait_for(lk, std::chrono::seconds(15), [&] { return active_ == 0; });
+  }
   std::string handle(const std::string& line, const std::string& payload, const std::string& peer, std::string& out) {
+    { std::lock_guard<std::mutex> lk(mu_); if (stopping_) { out.clear(); return "ERR stopping: the coordinator is ending; push to the next one"; } active_++; }
+    struct Guard { HolderFront* f; ~Guard() { std::lock_guard<std::mutex> lk(f->mu_); f->active_--; f->cv_.notify_all(); } } guard{this};
+    return handle_(line, payload, peer, out);
+  }
+ private:
+  std::string handle_(const std::string& line, const std::string& payload, const std::string& peer, std::string& out) {
     out.clear(); std::istringstream is(line); std::string a, cmd; is >> a >> cmd; if (a != "ISLAND") return "ERR not an island request";
     if (!allow_any && !(peer.size() == 64 && allow.count(peer))) { log("refused " + (peer.empty() ? std::string("an unsecured connection") : "the key " + peer) + " (the owner allows it with --allow " + (peer.empty() ? "KEY" : peer) + ")"); return peer.empty() ? "ERR not allowed: this connection is not secured, so there is no key to check (between two machines it always is; on ONE machine set SYNCZERO_SECURE=always on both sides)" : "ERR not allowed: your key is '" + peer + "'; the owner adds it with --allow " + peer; }
     if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined; the model it will pull is at step " + std::to_string(snap_));
@@ -167,11 +180,12 @@ class HolderFront : public OuterFeed {
       if (p->a.fmt != "f32" && p->a.fmt != "q8") return "ERR format: f32 or q8";
       { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model"; }
       std::unique_lock<std::mutex> lk(mu_); q_.push_back(p); cv_.notify_all();
-      if (!cv_.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return p->done; })) return "ERR timeout: the swarm did not apply the arrival in time";
-      return p->reply;
+      if (!cv_.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return p->done || stopping_; })) return "ERR timeout: the swarm did not apply the arrival in time";
+      return p->done ? p->reply : std::string("ERR stopping: the coordinator is ending; push to the next one");
     }
     return "ERR unknown island request";
   }
+ public:
   // OuterFeed (the trainer's side)
   bool next(OuterArrival& a, int wait_ms) override { std::unique_lock<std::mutex> lk(mu_); if (!cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !q_.empty(); })) return false; cur_ = q_.front(); q_.pop_front(); a = cur_->a; return true; }
   void applied(const OuterArrival& a, long version, long stale, float scale) override {
@@ -188,7 +202,7 @@ class HolderFront : public OuterFeed {
   struct Pending { OuterArrival a; bool done = false; std::string reply; };
   void finish(const std::string& r) { if (cur_) { cur_->reply = r; cur_->done = true; cur_.reset(); } cv_.notify_all(); }
   Config c_; std::string tok_; std::function<bool(std::string&)> pull_; std::mutex mu_; std::condition_variable cv_; std::deque<std::shared_ptr<Pending>> q_; std::shared_ptr<Pending> cur_;
-  std::string cache_; long cache_ver_ = -1, snap_ = 0, start_ = 0, committed_ = 0, arrivals_ = 0; bool have_snap_ = false; double tokens_ = 0;
+  std::string cache_; long cache_ver_ = -1, snap_ = 0, start_ = 0, committed_ = 0, arrivals_ = 0; bool have_snap_ = false, stopping_ = false; int active_ = 0; double tokens_ = 0;
 };
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -219,7 +233,8 @@ inline int run_island(const IslandOpts& o) {
     if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
     const std::string d = encode_delta(c, [&](const std::string& n) { return base.at(n).data(); }, [&](const std::string& n) { return store.at(n).data(); }, o.q8);
     net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)o.local_steps * o.batch * c.ctx), &d);
-    if (r.line.rfind("ERR stale", 0) == 0) {   // (an ERR answer comes back as not ok) o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
+    if (r.line.rfind("ERR stale", 0) == 0) { o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
+    // (an ERR answer comes back as not ok, so a refusal as too old is recognised by its text, not by r.ok)
     if (!r.ok || r.line.rfind("OK", 0) != 0) { o.say("push failed: " + r.line); return done; }
     o.say("round " + std::to_string(done + 1) + ": trained " + std::to_string(o.local_steps) + " steps from version " + std::to_string(ver) + " (loss " + std::to_string(loss).substr(0, 5) + "), pushed " + std::to_string(d.size() / 1024) + " KB -> " + r.line.substr(3));
   }

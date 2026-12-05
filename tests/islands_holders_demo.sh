@@ -45,7 +45,9 @@ $T islands serve --at-holders --master $API --islands 2 --port $CP --allow-any -
 for i in $(seq 1 120); do grep -q "listening on port" $D/coord2.log && break; sleep 1; done
 $T island --key $D/kA --id fast2 --coordinator 127.0.0.1:$CP --data $D/text.txt --rounds 8 --local-steps 10 > $D/fast2.out 2>&1 & P1=$!
 $T island --key $D/kB --id slow2 --coordinator 127.0.0.1:$CP --data $D/text.txt --rounds 8 --local-steps 10 --delay-ms 3000 --f32 > $D/slow2.out 2>&1 & P2=$!
-for i in $(seq 1 240); do kill -0 $CPID 2>/dev/null || break; sleep 1; done; kill $P1 $P2 2>/dev/null; wait $P1 $P2 2>/dev/null
+for i in $(seq 1 120); do kill -0 $CPID 2>/dev/null || break; sleep 1; done
+if kill -0 $CPID 2>/dev/null; then command -v gdb > /dev/null && gdb --batch -p $CPID -ex "thread apply all bt 14" > $D/hang.txt 2>&1; fi   # (still there after 2 minutes: where is it stuck?)
+kill $P1 $P2 2>/dev/null; wait $P1 $P2 2>/dev/null
 grep -q "done: 5 arrivals" $D/coord2.log && ok "the coordinator applied 5 arrivals with --max-stale 1" || bad "coordinator 2: $(tail -3 $D/coord2.log | cut -c1-150)"
 NREF=$(grep -c "refused" $D/coord2.log); [ "$NREF" -ge 1 ] && ok "$NREF arrival(s) refused as too old: $(grep -m1 'refused' $D/coord2.log | cut -c1-120)" || bad "nothing was refused (the islands were never more than 1 step apart?)"
 grep -q "pulling again" $D/slow2.out $D/fast2.out && ok "the island pulled again after a refusal" || bad "no island reported pulling again"

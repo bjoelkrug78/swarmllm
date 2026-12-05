@@ -773,7 +773,7 @@ static int cmd_islands_serve_holders() {
   std::thread srv([&] { islands::run_server(front, ls, g_islands_stop); });
   DTrainOpts o; o.master = http; o.steps = 0; o.ram = true; o.snapshot_every = (int)publish_every; o.outer = &front; o.outer_p = islands::OuterParams{(float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5), N, (long)optd("--max-stale", 0)}; o.trainer = "islands";
   const int rc = DistTrainer(o).run();
-  g_islands_stop = true; srv.join(); sock::close(ls);
+  front.shutdown(); g_islands_stop = true; srv.join(); sock::close(ls);
   printf("[islands] done: %ld arrivals, %.0f training tokens, version %ld\n", front.arrivals(), front.tokens(), front.version()); return rc;
 }
 // synczero island --coordinator HOST:PORT --data FILE_OR_DIR [--id NAME] [--local-steps 25] [--rounds 0] [--batch 4] [--lr 3e-3] [--f32] [--coordinator-key KEY] [--key FILE] [--delay-ms N]
