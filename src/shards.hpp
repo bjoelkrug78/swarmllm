@@ -14,7 +14,7 @@ inline std::string shard_of(const std::string& t) {
   return t.substr(0, t.find('.'));
 }
 inline std::vector<std::string> shard_names(const Config& c) {
-  std::vector<std::string> v{"emb"}; for (int l = 0; l < c.layers; l++) v.push_back("l" + std::to_string(l)); v.push_back("head"); return v;
+  std::vector<std::string> v{"emb"}; for (int l = 0; l < c.layers; l++) { v.push_back("l" + std::to_string(l)); for (int g = 0; g < c.groups(); g++) v.push_back("l" + std::to_string(l) + "g" + std::to_string(g)); } v.push_back("head"); return v;   // (a block's group shards follow it: the order of a chain)
 }
 inline std::vector<TensorSpec> shard_specs(const Config& c, const std::string& sh) {
   std::vector<TensorSpec> r; for (auto& s : model_specs(c)) if (shard_of(s.name) == sh) r.push_back(s); return r;

@@ -28,6 +28,8 @@ namespace swarm {
 // so that every place that sends or stores a config carries it without a new field, and a program that does not know arch 1 cannot mistake such a swarm for one of its own (docs/DESIGN.md, "Llama-style blocks").
 struct Config {
   int vocab = 256, d = 64, layers = 4, heads = 4, ctx = 64, ff = 256, arch = 0;
+  int egroup = 0;   // mixture of experts: experts per GROUP SHARD (a shard "l3g1" of its own, placed on any node); 0 = all experts in the block's shard
+  int groups() const { return egroup > 0 && experts > 0 ? (experts + egroup - 1) / egroup : 0; }
   int experts = 0, topk = 0;   // mixture of experts (src/moe.hpp, docs/DESIGN.md): every block's MLP is `experts` parallel MLPs of which each token uses the best `topk`; 0 = an ordinary dense MLP
   bool moe() const { return experts > 1; }
   int kvh = 0;   // arch 1: the number of key/value heads (grouped-query attention: each serves heads / kvh query heads); 0 = one per query head (ordinary multi-head attention)
@@ -37,16 +39,18 @@ struct Config {
   int kvd() const { return kv_heads() * hd(); }      // width of the keys (and of the values) of a position
   int qkv_w() const { return d + 2 * kvd(); }        // width of a packed row [q | k | v]
 };
-inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : "") + (c.moe() ? "x" + std::to_string(c.experts) + "t" + std::to_string(c.topk) : ""); }
+inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : "") + (c.moe() ? "x" + std::to_string(c.experts) + "t" + std::to_string(c.topk) + (c.egroup > 0 ? "g" + std::to_string(c.egroup) : "") : ""); }
 struct FfTok { Config& c; };   // `is >> FfTok{cfg}` reads what ffs() wrote
 inline std::istream& operator>>(std::istream& is, FfTok t) {
-  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; t.c.experts = 0; t.c.topk = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
+  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; t.c.experts = 0; t.c.topk = 0; t.c.egroup = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
   const size_t k = w.find('k', p == std::string::npos ? 0 : p); if (k != std::string::npos) t.c.kvh = atoi(w.c_str() + k + 1);
-  const size_t x = w.find('x'); if (x != std::string::npos) { t.c.experts = atoi(w.c_str() + x + 1); const size_t tt = w.find('t', x); if (tt != std::string::npos) t.c.topk = atoi(w.c_str() + tt + 1); } return is;
+  const size_t x = w.find('x'); if (x != std::string::npos) { t.c.experts = atoi(w.c_str() + x + 1); const size_t tt = w.find('t', x); if (tt != std::string::npos) { t.c.topk = atoi(w.c_str() + tt + 1); const size_t gg = w.find('g', tt); if (gg != std::string::npos) t.c.egroup = atoi(w.c_str() + gg + 1); } } return is;
 }
 
 inline std::string lname(int l, const char* s) { return "l" + std::to_string(l) + "." + s; }
-inline std::string ename(int l, int e, const char* part) { return lname(l, ("e" + std::to_string(e) + "." + part).c_str()); }   // expert e of block l: "l3.e5.w1"
+inline std::string ename(const Config& c, int l, int e, const char* part) {   // expert e of block l: "l3.e5.w1", or in a group shard "l3g1.e5.w1"
+  return (c.egroup > 0 ? "l" + std::to_string(l) + "g" + std::to_string(e / c.egroup) + ".e" : "l" + std::to_string(l) + ".e") + std::to_string(e) + "." + part;
+}
 
 inline std::vector<TensorSpec> model_specs(const Config& c) {
   auto u = [](int x) { return (uint32_t)x; };
@@ -60,7 +64,7 @@ inline std::vector<TensorSpec> model_specs(const Config& c) {
     s.push_back({lname(l, "norm2"), {u(c.d)}});
     if (c.moe()) {   // a router and E experts, each an ordinary MLP
       s.push_back({lname(l, "router"), {u(c.d), u(c.experts)}});
-      for (int e = 0; e < c.experts; e++) { s.push_back({ename(l, e, "w1"), {u(c.d), u(c.ff)}}); if (c.llama()) s.push_back({ename(l, e, "w3"), {u(c.d), u(c.ff)}}); s.push_back({ename(l, e, "w2"), {u(c.ff), u(c.d)}}); }
+      for (int e = 0; e < c.experts; e++) { s.push_back({ename(c, l, e, "w1"), {u(c.d), u(c.ff)}}); if (c.llama()) s.push_back({ename(c, l, e, "w3"), {u(c.d), u(c.ff)}}); s.push_back({ename(c, l, e, "w2"), {u(c.ff), u(c.d)}}); }
       continue;
     }
     s.push_back({lname(l, "w1"), {u(c.d), u(c.ff)}});   // arch 1: the gate
@@ -176,41 +180,59 @@ inline float g_moe_aux = 0.01f;   // weight of the load-balancing term (Switch T
 struct MoeStats { std::mutex mu; std::map<int, std::vector<uint64_t>> slots; };
 inline MoeStats& moe_stats() { static MoeStats s; return s; }
 // What the backward pass needs from the forward pass of the experts of one block (one sequence). Rows of the block's input are routed; each expert computes the rows that chose it, as ONE matrix product.
-struct MoeAct { std::vector<float> logits, gate; std::vector<int> idx, pos; std::vector<std::vector<int>> rows; std::vector<std::vector<float>> X, h1, h3, a, Y, egate; };
+struct MoeAct { std::vector<float> logits, gate; std::vector<int> idx, pos; std::vector<std::vector<int>> rows, eslot; std::vector<std::vector<float>> X, h1, h3, a, Y, egate; };
 struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a, h3; MoeAct moe; };   // h3: arch 1 only (the up projection)
+struct KVLayer { std::vector<float> k, v; int len = 0; };   // keys/values of one layer: [ctx][d], `len` positions valid
+struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { layers.assign(c.layers, KVLayer{}); } };
 
-// out[R][d] = sum over the chosen experts of gate * mlp_e(xn2 row). Every row's value is its own fixed fma chains (the gemm contract) added in slot order: it does not depend on which other rows were routed with it.
-inline void moe_mlp_forward(const Config& c, const LayerW& w, const float* xn2, int R, float* out, MoeAct& m) {
-  const int d = c.d, ff = c.ff, E = c.experts, K = c.topk;
+// The routing of R rows is in m.idx / m.gate [R][topk]: derive what the experts need (which rows each expert takes, with which gate and in which slot).
+inline void moe_rows_from(const Config& c, int R, MoeAct& m) {
+  const int E = c.experts, K = c.topk; m.pos.resize((size_t)R * K); m.rows.assign(E, {}); m.eslot.assign(E, {}); m.egate.assign(E, {});
+  for (int j = 0; j < K; j++) for (int r = 0; r < R; r++) { const int e = m.idx[(size_t)r * K + j]; m.pos[(size_t)r * K + j] = (int)m.rows[e].size(); m.rows[e].push_back(r); m.eslot[e].push_back(j); m.egate[e].push_back(m.gate[(size_t)r * K + j]); }
+}
+// The FRONT of an expert block: the router's logits for R rows xn2 [R][d], the experts and gates each row chose.
+inline void moe_front(const Config& c, const LayerW& w, const float* xn2, int R, MoeAct& m) {
+  const int d = c.d, E = c.experts, K = c.topk;
   m.logits.resize((size_t)R * E); sgemm(xn2, w.router, m.logits.data(), R, E, d);
-  m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K); m.pos.resize((size_t)R * K); m.rows.assign(E, {});
+  m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K);
   for (int r = 0; r < R; r++) moe_route(&m.logits[(size_t)r * E], E, K, &m.idx[(size_t)r * K], &m.gate[(size_t)r * K]);
-  m.egate.assign(E, {}); for (int j = 0; j < K; j++) for (int r = 0; r < R; r++) { const int e = m.idx[(size_t)r * K + j]; m.pos[(size_t)r * K + j] = (int)m.rows[e].size(); m.rows[e].push_back(r); m.egate[e].push_back(m.gate[(size_t)r * K + j]); }
-  m.X.resize(E); m.h1.resize(E); m.h3.resize(E); m.a.resize(E); m.Y.resize(E);
+  moe_rows_from(c, R, m);
   { MoeStats& st = moe_stats(); std::lock_guard<std::mutex> lk(st.mu); auto& v = st.slots[w.layer]; if ((int)v.size() < E) v.resize(E, 0); for (int e = 0; e < E; e++) v[e] += m.rows[e].size(); }
-  for (int e = 0; e < E; e++) {
+}
+// Experts [e0, e1) compute the rows that chose them (ONE matrix product each) and add gate * output into out [R][d] - in ascending expert order, so a row's sum is one fixed chain whatever the experts are split
+// into (all in one process, or in group shards on other nodes that pass `out` on). A row's value does not depend on which other rows were routed with it (the gemm contract).
+inline void moe_experts_forward(const Config& c, const LayerW& w, int e0, int e1, const float* xn2, int R, MoeAct& m, float* out) {
+  const int d = c.d, ff = c.ff, E = c.experts; (void)R;
+  m.X.resize(E); m.h1.resize(E); m.h3.resize(E); m.a.resize(E); m.Y.resize(E);
+  for (int e = e0; e < e1; e++) {
     const size_t n = m.rows[e].size(); if (!n) continue;
     m.X[e].resize(n * d); for (size_t i = 0; i < n; i++) memcpy(&m.X[e][i * d], xn2 + (size_t)m.rows[e][i] * d, d * sizeof(float));
     m.h1[e].resize(n * ff); m.a[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew1[e], w.eq1.empty() ? QW{} : w.eq1[e], m.h1[e].data(), (int)n, ff, d);
     if (c.llama()) { m.h3[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew3[e], w.eq3.empty() ? QW{} : w.eq3[e], m.h3[e].data(), (int)n, ff, d); for (size_t i = 0; i < n * ff; i++) m.a[e][i] = silu1(m.h1[e][i]) * m.h3[e][i]; }
     else act::gelu_forward(m.h1[e].data(), m.a[e].data(), n * ff);
     m.Y[e].resize(n * d); gemm_w(m.a[e].data(), w.ew2[e], w.eq2.empty() ? QW{} : w.eq2[e], m.Y[e].data(), (int)n, d, ff);
-  }
-  for (int r = 0; r < R; r++) {
-    float* o = out + (size_t)r * d; for (int i = 0; i < d; i++) o[i] = 0.f;
-    for (int j = 0; j < K; j++) { const float g = m.gate[(size_t)r * K + j]; const float* y = &m.Y[m.idx[(size_t)r * K + j]][(size_t)m.pos[(size_t)r * K + j] * d]; for (int i = 0; i < d; i++) o[i] = fm::fma(g, y[i], o[i]); }
+    for (size_t i = 0; i < n; i++) { float* o = out + (size_t)m.rows[e][i] * d; const float g = m.egate[e][i]; const float* y = &m.Y[e][i * d]; for (int q = 0; q < d; q++) o[q] = fm::fma(g, y[q], o[q]); }
   }
 }
-// The gradient of the block's input (dxn2 [R][d]) and of the router and experts (accumulated into g) from dy [R][d], the gradient of the experts' output. scale > 0 adds the load-balancing term's gradient
-// (the same factor that scales the loss's gradient, so that distributed and single-process training agree).
-inline void moe_mlp_backward(const Config& c, const LayerW& w, const LayerG& g, const MoeAct& m, const float* xn2, const float* dy, int R, float* dxn2, float scale) {
-  const int d = c.d, ff = c.ff, E = c.experts, K = c.topk;
-  std::fill(dxn2, dxn2 + (size_t)R * d, 0.f); std::vector<float> dgate((size_t)R * K);
-  for (int r = 0; r < R; r++) for (int j = 0; j < K; j++) { const float* y = &m.Y[m.idx[(size_t)r * K + j]][(size_t)m.pos[(size_t)r * K + j] * d]; float s = 0; for (int i = 0; i < d; i++) s = fm::fma(dy[(size_t)r * d + i], y[i], s); dgate[(size_t)r * K + j] = s; }
+// out[R][d] = the whole mixture (front + every expert), for one process that holds all of them.
+inline void moe_mlp_forward(const Config& c, const LayerW& w, const float* xn2, int R, float* out, MoeAct& m) {
+  std::fill(out, out + (size_t)R * c.d, 0.f); moe_front(c, w, xn2, R, m); moe_experts_forward(c, w, 0, c.experts, xn2, R, m, out);
+}
+// What flows backwards through the experts of a block: dy [R][d] (the gradient of the block's output; it also flows past the experts on the residual path), the gradient of the experts' input summed so
+// far (dxn2) and of the gates (dgate [R][topk], filled by the expert that took that slot).
+struct MoeBack { std::vector<float> dy, dxn2, dgate; };
+// Experts [e1-1 .. e0] (DESCENDING: the order a chain of group shards visits them backwards) compute their gradients from b.dy; their input gradients are added into b.dxn2, their gates' into b.dgate.
+// Needs the forward state of these experts in m (the hop that runs this has just recomputed it).
+inline void moe_experts_backward(const Config& c, const LayerW& w, const LayerG& g, int e0, int e1, const MoeAct& m, MoeBack& b, int R) {
+  const int d = c.d, ff = c.ff, K = c.topk; (void)R;
   std::vector<float> dY, dA, d3, dX;
-  for (int e = 0; e < E; e++) {
+  for (int e = e1 - 1; e >= e0; e--) {
     const size_t n = m.rows[e].size(); if (!n) continue;
-    dY.resize(n * d); for (size_t i = 0; i < n; i++) for (int q = 0; q < d; q++) dY[i * d + q] = m.egate[e][i] * dy[(size_t)m.rows[e][i] * d + q];
+    dY.resize(n * d);
+    for (size_t i = 0; i < n; i++) {
+      const size_t r = (size_t)m.rows[e][i]; const float* dyr = &b.dy[r * d]; const float* y = &m.Y[e][i * d]; float s = 0; for (int q = 0; q < d; q++) s = fm::fma(dyr[q], y[q], s);
+      b.dgate[r * K + m.eslot[e][i]] = s; for (int q = 0; q < d; q++) dY[i * d + q] = m.egate[e][i] * dyr[q];
+    }
     mm_tn(m.a[e].data(), dY.data(), g.ew2[e], ff, d, (int)n, true);
     dA.resize(n * ff); mm_nt(dY.data(), w.ew2[e], dA.data(), (int)n, ff, d); dX.resize(n * d);
     if (c.llama()) {
@@ -221,11 +243,16 @@ inline void moe_mlp_backward(const Config& c, const LayerW& w, const LayerG& g, 
       act::gelu_backward(m.h1[e].data(), dA.data(), n * ff);
       mm_tn(m.X[e].data(), dA.data(), g.ew1[e], d, ff, (int)n, true); mm_nt(dA.data(), w.ew1[e], dX.data(), (int)n, d, ff);
     }
-    for (size_t i = 0; i < n; i++) { float* o = dxn2 + (size_t)m.rows[e][i] * d; for (int q = 0; q < d; q++) o[q] += dX[i * d + q]; }   // (experts in ascending order: one order for every row)
+    for (size_t i = 0; i < n; i++) { float* o = &b.dxn2[(size_t)m.rows[e][i] * d]; for (int q = 0; q < d; q++) o[q] += dX[i * d + q]; }
   }
-  std::vector<float> dl((size_t)R * E, 0.f);   // the gradient of the router's logits: through the gates of the chosen experts ...
-  for (int r = 0; r < R; r++) { float sg = 0; for (int j = 0; j < K; j++) sg += m.gate[(size_t)r * K + j] * dgate[(size_t)r * K + j]; for (int j = 0; j < K; j++) dl[(size_t)r * E + m.idx[(size_t)r * K + j]] += m.gate[(size_t)r * K + j] * (dgate[(size_t)r * K + j] - sg); }
-  if (scale > 0 && g_moe_aux > 0) {   // ... and through the balancing term: d/dlogit_rl = coef * p_rl * (f_l - sum_e f_e p_re)
+}
+// The router's backward: the gradient of its logits (through the chosen gates, from b.dgate, and through the balancing term when scale > 0 - at the loss gradient's scale, so that distributed and
+// single-process training agree), its own gradient, and its part of the input gradient (added into b.dxn2 last).
+inline void moe_router_backward(const Config& c, const LayerW& w, const LayerG& g, const MoeAct& m, const float* xn2, MoeBack& b, int R, float scale) {
+  const int d = c.d, E = c.experts, K = c.topk;
+  std::vector<float> dl((size_t)R * E, 0.f);
+  for (int r = 0; r < R; r++) { float sg = 0; for (int j = 0; j < K; j++) sg += m.gate[(size_t)r * K + j] * b.dgate[(size_t)r * K + j]; for (int j = 0; j < K; j++) dl[(size_t)r * E + m.idx[(size_t)r * K + j]] += m.gate[(size_t)r * K + j] * (b.dgate[(size_t)r * K + j] - sg); }
+  if (scale > 0 && g_moe_aux > 0) {   // d/dlogit_rl of the balancing term = coef * p_rl * (f_l - sum_e f_e p_re)
     std::vector<float> f((size_t)E, 0.f); for (int e = 0; e < E; e++) f[e] = (float)m.rows[e].size() / (float)((size_t)R * K);
     const float coef = g_moe_aux * (float)E / (float)R * scale; std::vector<float> p((size_t)E);
     for (int r = 0; r < R; r++) {
@@ -233,16 +260,42 @@ inline void moe_mlp_backward(const Config& c, const LayerW& w, const LayerG& g, 
       float fp = 0; for (int e = 0; e < E; e++) fp += f[e] * p[e]; for (int l = 0; l < E; l++) dl[(size_t)r * E + l] += coef * p[l] * (f[l] - fp);
     }
   }
-  mm_tn(xn2, dl.data(), g.router, d, E, R, true); mm_nt(dl.data(), w.router, dxn2, R, d, E, true);
+  mm_tn(xn2, dl.data(), g.router, d, E, R, true); mm_nt(dl.data(), w.router, b.dxn2.data(), R, d, E, true);
 }
-   // h3: arch 1 only (the up projection)
-struct KVLayer { std::vector<float> k, v; int len = 0; };   // keys/values of one layer: [ctx][d], `len` positions valid
-struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { layers.assign(c.layers, KVLayer{}); } };
+// The whole mixture backward for one process that holds every expert: dy -> dxn2.
+inline void moe_mlp_backward(const Config& c, const LayerW& w, const LayerG& g, const MoeAct& m, const float* xn2, const float* dy, int R, float* dxn2, float scale) {
+  MoeBack b; b.dy.assign(dy, dy + (size_t)R * c.d); b.dxn2.assign((size_t)R * c.d, 0.f); b.dgate.assign((size_t)R * c.topk, 0.f);
+  moe_experts_backward(c, w, g, 0, c.experts, m, b, R); moe_router_backward(c, w, g, m, xn2, b, R, scale); memcpy(dxn2, b.dxn2.data(), (size_t)R * c.d * sizeof(float));
+}
+
+// ---- the experts of a block in GROUP SHARDS (Config::egroup > 0) -----------------------------------------------------------------------------------------------------------------------------
+// The block's shard ("l3": attention, norms, router) runs its front and hands the next hop an open RECORD per row, [x1 | xn2 | partial | idx | gate] (3 d + 2 topk floats; idx as int bits): the stream after the
+// attention, the input of the experts, what the experts have added so far, and the routing. Each group shard ("l3g0", "l3g1", ...) adds its experts' part into `partial`; the LAST group closes the block:
+// x = x1 + partial. Backwards the record is [dy | dxn2 so far | dgate] (2 d + topk): the groups run in reverse and the block's shard finishes with the router.
+inline int moe_fw(const Config& c) { return 3 * c.d + 2 * c.topk; }
+inline int moe_bw(const Config& c) { return 2 * c.d + c.topk; }
+inline bool shard_is_group(const std::string& n) { return n.size() > 3 && n[0] == 'l' && isdigit((unsigned char)n[1]) && n.find('g') != std::string::npos; }   // "l3g1"
+inline void shard_group(const std::string& n, int& l, int& g) { l = atoi(n.c_str() + 1); g = atoi(n.c_str() + n.find('g') + 1); }
+inline void moe_pack(const Config& c, const float* x1, const float* xn2, const float* partial, const MoeAct& m, int R, float* rec) {
+  const int d = c.d, K = c.topk, W = moe_fw(c);
+  for (int r = 0; r < R; r++) { float* o = rec + (size_t)r * W; memcpy(o, x1 + (size_t)r * d, d * 4); memcpy(o + d, xn2 + (size_t)r * d, d * 4); memcpy(o + 2 * d, partial + (size_t)r * d, d * 4); memcpy(o + 3 * d, &m.idx[(size_t)r * K], K * 4); memcpy(o + 3 * d + K, &m.gate[(size_t)r * K], K * 4); }
+}
+// One group shard's forward on a record (in place): its experts [e0, e1) add into the record's partial; the last group of the block turns the record into the closed stream x_out [R][d] (otherwise xout is not touched).
+inline void moe_group_forward(const Config& c, const LayerW& w, int e0, int e1, float* rec, int R, MoeAct& m, std::vector<float>& xn2, bool last, float* xout) {
+  const int d = c.d, K = c.topk, W = moe_fw(c); std::vector<float> partial((size_t)R * d); xn2.resize((size_t)R * d); m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K);
+  for (int r = 0; r < R; r++) { const float* i = rec + (size_t)r * W; memcpy(&xn2[(size_t)r * d], i + d, d * 4); memcpy(&partial[(size_t)r * d], i + 2 * d, d * 4); memcpy(&m.idx[(size_t)r * K], i + 3 * d, K * 4); memcpy(&m.gate[(size_t)r * K], i + 3 * d + K, K * 4); }
+  moe_rows_from(c, R, m); moe_experts_forward(c, w, e0, e1, xn2.data(), R, m, partial.data());
+  for (int r = 0; r < R; r++) { float* i = rec + (size_t)r * W; memcpy(i + 2 * d, &partial[(size_t)r * d], d * 4); if (last) for (int q = 0; q < d; q++) xout[(size_t)r * d + q] = i[q] + partial[(size_t)r * d + q]; }
+}
+inline void moe_back_pack(const Config& c, const MoeBack& b, int R, float* rec) { const int d = c.d, K = c.topk, W = moe_bw(c); for (int r = 0; r < R; r++) { float* o = rec + (size_t)r * W; memcpy(o, &b.dy[(size_t)r * d], d * 4); memcpy(o + d, &b.dxn2[(size_t)r * d], d * 4); memcpy(o + 2 * d, &b.dgate[(size_t)r * K], K * 4); } }
+inline void moe_back_unpack(const Config& c, const float* rec, int R, MoeBack& b) { const int d = c.d, K = c.topk, W = moe_bw(c); b.dy.resize((size_t)R * d); b.dxn2.resize((size_t)R * d); b.dgate.resize((size_t)R * K); for (int r = 0; r < R; r++) { const float* o = rec + (size_t)r * W; memcpy(&b.dy[(size_t)r * d], o, d * 4); memcpy(&b.dxn2[(size_t)r * d], o + d, d * 4); memcpy(&b.dgate[(size_t)r * K], o + 2 * d, K * 4); } }
+// The gradient state that enters the LAST group of a block (or the whole block in one process): dy = the block output's gradient, nothing else yet.
+inline void moe_back_start(const Config& c, const float* dx, int R, MoeBack& b) { b.dy.assign(dx, dx + (size_t)R * c.d); b.dxn2.assign((size_t)R * c.d, 0.f); b.dgate.assign((size_t)R * c.topk, 0.f); }
 
 // One transformer block, in place on x[T,d]; fills `a` with what backward needs. Used by the
 // local model AND by workers running a layer shard. noinline: keeps one copy of the float
 // reductions so every caller (any process) computes bit-identical results.
-[[gnu::noinline]] inline void layer_forward(const Config& c, const LayerW& w, float* x, int T, LayerAct& a) {
+[[gnu::noinline]] inline void layer_forward(const Config& c, const LayerW& w, float* x, int T, LayerAct& a, bool front_only = false) {   // front_only (experts in group shards): stop after the router; x is not changed, a.x1 / a.xn2 / a.moe hold what the next hops need
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, KH = c.kv_heads(), G = H / KH, kvd = c.kvd(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   // Per-thread scratch (fresh big allocations page-fault). NEVER name a thread_local inside a lambda the pool runs: other threads would see THEIR copy. Use the pointer.
@@ -269,7 +322,7 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
   a.xn2.resize((size_t)T * d); a.r2.resize(T);
   lap("f.residual");
   rms_fwd(a.x1.data(), w.norm2, a.xn2.data(), a.r2.data(), T, d); lap("f.rms");
-  if (c.moe()) { moe_mlp_forward(c, w, a.xn2.data(), T, tmp, a.moe); lap("f.moe"); }
+  if (c.moe()) { if (front_only) { moe_front(c, w, a.xn2.data(), T, a.moe); lap("f.moe front"); return; } moe_mlp_forward(c, w, a.xn2.data(), T, tmp, a.moe); lap("f.moe"); }
   else {
   a.h1.resize((size_t)T * ff); a.a.resize((size_t)T * ff);
   gemm_w(a.xn2.data(), w.w1, w.qw1, a.h1.data(), T, ff, d); lap("f.gemm w1");
@@ -368,37 +421,44 @@ inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, st
   return idx[k - 1];
 }
 
+// The weights of experts [e0, e1) of block l (entries outside the range stay null: a group shard holds only its experts). Float, or int8 when getq says so.
+template <class F, class Q> inline void moe_experts_w(const Config& c, int l, int e0, int e1, F getf, Q getq, LayerW& w) {
+  const int E = c.experts; w.ew1.assign(E, nullptr); w.ew2.assign(E, nullptr); w.ew3.assign(E, nullptr); w.eq1.assign(E, QW{}); w.eq2.assign(E, QW{}); w.eq3.assign(E, QW{});
+  auto ex = [&](int e, const char* part, std::vector<const float*>& f, std::vector<QW>& q) { const std::string n = ename(c, l, e, part); const QW t = getq(n); q[e] = t; f[e] = t.q ? nullptr : getf(n); };
+  for (int e = e0; e < e1; e++) { ex(e, "w1", w.ew1, w.eq1); ex(e, "w2", w.ew2, w.eq2); if (c.llama()) ex(e, "w3", w.ew3, w.eq3); }
+}
+// All the weights of block l as ONE process holds them (a mixture's router and every expert, wherever its shard is called).
 template <class F> inline LayerW layer_w(const Config& c, int l, F get) {
   const bool mo = c.moe(); LayerW w{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), mo ? nullptr : get(lname(l, "w1")), mo ? nullptr : get(lname(l, "w2")), c.llama() && !mo ? get(lname(l, "w3")) : nullptr};
-  w.layer = l;
-  if (mo) { w.router = get(lname(l, "router")); for (int e = 0; e < c.experts; e++) { w.ew1.push_back(get(ename(l, e, "w1"))); w.ew2.push_back(get(ename(l, e, "w2"))); if (c.llama()) w.ew3.push_back(get(ename(l, e, "w3"))); } }
+  w.layer = l; if (mo) { w.router = get(lname(l, "router")); moe_experts_w(c, l, 0, c.experts, get, [](const std::string&) { return QW{}; }, w); }
   return w;
 }
-// Like layer_w, for weights that may be int8: getq(name) returns the int8 matrix of that tensor if there is one (then the float pointer stays null). The experts and the router stay float32.
-template <class F, class Q> inline LayerW layer_wq(const Config& c, int l, F getf, Q getq) {
+// Like layer_w, for weights that may be int8: getq(name) returns the int8 matrix of that tensor if there is one (then the float pointer stays null). The router stays float32.
+template <class F, class Q> inline LayerW layer_wq(const Config& c, int l, F getf, Q getq, bool front = false) {   // front: the experts are in group shards, this shard (attention and router) has none
   LayerW w{getf(lname(l, "norm1")), nullptr, nullptr, getf(lname(l, "norm2")), nullptr, nullptr, nullptr};
   auto one = [&](const char* part, const float*& f, QW& q) { const std::string n = lname(l, part); q = getq(n); f = q.q ? nullptr : getf(n); };
-  one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo);
-  w.layer = l;
-  if (c.moe()) {
-    w.router = getf(lname(l, "router"));
-    auto ex = [&](int e, const char* part, std::vector<const float*>& f, std::vector<QW>& q) { const std::string n = ename(l, e, part); QW t = getq(n); q.push_back(t); f.push_back(t.q ? nullptr : getf(n)); };
-    for (int e = 0; e < c.experts; e++) { ex(e, "w1", w.ew1, w.eq1); ex(e, "w2", w.ew2, w.eq2); if (c.llama()) ex(e, "w3", w.ew3, w.eq3); }
-    return w;
-  }
+  one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo); w.layer = l;
+  if (c.moe()) { w.router = getf(lname(l, "router")); if (!front) moe_experts_w(c, l, 0, c.experts, getf, getq, w); return w; }
   one("w1", w.w1, w.qw1); one("w2", w.w2, w.qw2); if (c.llama()) one("w3", w.w3, w.qw3);
   return w;
 }
-template <class F> inline LayerG layer_g(const Config& c, int l, F get) {
+// The experts of group shard "l<l>g<g>": a LayerW with only those experts set.
+template <class F, class Q> inline LayerW layer_wg(const Config& c, int l, int g, F getf, Q getq) { LayerW w{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}; w.layer = l; moe_experts_w(c, l, g * c.egroup, std::min(c.experts, (g + 1) * c.egroup), getf, getq, w); return w; }
+template <class F> inline LayerG layer_g(const Config& c, int l, F get, bool front = false) {
   const bool mo = c.moe(); LayerG g{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), mo ? nullptr : get(lname(l, "w1")), mo ? nullptr : get(lname(l, "w2")), c.llama() && !mo ? get(lname(l, "w3")) : nullptr};
-  if (mo) { g.router = get(lname(l, "router")); for (int e = 0; e < c.experts; e++) { g.ew1.push_back(get(ename(l, e, "w1"))); g.ew2.push_back(get(ename(l, e, "w2"))); if (c.llama()) g.ew3.push_back(get(ename(l, e, "w3"))); } }
+  if (mo) { g.router = get(lname(l, "router")); if (!front) { g.ew1.assign(c.experts, nullptr); g.ew2.assign(c.experts, nullptr); g.ew3.assign(c.experts, nullptr); for (int e = 0; e < c.experts; e++) { g.ew1[e] = get(ename(c, l, e, "w1")); g.ew2[e] = get(ename(c, l, e, "w2")); if (c.llama()) g.ew3[e] = get(ename(c, l, e, "w3")); } } }
+  return g;
+}
+template <class F> inline LayerG layer_gg(const Config& c, int l, int gi, F get) {   // the gradient buffers of group shard "l<l>g<gi>"
+  LayerG g{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}; g.ew1.assign(c.experts, nullptr); g.ew2.assign(c.experts, nullptr); g.ew3.assign(c.experts, nullptr);
+  for (int e = gi * c.egroup; e < std::min(c.experts, (gi + 1) * c.egroup); e++) { g.ew1[e] = get(ename(c, l, e, "w1")); g.ew2[e] = get(ename(c, l, e, "w2")); if (c.llama()) g.ew3[e] = get(ename(c, l, e, "w3")); }
   return g;
 }
 
 // Backward through one transformer block for ONE sequence. `a` = the activations saved by layer_forward; dx [T,d] holds the
 // gradient wrt the block's OUTPUT on entry and wrt its INPUT on return. Parameter gradients are ACCUMULATED into g.
 // Used by single-process training and by workers - one copy of the code, so both produce the same bits.
-[[gnu::noinline]] inline void layer_backward(const Config& c, const LayerW& w, const LayerG& g, const LayerAct& a, float* dx, int T, float scale = 0.f) {   // scale > 0: also the gradient of the experts' load-balancing term (mixture of experts), at the loss gradient's scale
+[[gnu::noinline]] inline void layer_backward(const Config& c, const LayerW& w, const LayerG& g, const LayerAct& a, float* dx, int T, float scale = 0.f, MoeBack* ext = nullptr) {   // ext (experts in group shards): the groups have already run backwards; ext holds their dxn2 and dgate, this block only finishes with the router   // scale > 0: also the gradient of the experts' load-balancing term (mixture of experts), at the loss gradient's scale
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, KH = c.kv_heads(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   // Scratch is kept per thread between calls: fresh multi-MB allocations page-fault on first touch, and those faults serialise the pool.
@@ -407,7 +467,7 @@ template <class F> inline LayerG layer_g(const Config& c, int l, F get) {
   da.resize((size_t)T * ff); dxn2.resize((size_t)T * d); dO.resize((size_t)T * d); dqkv.resize((size_t)T * qs); dxn1.resize((size_t)T * d);
   dS.resize((size_t)H * T * T); dx1.assign(dx, dx + (size_t)T * d);
   lap("b.alloc");
-  if (c.moe()) { moe_mlp_backward(c, w, g, a.moe, a.xn2.data(), dx, T, dxn2.data(), scale); lap("b.moe"); }
+  if (c.moe()) { if (ext) { moe_router_backward(c, w, g, a.moe, a.xn2.data(), *ext, T, scale); memcpy(dxn2.data(), ext->dxn2.data(), (size_t)T * d * sizeof(float)); } else moe_mlp_backward(c, w, g, a.moe, a.xn2.data(), dx, T, dxn2.data(), scale); lap("b.moe"); }
   else {
   mm_tn(a.a.data(), dx, g.w2, ff, d, T, true); lap("b.dW2");
   mm_nt(dx, w.w2, da.data(), T, ff, d); lap("b.dA");
@@ -517,7 +577,7 @@ class Model {
   void enable_int8(float levels = q8::levels()) {
     auto one = [&](const std::string& n, int K, int N) { QT& t = qt_[n]; t.q.resize(q8::qbytes(K, N)); t.s.resize(q8::sfloats(N)); q8::quantize(W(n), K, N, t.q.data(), t.s.data(), levels); };
     for (int l = 0; l < c.layers; l++) { one(lname(l, "wqkv"), c.d, c.qkv_w()); one(lname(l, "wo"), c.d, c.d); if (!c.moe()) { one(lname(l, "w1"), c.d, c.ff); one(lname(l, "w2"), c.ff, c.d); if (c.llama()) one(lname(l, "w3"), c.d, c.ff); }
-      else for (int e = 0; e < c.experts; e++) { one(ename(l, e, "w1"), c.d, c.ff); one(ename(l, e, "w2"), c.ff, c.d); if (c.llama()) one(ename(l, e, "w3"), c.d, c.ff); } }
+      else for (int e = 0; e < c.experts; e++) { one(ename(c, l, e, "w1"), c.d, c.ff); one(ename(c, l, e, "w2"), c.ff, c.d); if (c.llama()) one(ename(c, l, e, "w3"), c.d, c.ff); } }
     one("lm_head", c.d, c.vocab); int8_ = true;
   }
   QW qw(const std::string& n) { auto it = qt_.find(n); return int8_ && it != qt_.end() ? QW{it->second.q.data(), it->second.s.data()} : QW{}; }

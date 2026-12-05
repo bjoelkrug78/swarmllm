@@ -89,7 +89,7 @@ inline uint64_t numerics_fingerprint_llama() {
 
 // The same for the mixture of experts (v0.7): the router's choice and gates on many logit rows (ties included), and two small expert models (arch 0 with 4 experts top-2; arch 1 with grouped-query attention,
 // 3 experts top-1) trained for a few steps in two data-parallel groups, with the balancing term, and sampled. Separate again, so that the hashes above stay as they are.
-constexpr uint64_t kNumericsFingerprintMoe = 0x94715455fd8472deull;
+constexpr uint64_t kNumericsFingerprintMoe = 0xdb1ba2d2effe7783ull;
 inline uint64_t numerics_fingerprint_moe() {
   SerialScope serial;
   uint64_t h = 14695981039346656037ull;

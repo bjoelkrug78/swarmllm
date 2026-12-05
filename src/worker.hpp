@@ -1324,7 +1324,7 @@ class Worker {
     const int l = atoi(shard.c_str() + 1);
     if (cf.moe()) {   // a router and E experts (float32 in every copy), attention matrices float or int8
       const size_t dd = (size_t)cf.d; const std::string bad = "shard " + shard + " has another shape than the model (a replica that has not been repaired yet?)";
-      if (!(ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && (ws.has(ename(l, cf.experts - 1, "w1")) || ws.has(ename(l, cf.experts - 1, "w1") + ".q")) && (ws.has(ename(l, 0, "w1") + ".q") ? ws.numel(ename(l, 0, "w1") + ".q") == q8::qfloats(cf.d, cf.ff) : ws.numel(ename(l, 0, "w1")) == dd * cf.ff))) return bad;
+      if (!(ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && (ws.has(ename(cf, l, cf.experts - 1, "w1")) || ws.has(ename(cf, l, cf.experts - 1, "w1") + ".q")) && (ws.has(ename(cf, l, 0, "w1") + ".q") ? ws.numel(ename(cf, l, 0, "w1") + ".q") == q8::qfloats(cf.d, cf.ff) : ws.numel(ename(cf, l, 0, "w1")) == dd * cf.ff))) return bad;
       const std::string qkv = lname(l, "wqkv"); if (ws.has(qkv + ".q")) return ws.numel(qkv + ".q") == q8::qfloats(cf.d, cf.qkv_w()) && ws.numel(qkv + ".s") == q8::sfloats(cf.qkv_w()) ? "" : bad;
       return ws.numel(qkv) == dd * cf.qkv_w() ? "" : bad;
     }
