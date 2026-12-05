@@ -26,6 +26,18 @@ int main() {
         moe_group_forward(c, wg, g * c.egroup, std::min(c.experts, (g + 1) * c.egroup), (float*)wire.data(), T, gm[l][g], gxn2[l][g], g == G - 1, x.data()); rec = wire;
       }
     }
+    { // fan-out serving: every group computes its experts' outputs from the record alone, the holder of the record adds them in expert order
+      bool fan = true; std::vector<float> xf((size_t)T * d); embed_forward(c, st.at("tok_emb").data(), c.llama() ? nullptr : st.at("pos_emb").data(), seq.data(), T, xf.data());
+      for (int l = 0; l < c.layers; l++) {
+        LayerAct a; LayerW wf = layer_wq(c, l, getf, getq, true); layer_forward(c, wf, xf.data(), T, a, true);
+        std::vector<float> rec((size_t)T * moe_fw(c)), zero((size_t)T * d, 0.f); moe_pack(c, a.x1.data(), a.xn2.data(), zero.data(), a.moe, T, rec.data());
+        std::vector<std::vector<float>> ys(G); std::vector<MoePart> parts;
+        for (int g = G - 1; g >= 0; g--) moe_group_ys(c, layer_wg(c, l, g, getf, getq), g * c.egroup, std::min(c.experts, (g + 1) * c.egroup), rec.data(), T, ys[g]);   // (any order: they do not depend on each other)
+        for (int g = 0; g < G; g++) parts.push_back({g * c.egroup, std::min(c.experts, (g + 1) * c.egroup), ys[g].data()});
+        moe_fanout_combine(c, rec.data(), T, parts, xf.data());
+      }
+      fan = A.xl.size() == xf.size() && memcmp(A.xl.data(), xf.data(), xf.size() * 4) == 0; printf("  fan-out serving (groups computed independently, combined in order): %s\n", fan ? "bit-identical to one process" : "DIFFERS"); fails += !fan;
+    }
     bool same = A.xl.size() == x.size() && memcmp(A.xl.data(), x.data(), x.size() * 4) == 0;
     std::vector<float> dx((size_t)T * d); const float loss2 = head_loss_backward(c, st.at("final_norm").data(), st.at("lm_head").data(), gr.at("final_norm").data(), gr.at("lm_head").data(), x.data(), seq.data() + 1, T, scale, dx.data());
     for (int l = c.layers - 1; l >= 0; l--) {

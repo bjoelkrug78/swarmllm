@@ -288,6 +288,24 @@ inline void moe_group_forward(const Config& c, const LayerW& w, int e0, int e1, 
   moe_rows_from(c, R, m); moe_experts_forward(c, w, e0, e1, xn2.data(), R, m, partial.data());
   for (int r = 0; r < R; r++) { float* i = rec + (size_t)r * W; memcpy(i + 2 * d, &partial[(size_t)r * d], d * 4); if (last) for (int q = 0; q < d; q++) xout[(size_t)r * d + q] = i[q] + partial[(size_t)r * d + q]; }
 }
+// FAN-OUT (serving): the groups of a block need not run one after the other. Each group's node computes only its experts' outputs from the record (moe_group_ys: the outputs of experts [e0, e1) for the rows
+// that chose them, concatenated in ascending expert order, rows in the order moe_rows_from lists them), and whoever holds the record adds them in the fixed expert order (moe_fanout_combine): the same fma
+// chain per row as the sequential chain of hops, so the same bits - however many nodes took part.
+inline void moe_group_ys(const Config& c, const LayerW& w, int e0, int e1, const float* rec, int R, std::vector<float>& ys) {
+  const int d = c.d, K = c.topk, W = moe_fw(c); MoeAct m; std::vector<float> xn2((size_t)R * d), unused((size_t)R * d, 0.f); m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K);
+  for (int r = 0; r < R; r++) { const float* i = rec + (size_t)r * W; memcpy(&xn2[(size_t)r * d], i + d, d * 4); memcpy(&m.idx[(size_t)r * K], i + 3 * d, K * 4); memcpy(&m.gate[(size_t)r * K], i + 3 * d + K, K * 4); }
+  moe_rows_from(c, R, m); moe_experts_forward(c, w, e0, e1, xn2.data(), R, m, unused.data());   // (the sum into `unused` is not used: only m.Y)
+  ys.clear(); for (int e = e0; e < e1; e++) ys.insert(ys.end(), m.Y[e].begin(), m.Y[e].begin() + (long)m.rows[e].size() * d);
+}
+struct MoePart { int e0, e1; const float* ys; };
+inline void moe_fanout_combine(const Config& c, const float* rec, int R, const std::vector<MoePart>& parts, float* xout) {
+  const int d = c.d, K = c.topk, W = moe_fw(c); MoeAct m; std::vector<float> partial((size_t)R * d); m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K);
+  for (int r = 0; r < R; r++) { const float* i = rec + (size_t)r * W; memcpy(&partial[(size_t)r * d], i + 2 * d, d * 4); memcpy(&m.idx[(size_t)r * K], i + 3 * d, K * 4); memcpy(&m.gate[(size_t)r * K], i + 3 * d + K, K * 4); }
+  moe_rows_from(c, R, m);
+  for (auto& pt : parts) { const float* y = pt.ys; for (int e = pt.e0; e < pt.e1; e++) { const size_t n = m.rows[e].size();
+    for (size_t i = 0; i < n; i++) { float* o = &partial[(size_t)m.rows[e][i] * d]; const float g = m.egate[e][i]; for (int q = 0; q < d; q++) o[q] = fm::fma(g, y[i * d + q], o[q]); } y += n * d; } }
+  for (int r = 0; r < R; r++) for (int q = 0; q < d; q++) xout[(size_t)r * d + q] = rec[(size_t)r * W + q] + partial[(size_t)r * d + q];
+}
 inline void moe_back_pack(const Config& c, const MoeBack& b, int R, float* rec) { const int d = c.d, K = c.topk, W = moe_bw(c); for (int r = 0; r < R; r++) { float* o = rec + (size_t)r * W; memcpy(o, &b.dy[(size_t)r * d], d * 4); memcpy(o + d, &b.dxn2[(size_t)r * d], d * 4); memcpy(o + 2 * d, &b.dgate[(size_t)r * K], K * 4); } }
 inline void moe_back_unpack(const Config& c, const float* rec, int R, MoeBack& b) { const int d = c.d, K = c.topk, W = moe_bw(c); b.dy.resize((size_t)R * d); b.dxn2.resize((size_t)R * d); b.dgate.resize((size_t)R * K); for (int r = 0; r < R; r++) { const float* o = rec + (size_t)r * W; memcpy(&b.dy[(size_t)r * d], o, d * 4); memcpy(&b.dxn2[(size_t)r * d], o + d, d * 4); memcpy(&b.dgate[(size_t)r * K], o + 2 * d, K * 4); } }
 // The gradient state that enters the LAST group of a block (or the whole block in one process): dy = the block output's gradient, nothing else yet.
