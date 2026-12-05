@@ -9,9 +9,9 @@ static void run(const Config& c, TensorMap& st, const std::vector<int>& toks, st
 }
 int main() {
   int fails = 0;
-  struct Case { const char* name; int arch, kvh; };
-  for (Case cs : {Case{"arch 0", 0, 0}, Case{"arch 1 (RoPE, SwiGLU)", 1, 0}, Case{"arch 1 + GQA", 1, 2}}) for (int k : {2, 4}) for (float noise : {0.f, 0.01f}) {
-    Config c; c.vocab = 64; c.d = 32; c.layers = 2; c.heads = 4; c.ctx = 16; c.ff = 64; c.arch = cs.arch; c.kvh = cs.kvh;
+  struct Case { const char* name; int arch, kvh, experts; };
+  for (Case cs : {Case{"arch 0", 0, 0, 0}, Case{"arch 1 (RoPE, SwiGLU)", 1, 0, 0}, Case{"arch 1 + GQA", 1, 2, 0}, Case{"arch 0 + 4 experts top-2", 0, 0, 4}, Case{"arch 1 + GQA + 4 experts top-2", 1, 2, 4}}) for (int k : {2, 4}) for (float noise : {0.f, 0.01f}) {
+    Config c; c.vocab = 64; c.d = 32; c.layers = 2; c.heads = 4; c.ctx = 16; c.ff = 64; c.arch = cs.arch; c.kvh = cs.kvh; c.experts = cs.experts; c.topk = cs.experts ? 2 : 0;
     TensorMap st; for (auto& s : model_specs(c)) { st[s.name].assign(spec_numel(s), 0.f); init_tensor(c, s.name, st[s.name].data(), st[s.name].size(), 5); }
     for (auto& [n, v] : st) if (n.find("norm") != std::string::npos) for (size_t i = 0; i < v.size(); i++) v[i] = 1.f + 0.1f * (float)(i % 5);   // gains that are not all 1
     std::vector<int> toks; for (int i = 0; i < 12; i++) toks.push_back((i * 7 + 3) % c.vocab);

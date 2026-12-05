@@ -32,7 +32,7 @@ class WeightStore {
   std::unordered_map<std::string, const Entry*> idx_;
 
   static size_t align(size_t x) { return (x + kPage - 1) & ~(kPage - 1); }
-  static void check(bool ok, const char* msg) { if (!ok) throw std::runtime_error(msg); }
+  static void check(bool ok, const std::string& msg) { if (!ok) throw std::runtime_error(msg); }
 
   void map(bool writable) {
     size_ = os::file_size(fd_);
@@ -135,7 +135,7 @@ class WeightStore {
 
  private:
   const Entry& at(const std::string& n) {
-    auto it = idx_.find(n); check(it != idx_.end(), "unknown tensor"); return *it->second;
+    auto it = idx_.find(n); check(it != idx_.end(), "unknown tensor " + n); return *it->second;
   }
 };
 

@@ -87,12 +87,35 @@ inline uint64_t numerics_fingerprint_llama() {
   return h;
 }
 
+// The same for the mixture of experts (v0.7): the router's choice and gates on many logit rows (ties included), and two small expert models (arch 0 with 4 experts top-2; arch 1 with grouped-query attention,
+// 3 experts top-1) trained for a few steps in two data-parallel groups, with the balancing term, and sampled. Separate again, so that the hashes above stay as they are.
+constexpr uint64_t kNumericsFingerprintMoe = 0x94715455fd8472deull;
+inline uint64_t numerics_fingerprint_moe() {
+  SerialScope serial;
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](uint32_t v) { for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFFu; h *= 1099511628211ull; } };
+  auto mixf = [&](float f) { mix(fm::f2u(f)); };
+  std::mt19937_64 r(2026);
+  for (int i = 0; i < 400; i++) { float lg[8]; for (auto& v : lg) v = (float)((int64_t)(r() % 41) - 20) / 7.f; if (i % 5 == 0) lg[3] = lg[5]; int idx[3]; float g[3]; moe_route(lg, 8, 3, idx, g); for (int j = 0; j < 3; j++) { mix((uint32_t)idx[j]); mixf(g[j]); } }
+  for (int shape = 0; shape < 2; shape++) {
+    Config c; c.vocab = 40; c.heads = 4; c.d = 64; c.layers = 2; c.ctx = 24; c.ff = 48; c.arch = shape; c.kvh = shape ? 2 : 0; c.experts = shape ? 3 : 4; c.topk = shape ? 1 : 2;
+    std::map<std::string, std::vector<float>> store; for (auto& s : model_specs(c)) store[s.name].assign(spec_numel(s), 0.f);
+    Model m(c, [&](const std::string& n) { return store[n].data(); }); m.init_random(3, 0.1f);
+    std::vector<std::vector<int>> batch(4, std::vector<int>(c.ctx + 1)); for (auto& s : batch) for (auto& t : s) t = (int)(r() % (uint64_t)c.vocab);
+    for (int step = 0; step < 3; step++) { m.zero_grads(); const double loss = m.fwd_bwd_groups(batch, c.ctx, 2); const float gn = m.adam_step(1e-2f); mixf((float)loss); mixf(gn); }
+    for (auto& [n, q] : m.p) for (size_t i = 0; i < q.n; i++) mixf(q.w[i]);
+    std::mt19937_64 rg(9); m.generate({1, 2, 3}, 12, 0.8f, 8, rg, [&](int b) { mix((uint32_t)b); return true; });
+  }
+  return h;
+}
+
 // "portable-1" for a build that computes the reference arithmetic, "portable-1!<hash>" for one that does not. (Computed once; SYNCZERO_NUMERICS_CLASS pretends, for tests.)
 inline const std::string& numerics_class() {
   static const std::string c = [] {
     if (const char* e = getenv("SYNCZERO_NUMERICS_CLASS")) if (*e) return std::string(e);
-    const uint64_t fp = numerics_fingerprint(), fl = numerics_fingerprint_llama();
-    if (fp == kNumericsFingerprint && fl == kNumericsFingerprintLlama) return std::string(kNumericsVersion);
+    const uint64_t fp = numerics_fingerprint(), fl = numerics_fingerprint_llama(), fm_ = numerics_fingerprint_moe();
+    if (fp == kNumericsFingerprint && fl == kNumericsFingerprintLlama && fm_ == kNumericsFingerprintMoe) return std::string(kNumericsVersion);
+    if (fp == kNumericsFingerprint && fl == kNumericsFingerprintLlama) { char b[32]; snprintf(b, sizeof b, "moe-%016llx", (unsigned long long)fm_); return std::string(kNumericsVersion) + "!" + b; }
     if (fp == kNumericsFingerprint) { char b[32]; snprintf(b, sizeof b, "llama-%016llx", (unsigned long long)fl); return std::string(kNumericsVersion) + "!" + b; }
     char b[32]; snprintf(b, sizeof b, "%016llx", (unsigned long long)fp); return std::string(kNumericsVersion) + "!" + b;
   }();

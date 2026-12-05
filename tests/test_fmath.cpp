@@ -125,6 +125,7 @@ int main() {
   {
     const uint64_t fp = numerics_fingerprint();
     { const uint64_t fl = numerics_fingerprint_llama(); printf("llama fingerprint %016llx\n", (unsigned long long)fl); CHECK(fl == kNumericsFingerprintLlama, "the self-test of the Llama-style blocks hashes to %016llx but numerics.hpp says %016llx", (unsigned long long)fl, (unsigned long long)kNumericsFingerprintLlama); }
+    { const uint64_t fo = numerics_fingerprint_moe(); printf("moe fingerprint %016llx\n", (unsigned long long)fo); CHECK(fo == kNumericsFingerprintMoe, "the self-test of the mixture of experts hashes to %016llx but numerics.hpp says %016llx", (unsigned long long)fo, (unsigned long long)kNumericsFingerprintMoe); }
     CHECK(fp == kNumericsFingerprint, "the arithmetic self-test hashes to %016llx but numerics.hpp says %016llx: if the arithmetic was changed on purpose, take the next kNumericsVersion and put this hash in kNumericsFingerprint (and kExpected above); if not, this build computes something else",
           (unsigned long long)fp, (unsigned long long)kNumericsFingerprint);
     CHECK(numerics_verified() && numerics_class() == kNumericsVersion, "numerics_class() is '%s'", numerics_class().c_str());

@@ -722,7 +722,8 @@ class Worker {
   std::vector<long> q8_versions(const std::string& s) { std::lock_guard<std::mutex> lk(q8mu_); auto it = q8_have_.find(s); return it == q8_have_.end() ? std::vector<long>() : std::vector<long>(it->second.begin(), it->second.end()); }
   static bool q8_matrix(const std::string& name, const std::vector<uint32_t>& shape) {
     if (shape.size() != 2) return false; if (name == "lm_head") return true;
-    const size_t dot = name.find('.'); if (dot == std::string::npos) return false; const std::string part = name.substr(dot + 1); return part == "wqkv" || part == "wo" || part == "w1" || part == "w2" || part == "w3";
+    const size_t dot = name.find('.'); if (dot == std::string::npos) return false; std::string part = name.substr(dot + 1); if (part.size() > 3 && part[0] == 'e' && isdigit((unsigned char)part[1])) part = part.substr(part.find('.') + 1);   // an expert's matrix ("e3.w1") is quantized like the dense one; the router (a [d, E] matrix) stays float
+    return part == "wqkv" || part == "wo" || part == "w1" || part == "w2" || part == "w3";
   }
   // The file image of the int8 copy of the float shard file `src` ("" if the shard has nothing to quantize: the embeddings; they are served from the float file).
   static std::string q8_image(const std::string& src) {
@@ -1285,7 +1286,7 @@ class Worker {
   std::string grow_stage(const std::string& shard, long newver, uint64_t seed, const Config& oc, const Config& nc, long& ostep) {
     if (ram_active_) return "the training state is in RAM: finish the training run first";
     if (version(shard) != newver - 1) return "shard " + shard + " is at version " + std::to_string(version(shard)) + ", expected " + std::to_string(newver - 1);
-    const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = nc.d != oc.d || (block && nc.ff != oc.ff);
+    const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = nc.d != oc.d || (block && (nc.ff != oc.ff || nc.moe() != oc.moe()));
     ostep = -1; std::string o = fs::exists(path(shard, ".opt")) ? read_nocache(path(shard, ".opt")) : "";
     if (o.size() >= 24) { uint64_t tt; memcpy(&tt, o.data() + 8, 8); ostep = (long)tt; }
     std::string err;
@@ -1321,7 +1322,12 @@ class Worker {
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
     if (shard.size() < 2 || shard[0] != 'l' || !isdigit((unsigned char)shard[1])) return "";
     const int l = atoi(shard.c_str() + 1);
-    if (cf.moe()) { const size_t dd = (size_t)cf.d; return ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && ws.has(ename(l, cf.experts - 1, "w1")) && ws.numel(ename(l, 0, "w1")) == dd * cf.ff && ws.numel(lname(l, "wqkv")) == dd * cf.qkv_w() ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet?)"; }
+    if (cf.moe()) {   // a router and E experts (float32 in every copy), attention matrices float or int8
+      const size_t dd = (size_t)cf.d; const std::string bad = "shard " + shard + " has another shape than the model (a replica that has not been repaired yet?)";
+      if (!(ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && (ws.has(ename(l, cf.experts - 1, "w1")) || ws.has(ename(l, cf.experts - 1, "w1") + ".q")) && (ws.has(ename(l, 0, "w1") + ".q") ? ws.numel(ename(l, 0, "w1") + ".q") == q8::qfloats(cf.d, cf.ff) : ws.numel(ename(l, 0, "w1")) == dd * cf.ff))) return bad;
+      const std::string qkv = lname(l, "wqkv"); if (ws.has(qkv + ".q")) return ws.numel(qkv + ".q") == q8::qfloats(cf.d, cf.qkv_w()) && ws.numel(qkv + ".s") == q8::sfloats(cf.qkv_w()) ? "" : bad;
+      return ws.numel(qkv) == dd * cf.qkv_w() ? "" : bad;
+    }
     if (ws.has(lname(l, "w1") + ".q")) {   // an int8 copy: the sizes of the quantized matrices
       auto ok = [&](const char* part, int K, int N) { const std::string n = lname(l, part); return ws.has(n + ".q") && ws.numel(n + ".q") == q8::qfloats(K, N) && ws.numel(n + ".s") == q8::sfloats(N); };
       return ok("wqkv", cf.d, cf.qkv_w()) && ok("wo", cf.d, cf.d) && ok("w1", cf.d, cf.ff) && ok("w2", cf.ff, cf.d) && (!cf.llama() || ok("w3", cf.d, cf.ff)) ? "" : "shard " + shard + " has another shape than the model (an int8 copy of another model?)";

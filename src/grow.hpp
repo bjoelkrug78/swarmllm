@@ -13,14 +13,15 @@
 #include <vector>
 #include "model.hpp"
 #include "shards.hpp"
+#include "moe.hpp"
 #include "widen.hpp"
 
 namespace swarm {
 
-struct GrowSpec { int add_layers = 0; int at = -1; int new_ff = 0; int widen = 0; /* factor 2..8: d, heads and kv heads times it (src/widen.hpp); alone */ };   // at: index of the first NEW layer in the grown model (-1: on top, just below the head)
+struct GrowSpec { int add_layers = 0; int at = -1; int new_ff = 0; int widen = 0; /* factor 2..8: d, heads and kv heads times it (src/widen.hpp); alone */ int experts = 0, topk = 2; /* >= 2: every block's MLP becomes that many experts (src/moe.hpp, upcycled); alone */ };   // at: index of the first NEW layer in the grown model (-1: on top, just below the head)
 using TensorMap = std::map<std::string, std::vector<float>>;           // tensors by name
 
-inline Config grown_config(const Config& c, const GrowSpec& g) { if (g.widen > 1) return widened_config(c, g.widen); Config n = c; n.layers += g.add_layers; if (g.new_ff > 0) n.ff = g.new_ff; return n; }
+inline Config grown_config(const Config& c, const GrowSpec& g) { if (g.widen > 1) return widened_config(c, g.widen); if (g.experts > 1) { Config n = c; n.experts = g.experts; n.topk = g.topk; return n; } Config n = c; n.layers += g.add_layers; if (g.new_ff > 0) n.ff = g.new_ff; return n; }
 
 // One tensor of a block that already existed, in the model grown to nc.ff (`name` = its name there, `ov` = the old tensor).
 inline std::vector<float> grow_block_tensor(const Config& oc, const Config& nc, const std::string& name, const std::string& part, const std::vector<float>& ov, bool weights, uint64_t seed) {
@@ -39,6 +40,10 @@ inline std::vector<float> new_block_tensor(const Config& nc, const std::string& 
 // The tensors of ONE block shard ("l3") grown to nc.ff, from the shard's old tensors by name.
 inline TensorMap grow_shard_tensors(const Config& oc, const Config& nc, const std::string& shard, const TensorMap& old, bool weights, uint64_t seed) {
   TensorMap out;
+  if (nc.moe() && !oc.moe()) {   // dense -> experts: the block's MLP is copied into every expert (exact), the router starts small and random (src/moe.hpp)
+    TensorMap out; const int l = shard.size() > 1 && shard[0] == 'l' ? atoi(shard.c_str() + 1) : -1; TensorMap up; if (l >= 0) up = moe::upcycle_block(oc, l, nc.experts, old, weights, weights ? kWidenNoise : 0.f, 0.02f, seed);
+    for (auto& sp : shard_specs(nc, shard)) { auto it = up.find(sp.name); out[sp.name] = it != up.end() ? it->second : old.at(sp.name); } return out;
+  }
   if (nc.d != oc.d) { for (auto& sp : shard_specs(nc, shard)) out[sp.name] = widen_tensor(oc, nc.d / oc.d, sp.name, old.at(sp.name), weights, kWidenNoise, seed); return out; }   // wider residual stream: every shard
   for (auto& sp : shard_specs(nc, shard)) out[sp.name] = grow_block_tensor(oc, nc, sp.name, sp.name.substr(sp.name.find('.') + 1), old.at(sp.name), weights, seed);
   return out;
@@ -46,6 +51,13 @@ inline TensorMap grow_shard_tensors(const Config& oc, const Config& nc, const st
 
 // The tensors of the grown model. weights = true: new parameters get their initial values; false (Adam moments): new entries are zero.
 inline TensorMap grow_tensors(const Config& oc, const GrowSpec& g, const TensorMap& old, bool weights, uint64_t seed) {
+  if (g.experts > 1) {
+    if (g.add_layers || g.new_ff || g.widen || oc.moe()) throw std::runtime_error("growing into experts is done on its own, on a dense model");
+    const Config nc = grown_config(oc, g); TensorMap out;
+    for (auto& s : model_specs(nc)) { out[s.name].clear(); }
+    for (auto& s : model_specs(nc)) { const std::string sh = shard_of(s.name); if (!out[s.name].empty()) continue; for (auto& [n, v] : grow_shard_tensors(oc, nc, sh, old, weights, seed)) out[n] = v; }
+    return out;
+  }
   if (g.widen > 1) { if (g.add_layers || g.new_ff) throw std::runtime_error("widening the model is done on its own (not together with --add-layers or --ff)"); return widen_tensors(oc, g.widen, old, weights, weights ? kWidenNoise : 0.f, seed); }
   if (g.add_layers < 0 || (g.new_ff > 0 && g.new_ff < oc.ff)) throw std::runtime_error("a model can only grow");
   const int at = g.at < 0 ? oc.layers : g.at, add = g.add_layers;

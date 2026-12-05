@@ -19,6 +19,11 @@ int main() {
     const auto a = logits_full(dc, dense, toks), b = logits_full(mc, moe, toks); double md = 0; for (size_t i = 0; i < a.size(); i++) md = std::max(md, (double)std::fabs(a[i] - b[i]));
     check(md < 1e-5, "upcycled model's logits equal the dense model's", md);
     const auto k = logits_kv(mc, moe, toks); bool same = k.size() == b.size() && memcmp(k.data(), b.data(), b.size() * 4) == 0; check(same, "KV path logits are bit-identical to the full forward", same ? 0 : 1);
+    { // int8 serving: experts quantized too; the answer stays close, and the KV path stays bit-identical to the full forward
+      TensorMap w = make(mc, 21); Model m(mc, [&](const std::string& n) { return w.at(n).data(); }); Model::Acts A; m.forward(toks.data(), (int)toks.size(), A); std::vector<float> f(A.logits.end() - mc.vocab, A.logits.end());
+      m.enable_int8(); Model::Acts A2; m.forward(toks.data(), (int)toks.size(), A2); std::vector<float> q(A2.logits.end() - mc.vocab, A2.logits.end()); KVState kv; kv.reset(mc); std::vector<float> lk; m.forward_kv(toks.data(), (int)toks.size(), 0, kv, lk);
+      double md = 0, mx = 0; for (int i = 0; i < mc.vocab; i++) { md = std::max(md, (double)std::fabs(f[i] - q[i])); mx = std::max(mx, (double)std::fabs(f[i])); }
+      check(md < 0.05 * std::max(1.0, mx) && md > 0, "int8 experts: logits close to float32 (and not identical)", md); check(lk.size() == q.size() && memcmp(lk.data(), q.data(), q.size() * 4) == 0, "int8: KV path bit-identical to the full forward", 0); }
     // gradients: finite differences of the loss (+ the balancing term when asked)
     for (float aux : {0.f, 0.05f}) {
       g_moe_aux = aux; TensorMap w = make(mc, 11); Model m(mc, [&](const std::string& n) { return w.at(n).data(); }); std::vector<int> seq(toks.begin(), toks.begin() + 9);

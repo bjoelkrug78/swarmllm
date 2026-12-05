@@ -43,7 +43,7 @@ namespace swarm {
 
 class Master {
  public:
-  struct Node { std::string name, host; std::map<std::string, double> rtt; std::string ver, place;   // rtt: milliseconds from this node to each peer, as this node measured them
+  struct Node { int proto = 1; std::string name, host; std::map<std::string, double> rtt; std::string ver, place;   // rtt: milliseconds from this node to each peer, as this node measured them
     bool staged = false, rejected = false, probation = false, distrusted = false, has_loc = false, want_data = false; unsigned long long data_hash = 0; size_t data_bytes = 0; double data_full_t = 0; /* data_hash, data_bytes: running sums over `data` (data::inv_hash); want_data: ask this node for its whole chunk list; data_full_t: when it last sent it */ double lat = 0, lon = 0;   // ver: the release this node runs; staged: it holds the owner's newest package; lat, lon, place: where it says it is
               int port = 0; size_t quota = 0, used = 0, pending = 0; double last = -1e9, suspect = 0; int inflight = 0, sessions = 0, threads = 0; bool was_alive = false, elig = true; unsigned long wseq = 0; std::map<std::string, long> shards; std::map<std::string, std::set<long>> sets;   // shards: version of each LIVE disk copy; sets: versions of the snapshot sets (published epochs) it holds, per shard
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; bool always_on = false; std::string numc, pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; int trainer = 0; };   // trainer: 0 = no owner key on this node, 1 = it can run the swarm's trainer, 2 = it does; data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
@@ -302,6 +302,7 @@ class Master {
     if (cmd != "HELLO") { net::send_msg(c, "ERR unknown command"); return; }
     if (proto == 0) proto = 1;
     if (proto < formats::kMinProto()) { net::send_msg(c, "ERR proto: this leader speaks protocol " + std::to_string(formats::kProto()) + " and no node older than " + std::to_string(formats::kMinProto()) + "; this node speaks " + std::to_string(proto) + ": update it"); return; }
+    { std::lock_guard<std::mutex> lk(mu_); if (cfg.moe() && proto < 2) { net::send_msg(c, "ERR proto: this swarm's model is a mixture of experts, which needs protocol 2 (release 0.7 or newer); this node speaks " + std::to_string(proto) + ": update it"); return; } }
     if (proto != formats::kProto()) { std::lock_guard<std::mutex> lk(mu_); if (proto_seen_.insert(name + ":" + std::to_string(proto)).second) log("node %s speaks protocol %d, this leader %d (a rolling update: both are understood)", net::disp(name).c_str(), proto, formats::kProto()); }
     if (wterm > term_) {   // a worker follows a leader of a newer term: this master has been replaced
       log("a newer leader exists (term %lu, mine is %lu): stepping down", wterm, term_);
@@ -327,7 +328,7 @@ class Master {
         else if (numerics_ != numc) { static double lw = 0; if (now() - lw > 10) { log("refused a node whose build computes differently (%s, the swarm's is %s)", numc.c_str(), numerics_.c_str()); lw = now(); }
           net::send_msg(c, "ERR numerics: this swarm computes with arithmetic version " + numerics_ + " and this node's build computes " + numc + ": its results would differ in the last bits. Use the same release of synczero as the other nodes (synczero version says which one a build is)"); return; }
       }
-      Node& n = nodes[name]; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; n.probation = stg == 3; n.distrusted = distrust_.count(name) > 0; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data_placed = 0;
+      Node& n = nodes[name]; n.proto = proto; n.name = name; n.pk = pk; n.numc = numc; n.ver = ver; n.staged = stg == 1; n.rejected = stg == 2; n.probation = stg == 3; n.distrusted = distrust_.count(name) > 0; { double la = 0, lo = 0; char nm[100] = ""; const int got = sscanf(loc.c_str(), "%lf,%lf,%99s", &la, &lo, nm); n.has_loc = got >= 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180; if (n.has_loc) { n.lat = la; n.lon = lo; n.place = got >= 3 && strcmp(nm, "-") != 0 ? nm : ""; } else { n.lat = n.lon = 0; n.place.clear(); } } n.bench = std::max(0.1, bench10 / 10.0); if (n.first_wall == 0) { auto kn = known_.find(name); if (kn != known_.end()) { n.first_wall = kn->second.first; n.avail = kn->second.second; } else n.first_wall = auth::unix_now(); } n.host = host; n.port = port; n.quota = quota; n.used = used; n.last = now(); n.elig = welig != 0; n.wseq = wseq; n.wr24 = wr24; n.wbudget = wbud; n.api_port = apiport; n.trainer = trn; n.always_on = ao != 0; n.shards.clear(); n.sets.clear(); n.data_placed = 0;
       n.ram_quota = ramq; n.ram_weights = ramw; n.ram_kv = ramkv; n.hits = hits; n.misses = miss; n.prefetched = pf; n.evictions = ev; n.read_bytes = rdb; n.stall_ms = stall; n.threads = thr; n.rss = rss; n.ram_wcap = wcap; n.cores = cores; n.load1 = load100 / 100.0; n.fs_free = fsfree; n.fs_total = fstotal; n.fs_id = fsid;
       std::istringstream ps(payload); std::string s; long v; long long adv_hash = -1, adv_count = -1; bool got_full = false;
       while (ps >> s >> v) {
@@ -752,13 +753,17 @@ class Master {
   // every block shard. One fresh copy of each existing shard is prepared (GROWSTAGE) and only when ALL are ready are they committed, so a failure
   // before that changes nothing; every shard goes up one version (the other replicas fall behind and are repaired by the usual FETCH). The model is out
   // of service (503) meanwhile. Not covered: a leader change or a worker crash in the middle of the commit phase (run it again).
-  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0) {
-    if (widen) { if (widen < 2 || widen > 8 || add_layers || new_ff) { msg = "--widen K (2..8) multiplies the width (d, heads) and is done on its own, not together with --add-layers or --ff"; return false; } }
+  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0, int experts = 0, int topk = 2) {
+    if (experts) {
+      if (experts < 2 || experts > 256 || topk < 1 || topk > experts || add_layers || new_ff || widen || cfg.moe()) { msg = "--experts N (2..256) with --topk K (1..N) turns a dense model into a mixture of experts; it is done on its own, once"; return false; }
+      std::string old; { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.proto < 2) old += (old.empty() ? "" : ", ") + nm; }
+      if (!old.empty()) { msg = "these nodes run a release older than 0.7 and cannot hold experts: " + old + " (update them first)"; return false; }
+    } else if (widen) { if (widen < 2 || widen > 8 || add_layers || new_ff) { msg = "--widen K (2..8) multiplies the width (d, heads) and is done on its own, not together with --add-layers or --ff"; return false; } }
     else if (add_layers < 0 || (new_ff && new_ff < cfg.ff) || (!add_layers && !new_ff) || add_layers > 64) { msg = "give --add-layers N (1..64) and/or --ff NEW (not smaller than " + ffs(cfg) + ")"; return false; }
     if (new_ff == cfg.ff) new_ff = 0;
     if (maintenance_ || training_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
     if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
-    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen);
+    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen); if (experts) { nc.experts = experts; nc.topk = topk; }
     if (!consistent(msg)) return false;
     { std::string m2; set_maintenance(true, m2); }
     long V = 0; std::vector<std::pair<std::string, Node>> holders; std::string why;
@@ -1338,7 +1343,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/grow") {
-      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0), (int)b.get("experts").num(0), (int)b.get("topk").num(2)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }

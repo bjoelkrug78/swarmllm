@@ -141,7 +141,7 @@ inline float silu_grad1(float x) { const float s = 1.f / (1.f + fm::exp(-x)); re
 
 struct QW { const int8_t* q = nullptr; const float* s = nullptr; };   // an int8 matrix (src/quant.hpp) and its column scales
 // The weights of one block. For a serving copy in int8 the five matrices are in qwqkv .. qw2 (their float pointers are null); the norms are always float.
-struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; const float* router = nullptr; std::vector<const float*> ew1, ew2, ew3;   // (mixture of experts: the router and the experts' matrices, always float32; w1 / w2 / w3 are then null)
+struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; const float* router = nullptr; std::vector<const float*> ew1, ew2, ew3; std::vector<QW> eq1, eq2, eq3;   // (mixture of experts: the router (always float32) and the experts' matrices - float32, or int8 in a serving copy (then the float pointer is null); w1 / w2 / w3 are null)
    bool is_q8() const { return qwqkv.q != nullptr; } };
 // y[M][N] = x[M][K] w[K][N] with float weights (the production kernel) or with int8 ones; either way one fma chain per output.
 inline void gemm_w(const float* x, const float* w, const QW& q, float* y, int M, int N, int K) { if (q.q) q8::gemm(x, M, K, N, q.q, q.s, y); else sgemm(x, w, y, M, N, K); }
@@ -187,10 +187,10 @@ inline void moe_mlp_forward(const Config& c, const LayerW& w, const float* xn2, 
   for (int e = 0; e < E; e++) {
     const size_t n = m.rows[e].size(); if (!n) continue;
     m.X[e].resize(n * d); for (size_t i = 0; i < n; i++) memcpy(&m.X[e][i * d], xn2 + (size_t)m.rows[e][i] * d, d * sizeof(float));
-    m.h1[e].resize(n * ff); m.a[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew1[e], QW{}, m.h1[e].data(), (int)n, ff, d);
-    if (c.llama()) { m.h3[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew3[e], QW{}, m.h3[e].data(), (int)n, ff, d); for (size_t i = 0; i < n * ff; i++) m.a[e][i] = silu1(m.h1[e][i]) * m.h3[e][i]; }
+    m.h1[e].resize(n * ff); m.a[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew1[e], w.eq1.empty() ? QW{} : w.eq1[e], m.h1[e].data(), (int)n, ff, d);
+    if (c.llama()) { m.h3[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew3[e], w.eq3.empty() ? QW{} : w.eq3[e], m.h3[e].data(), (int)n, ff, d); for (size_t i = 0; i < n * ff; i++) m.a[e][i] = silu1(m.h1[e][i]) * m.h3[e][i]; }
     else act::gelu_forward(m.h1[e].data(), m.a[e].data(), n * ff);
-    m.Y[e].resize(n * d); gemm_w(m.a[e].data(), w.ew2[e], QW{}, m.Y[e].data(), (int)n, d, ff);
+    m.Y[e].resize(n * d); gemm_w(m.a[e].data(), w.ew2[e], w.eq2.empty() ? QW{} : w.eq2[e], m.Y[e].data(), (int)n, d, ff);
   }
   for (int r = 0; r < R; r++) {
     float* o = out + (size_t)r * d; for (int i = 0; i < d; i++) o[i] = 0.f;
@@ -374,7 +374,12 @@ template <class F, class Q> inline LayerW layer_wq(const Config& c, int l, F get
   LayerW w{getf(lname(l, "norm1")), nullptr, nullptr, getf(lname(l, "norm2")), nullptr, nullptr, nullptr};
   auto one = [&](const char* part, const float*& f, QW& q) { const std::string n = lname(l, part); q = getq(n); f = q.q ? nullptr : getf(n); };
   one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo);
-  if (c.moe()) { w.router = getf(lname(l, "router")); for (int e = 0; e < c.experts; e++) { w.ew1.push_back(getf(ename(l, e, "w1"))); w.ew2.push_back(getf(ename(l, e, "w2"))); if (c.llama()) w.ew3.push_back(getf(ename(l, e, "w3"))); } return w; }
+  if (c.moe()) {
+    w.router = getf(lname(l, "router"));
+    auto ex = [&](int e, const char* part, std::vector<const float*>& f, std::vector<QW>& q) { const std::string n = ename(l, e, part); QW t = getq(n); q.push_back(t); f.push_back(t.q ? nullptr : getf(n)); };
+    for (int e = 0; e < c.experts; e++) { ex(e, "w1", w.ew1, w.eq1); ex(e, "w2", w.ew2, w.eq2); if (c.llama()) ex(e, "w3", w.ew3, w.eq3); }
+    return w;
+  }
   one("w1", w.w1, w.qw1); one("w2", w.w2, w.qw2); if (c.llama()) one("w3", w.w3, w.qw3);
   return w;
 }
@@ -505,7 +510,8 @@ class Model {
   std::map<std::string, QT> qt_; bool int8_ = false;
   void enable_int8(float levels = q8::levels()) {
     auto one = [&](const std::string& n, int K, int N) { QT& t = qt_[n]; t.q.resize(q8::qbytes(K, N)); t.s.resize(q8::sfloats(N)); q8::quantize(W(n), K, N, t.q.data(), t.s.data(), levels); };
-    for (int l = 0; l < c.layers; l++) { one(lname(l, "wqkv"), c.d, c.qkv_w()); one(lname(l, "wo"), c.d, c.d); if (!c.moe()) { one(lname(l, "w1"), c.d, c.ff); one(lname(l, "w2"), c.ff, c.d); if (c.llama()) one(lname(l, "w3"), c.d, c.ff); } }
+    for (int l = 0; l < c.layers; l++) { one(lname(l, "wqkv"), c.d, c.qkv_w()); one(lname(l, "wo"), c.d, c.d); if (!c.moe()) { one(lname(l, "w1"), c.d, c.ff); one(lname(l, "w2"), c.ff, c.d); if (c.llama()) one(lname(l, "w3"), c.d, c.ff); }
+      else for (int e = 0; e < c.experts; e++) { one(ename(l, e, "w1"), c.d, c.ff); one(ename(l, e, "w2"), c.ff, c.d); if (c.llama()) one(ename(l, e, "w3"), c.d, c.ff); } }
     one("lm_head", c.d, c.vocab); int8_ = true;
   }
   QW qw(const std::string& n) { auto it = qt_.find(n); return int8_ && it != qt_.end() ? QW{it->second.q.data(), it->second.s.data()} : QW{}; }
