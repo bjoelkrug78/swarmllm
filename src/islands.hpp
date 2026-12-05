@@ -219,7 +219,7 @@ inline int run_island(const IslandOpts& o) {
     if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
     const std::string d = encode_delta(c, [&](const std::string& n) { return base.at(n).data(); }, [&](const std::string& n) { return store.at(n).data(); }, o.q8);
     net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)o.local_steps * o.batch * c.ctx), &d);
-    if (r.ok && r.line.rfind("ERR stale", 0) == 0) { o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
+    if (r.line.rfind("ERR stale", 0) == 0) {   // (an ERR answer comes back as not ok) o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
     if (!r.ok || r.line.rfind("OK", 0) != 0) { o.say("push failed: " + r.line); return done; }
     o.say("round " + std::to_string(done + 1) + ": trained " + std::to_string(o.local_steps) + " steps from version " + std::to_string(ver) + " (loss " + std::to_string(loss).substr(0, 5) + "), pushed " + std::to_string(d.size() / 1024) + " KB -> " + r.line.substr(3));
   }
