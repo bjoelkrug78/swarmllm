@@ -12,6 +12,8 @@
 #pragma once
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -55,6 +57,11 @@ inline bool decode_delta(const Config& c, const std::string& pl, bool q8, Tensor
   }
   return off == pl.size();
 }
+// The OUTER step on one tensor (or any slice of the model: it is element-wise): Nesterov momentum SGD on the weighted pseudo-gradient d. `v` is the momentum, carried from arrival to arrival. ONE function for the coordinator and
+// for whoever applies the step shard by shard, so that the two cannot differ by a bit.
+inline void outer_apply(float* w, float* v, const float* d, size_t n, float scale, float lr, float mom) {
+  for (size_t i = 0; i < n; i++) { const float x = d[i] * scale; v[i] = mom * v[i] + x; w[i] -= lr * (x + mom * v[i]); }
+}
 inline float stale_weight(long stale, float alpha) { return alpha > 0 && stale > 0 ? (float)std::pow(1.0 + (double)stale, -(double)alpha) : 1.f; }
 
 // ---- the coordinator -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -62,6 +69,7 @@ class Coordinator {
  public:
   Coordinator(Config c, Getter weights, int islands, float outer_lr, float momentum, float alpha, std::string tokenizer = "")
       : c_(c), w_(std::move(weights)), n_((float)std::max(1, islands)), lr_(outer_lr), mom_(momentum), alpha_(alpha), tok_(std::move(tokenizer)) { for (auto& s : model_specs(c_)) v_[s.name].assign(spec_numel(s), 0.f); }
+  long max_stale = 0;   // an arrival that started from weights more than this many outer steps old is refused (the island pulls again): 0 = no limit
   std::set<std::string> allow; bool allow_any = false; std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir;   // delta_dir: keep every arrival's payload (a run can be replayed from them)
   long version() { std::lock_guard<std::mutex> lk(mu_); return version_; }
   long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
@@ -79,8 +87,9 @@ class Coordinator {
       if (fmt != "f32" && fmt != "q8") return "ERR format: f32 or q8";
       if (!decode_delta(c_, payload, fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model";
       std::lock_guard<std::mutex> lk(mu_); if (base < 0 || base > version_) return "ERR unknown base version";
-      const long stale = version_ - base; const float scale = (1.f / n_) * stale_weight(stale, alpha_);
-      for (auto& [n, dv] : d) { float* g = w_(n); auto& v = v_[n]; for (size_t i = 0; i < dv.size(); i++) { const float x = dv[i] * scale; v[i] = mom_ * v[i] + x; g[i] -= lr_ * (x + mom_ * v[i]); } }
+      const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
+      const float scale = (1.f / n_) * stale_weight(stale, alpha_);
+      for (auto& [n, dv] : d) outer_apply(w_(n), v_[n].data(), dv.data(), dv.size(), scale, lr_, mom_);
       version_++; arrivals_++; tokens_ += tokens;
       char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), base, stale, scale, tokens, version_); log(buf);
       if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(base) + "-" + fmt + ".bin", std::ios::binary); f.write(payload.data(), (std::streamsize)payload.size()); }
@@ -97,6 +106,21 @@ inline void serve_connection(Coordinator& co, int fd) {
 }
 inline void run_server(Coordinator& co, int listen_fd, std::atomic<bool>& stop) {
   while (!stop) { pollfd p{}; p.fd = listen_fd; p.events = POLLIN; if (sock::poll(&p, 1, 200) <= 0) continue; const int fd = accept(listen_fd, nullptr, nullptr); if (fd < 0) continue; std::thread([&co, fd] { try { serve_connection(co, fd); } catch (std::exception&) {} }).detach(); }
+}
+
+// Re-apply the arrivals a coordinator kept (`--keep-deltas DIR`: delta-<arrival>-<base>-<f32|q8>.bin, one per accepted arrival, in order) to the weights it started from: the same outer steps in the same order give the
+// same bits (the staleness of arrival A on base B is (A - 1) - B, since every accepted arrival is one outer step). Returns the arrivals applied.
+inline long replay_arrivals(Coordinator& co, const std::string& dir, std::string& err) {
+  namespace fs = std::filesystem; std::map<long, std::pair<long, std::string>> by_arrival;   // arrival -> (base, format)
+  std::error_code ec; for (auto& e : fs::directory_iterator(dir, ec)) { const std::string n = e.path().filename().string(); long a = 0, b = 0; char f[8] = {0}; if (sscanf(n.c_str(), "delta-%ld-%ld-%3[a-z0-9].bin", &a, &b, f) == 3) by_arrival[a] = {b, f}; }
+  if (by_arrival.empty()) { err = "no delta-*.bin files in " + dir; return 0; }
+  const bool was = co.allow_any; co.allow_any = true; long applied = 0;
+  for (auto& [a, bf] : by_arrival) {
+    if (a != co.version() + 1) { err = "arrival " + std::to_string(a) + " follows version " + std::to_string(co.version()) + ": the log has a gap"; break; }
+    std::ifstream f(dir + "/delta-" + std::to_string(a) + "-" + std::to_string(bf.first) + "-" + bf.second + ".bin", std::ios::binary); std::string pl((std::istreambuf_iterator<char>(f)), {}), out;
+    const std::string r = co.handle("ISLAND PUSH " + std::to_string(bf.first) + " " + bf.second + " 0", pl, "replay", out); if (r.rfind("OK", 0) != 0) { err = "arrival " + std::to_string(a) + ": " + r; break; } applied++;
+  }
+  co.allow_any = was; return applied;
 }
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -127,6 +151,7 @@ inline int run_island(const IslandOpts& o) {
     if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
     const std::string d = encode_delta(c, [&](const std::string& n) { return base.at(n).data(); }, [&](const std::string& n) { return store.at(n).data(); }, o.q8);
     net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)o.local_steps * o.batch * c.ctx), &d);
+    if (r.ok && r.line.rfind("ERR stale", 0) == 0) { o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
     if (!r.ok || r.line.rfind("OK", 0) != 0) { o.say("push failed: " + r.line); return done; }
     o.say("round " + std::to_string(done + 1) + ": trained " + std::to_string(o.local_steps) + " steps from version " + std::to_string(ver) + " (loss " + std::to_string(loss).substr(0, 5) + "), pushed " + std::to_string(d.size() / 1024) + " KB -> " + r.line.substr(3));
   }

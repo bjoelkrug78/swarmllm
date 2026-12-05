@@ -710,7 +710,18 @@ static int cmd_ask() {
 // chat shape ("User: ... Assistant:") and questions after a context - all of it just text to continue.
 // ---- islands (src/islands.hpp; EXPERIMENTAL): training over slow links ---------------------------------------------------------------------------------------------------------------------------------
 static std::atomic<bool> g_islands_stop{false};
-// synczero islands serve --master HOST:PORT --islands N [--port 7200] [--host 0.0.0.0] [--allow KEY,KEY...|--allow-any] [--outer-lr 1.0] [--momentum 0.5] [--stale-alpha 0.5] [--publish-every 20] [--max-arrivals N] [--dir WORK] [--keep-deltas DIR]
+// synczero islands replay --model DIR --deltas DIR --out DIR [--islands N] [--outer-lr 1.0] [--momentum 0.5] [--stale-alpha 0.5] [--max-stale N]: apply the arrivals a coordinator kept (--keep-deltas) to the model it started from
+// (a copy of it goes to --out); the same settings give the same weights as the run, bit for bit.
+static int cmd_islands_replay() {
+  const std::string model = opt("--model", ""), deltas = opt("--deltas", ""), out = opt("--out", ""); if (model.empty() || deltas.empty() || out.empty()) { fprintf(stderr, "usage: synczero islands replay --model DIR (the model the run started from) --deltas DIR (its --keep-deltas) --out DIR [--islands N --outer-lr X --momentum X --stale-alpha X --max-stale N]\n"); return 2; }
+  if (std::filesystem::exists(out)) { fprintf(stderr, "%s exists: the replay writes a NEW directory\n", out.c_str()); return 2; }
+  std::error_code ec; std::filesystem::copy(model, out, std::filesystem::copy_options::recursive, ec); if (ec) { fprintf(stderr, "cannot copy %s: %s\n", model.c_str(), ec.message().c_str()); return 1; }
+  Cluster cl; cl.open(out); Model m(cl.cfg, cl.resolver());
+  islands::Coordinator co(cl.cfg, [&](const std::string& n) { return m.W(n); }, std::max(1, (int)optd("--islands", 2)), (float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5)); co.max_stale = (long)optd("--max-stale", 0);
+  std::string err; const long n = islands::replay_arrivals(co, deltas, err); cl.save(); if (!err.empty()) { fprintf(stderr, "replay stopped after %ld arrivals: %s\n", n, err.c_str()); return 1; }
+  printf("replayed %ld arrivals (version %ld) into %s\n", n, co.version(), out.c_str()); return 0;
+}
+// synczero islands serve --master HOST:PORT --islands N [--port 7200] [--host 0.0.0.0] [--allow KEY,KEY...|--allow-any] [--outer-lr 1.0] [--momentum 0.5] [--stale-alpha 0.5] [--publish-every 20] [--max-arrivals N] [--dir WORK] [--keep-deltas DIR] [--max-stale N]
 static int cmd_islands_serve() {
   const std::string work = opt("--dir", os::home_dir() + "/.synczero/islands"), http = resolve_http(opt("--master", "")); std::filesystem::create_directories(work);
   const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "synczero islands serve needs the owner's key (it publishes the model into the swarm): --owner-key FILE or $SYNCZERO_OWNER_KEY\n"); return 2; }
@@ -722,7 +733,7 @@ static int cmd_islands_serve() {
   std::string tok; { std::ifstream f(tokenizer_file(work + "/global"), std::ios::binary); if (f) tok.assign(std::istreambuf_iterator<char>(f), {}); }
   islands::Coordinator co(cl.cfg, [&](const std::string& n) { return m.W(n); }, N, (float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5), tok);
   { std::string a = opt("--allow", ""), k; for (size_t i = 0; i <= a.size(); i++) { if (i == a.size() || a[i] == ',') { if (k.size() == 64) co.allow.insert(k); else if (!k.empty()) { fprintf(stderr, "--allow: '%s' is not a key (64 hex characters)\n", k.c_str()); return 2; } k.clear(); } else k += a[i]; } }
-  co.allow_any = has_flag("--allow-any"); co.delta_dir = opt("--keep-deltas", ""); if (!co.delta_dir.empty()) std::filesystem::create_directories(co.delta_dir);
+  co.max_stale = (long)optd("--max-stale", 0); co.allow_any = has_flag("--allow-any"); co.delta_dir = opt("--keep-deltas", ""); if (!co.delta_dir.empty()) std::filesystem::create_directories(co.delta_dir);
   co.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
   const int ls = net::listen_on(opt("--host", "0.0.0.0"), port); if (ls < 0) { perror("islands: listen"); return 1; }
   printf("[islands] listening on port %d; coordinator key %s (islands pass it as --coordinator-key)\n", net::bound_port(ls), ok->pk_hex().c_str());
@@ -1144,6 +1155,7 @@ int main(int argc, char** argv) {
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
     if (A[0] == "tokenizer") return cmd_tokenizer();
+    if (A[0] == "islands" && A.size() > 1 && A[1] == "replay") return cmd_islands_replay();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "serve") return cmd_islands_serve();   // training over slow links (experimental)
     if (A[0] == "island") return cmd_island();
     if (A[0] == "backup") return cmd_backup();

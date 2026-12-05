@@ -1,6 +1,8 @@
 // Islands (src/islands.hpp): the delta codecs; the coordinator's outer step and its weighting of stale arrivals, checked against the arithmetic by hand; who may talk to it; and the whole thing over real sockets: two
 // islands train against a coordinator and the shared model gets better.
 #include <atomic>
+#include <filesystem>
+#include <unistd.h>
 #include <cstdio>
 #include <fstream>
 #include <thread>
@@ -46,5 +48,24 @@ int main() {
     for (auto& t : th) t.join(); stop = true; srv.join(); sock::close(ls);
     const double after = loss_of(g, text, text.size() * 9 / 10); printf("  held-out loss %.3f -> %.3f after %ld arrivals (%.0f tokens)\n", before, after, co.arrivals(), co.tokens());
     CHECK(rounds == 8); CHECK(co.arrivals() == 8 && co.version() == 8); CHECK(after < before - 0.3); }
+  // 6) the staleness bound, the replay of kept arrivals, and the outer step shard by shard
+  { Mem start(c); std::mt19937 gg(5); for (auto& [n, v] : start.w) for (auto& x : v) x = (float)((int)(gg() % 2001) - 1000) / 4000.f;
+    Mem live(c), rep(c); live.w = start.w; rep.w = start.w; const std::string dir = "/tmp/synczero_test_islands_deltas_" + std::to_string((long)getpid()); std::filesystem::remove_all(dir); std::filesystem::create_directories(dir);
+    islands::Coordinator co(c, [&](const std::string& n) { return live.get(n); }, 3, 0.9f, 0.6f, 0.5f); co.allow_any = true; co.max_stale = 2; co.delta_dir = dir; std::string out; int refused = 0, accepted = 0;
+    for (int k = 0; k < 8; k++) {   // arrivals from different bases: some are too old (the limit is 2 outer steps)
+      Mem th(c); th.w = start.w; for (auto& [n, v] : th.w) for (auto& x : v) x += (float)((int)(gg() % 201) - 100) / 3000.f;
+      const long base = std::max(0L, co.version() - (k % 4)); const std::string d = islands::encode_delta(c, [&](const std::string& n) { return (const float*)start.get(n); }, [&](const std::string& n) { return (const float*)th.get(n); }, k % 2 == 0);
+      const std::string r = co.handle("ISLAND PUSH " + std::to_string(base) + (k % 2 == 0 ? " q8 " : " f32 ") + "100", d, "", out); if (r.rfind("ERR stale", 0) == 0) refused++; else if (r.rfind("OK", 0) == 0) accepted++; }
+    CHECK(refused >= 1 && accepted >= 4 && co.arrivals() == accepted);   // (refused ones change nothing and are not logged)
+    islands::Coordinator co2(c, [&](const std::string& n) { return rep.get(n); }, 3, 0.9f, 0.6f, 0.5f); co2.max_stale = 2; std::string err; const long n = islands::replay_arrivals(co2, dir, err);
+    CHECK(err.empty() && n == accepted && co2.version() == co.version());
+    bool same = true; for (auto& [nm, v] : live.w) if (memcmp(v.data(), rep.w[nm].data(), v.size() * 4) != 0) same = false; CHECK(same);   // the replay gives the live run's weights, bit for bit
+    // shard by shard: outer_apply on slices (what a shard holder does) = the coordinator's step on the whole
+    Mem whole(c), parts(c); whole.w = start.w; parts.w = start.w; std::map<std::string, std::vector<float>> v1, v2; for (auto& s : model_specs(c)) { v1[s.name].assign(spec_numel(s), 0.f); v2[s.name].assign(spec_numel(s), 0.f); }
+    for (int step = 0; step < 3; step++) for (auto& s : model_specs(c)) { std::vector<float> dd(spec_numel(s)); for (auto& x : dd) x = (float)((int)(gg() % 201) - 100) / 700.f;
+      islands::outer_apply(whole.w[s.name].data(), v1[s.name].data(), dd.data(), dd.size(), 0.5f, 0.9f, 0.6f);
+      for (size_t a = 0; a < dd.size(); a += 37) { const size_t m = std::min<size_t>(37, dd.size() - a); islands::outer_apply(parts.w[s.name].data() + a, v2[s.name].data() + a, dd.data() + a, m, 0.5f, 0.9f, 0.6f); } }
+    bool same2 = true; for (auto& [nm, v] : whole.w) if (memcmp(v.data(), parts.w[nm].data(), v.size() * 4) != 0) same2 = false; CHECK(same2);
+    std::filesystem::remove_all(dir); }
   printf("islands: %d checks, %d failed\n", checks, fails); return fails ? 1 : 0;
 }
