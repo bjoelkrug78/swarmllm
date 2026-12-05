@@ -436,12 +436,23 @@ class Master {
         for (auto& [nm, n] : nodes) { if (!alive(n)) continue; auto it = n.shards.find(shard); if (it == n.shards.end()) continue; (it->second >= s.version ? fresh : stale).push_back(&n); }
         int ao_fresh = 0; for (Node* n : fresh) if (n->always_on) ao_fresh++;
         auto room = [&](const Node& n) { return !n.quota || (double)n.quota - n.used - n.pending >= (double)need; };
+        // The experts of a block (group shards) and its front are used together in every token's route: a copy of one goes, other things being equal, to a node near the holders of the block's other shards (the
+        // round trip the nodes measured to each other, `Node::rtt`). Modest: capacity and availability count for more, and a node's own shards of the block are not counted (the groups should spread over nodes).
+        std::vector<const Node*> siblings;
+        if (c.moe() && c.egroup > 0 && shard.size() > 1 && (shard_is_group(shard) || block_is_front(c, shard))) {
+          const int lay = atoi(shard.c_str() + 1);
+          for (auto& [nm, n] : nodes) { if (!alive(n)) continue; bool hit = false; for (auto& [sn, v] : n.shards) if (sn != shard && sn.size() > 1 && sn[0] == 'l' && isdigit((unsigned char)sn[1]) && atoi(sn.c_str() + 1) == lay && (shard_is_group(sn) || block_is_front(c, sn))) hit = true; if (hit) siblings.push_back(&n); }
+        }
+        auto near_bonus = [&](const Node& n) -> double {
+          double best = -1; for (const Node* sb : siblings) { if (sb->name == n.name) continue; double ms = -1; auto a = n.rtt.find(sb->name); if (a != n.rtt.end()) ms = a->second; else { auto b = sb->rtt.find(n.name); if (b != sb->rtt.end()) ms = b->second; } if (ms >= 0 && (best < 0 || ms < best)) best = ms; }
+          return best < 0 ? 0.0 : 0.15 / (1.0 + best);
+        };
         auto pick = [&]() -> Node* {
           Node* best = nullptr; double bs = -1e9;
           for (auto& [nm, n] : nodes) {
             if (!alive(n) || n.shards.count(shard)) continue;
             if (!room(n)) continue;
-            double score = free_frac(n) - 0.01 * (n.shards.size() + planned[nm]) + 0.2 * avail_of(&n);   // (a copy goes to a node that is there more often)
+            double score = free_frac(n) - 0.01 * (n.shards.size() + planned[nm]) + 0.2 * avail_of(&n) + near_bonus(n);   // (a copy goes to a node that is there more often, and near its block's other shards)
             if (score > bs) { bs = score; best = &n; }
           }
           return best;
@@ -1099,6 +1110,38 @@ class Master {
       for (auto& kv : groups) { std::vector<BReq*> g = kv.second; std::thread([this, g] { run_group(g); }).detach(); }
     }
   }
+  // FAN-OUT serving of the groups of one block (Config::egroup > 0): after the block's front the stream is an open record (src/model.hpp); instead of passing it from group node to group node, the record goes to all of
+  // them at once (RUNY), each answers with its experts' outputs, and the sum is made here in expert order: the same bits as the chain, but the groups compute at the same time. SYNCZERO_NO_FANOUT=1 turns it off.
+  static bool fanout_on() { static const bool off = getenv("SYNCZERO_NO_FANOUT") != nullptr; return !off; }
+  static bool is_group_seg(const Seg& sg) { if (sg.shards.empty()) return false; for (auto& sh_ : sg.shards) if (!shard_is_group(sh_)) return false; return true; }
+  // `x` is the open record of R rows when route[h] is the first group segment. Returns the index of the last segment it handled (x is then the closed stream), or -1 (fseg, frep: the segment that failed and its reply).
+  long fanout_block(const std::vector<Seg>& route, size_t h, std::string& x, int R, const std::string& cfgs, long epoch, size_t& fseg, net::Reply& frep) {
+    size_t e = h; while (e < route.size() && is_group_seg(route[e])) { int gl = 0, gi = 0; shard_group(route[e].shards.back(), gl, gi); const bool last = gi + 1 >= cfg.groups(); e++; if (last) break; }
+    const size_t m = e - h; std::vector<net::Reply> reps(m); std::vector<std::thread> th; std::vector<std::string> lists(m);
+    for (size_t i = 0; i < m; i++) { for (auto& sh_ : route[h + i].shards) lists[i] += (lists[i].empty() ? "" : ",") + sh_; { std::lock_guard<std::mutex> lk(mu_); nodes[route[h + i].node].inflight++; } }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < m; i++) th.emplace_back([&, i] { const Seg& sg = route[h + i]; reps[i] = rpcm(sg.host, sg.port, "RUNY " + cfgs + " " + lists[i] + " " + std::to_string(R) + " " + std::to_string(epoch), &x, 1000, 15000); });
+    for (auto& t : th) t.join();
+    { std::lock_guard<std::mutex> lk(mu_); for (size_t i = 0; i < m; i++) nodes[route[h + i].node].inflight--; }
+    for (size_t i = 0; i < m; i++) if (!reps[i].ok) { fseg = h + i; frep = reps[i]; return -1; }
+    std::vector<MoePart> parts; const int d = cfg.d;
+    for (size_t i = 0; i < m; i++) {   // each reply: its groups' outputs back to back, in the order of the list
+      size_t need = 0; const float* y = (const float*)reps[i].payload.data();
+      for (auto& sh_ : route[h + i].shards) { int gl = 0, gi = 0; shard_group(sh_, gl, gi); parts.push_back({gi * cfg.egroup, std::min(cfg.experts, (gi + 1) * cfg.egroup), nullptr}); }
+      (void)need; (void)y; (void)d;
+    }
+    // the replies' sizes depend on the routing (which rows chose which expert): walk them with the same row lists the combine uses
+    { MoeAct ma; const int K = cfg.topk, W = moe_fw(cfg); ma.idx.resize((size_t)R * K); ma.gate.resize((size_t)R * K);
+      if (x.size() != (size_t)R * W * 4) { fseg = h; frep = net::Reply{}; frep.line = "ERR bad record"; return -1; }
+      const float* rec = (const float*)x.data(); for (int r = 0; r < R; r++) { memcpy(&ma.idx[(size_t)r * K], rec + (size_t)r * W + 3 * d, K * 4); memcpy(&ma.gate[(size_t)r * K], rec + (size_t)r * W + 3 * d + K, K * 4); }
+      moe_rows_from(cfg, R, ma); size_t pi = 0;
+      for (size_t i = 0; i < m; i++) { size_t off = 0; const char* base = reps[i].payload.data();
+        for (size_t k = 0; k < route[h + i].shards.size(); k++, pi++) { parts[pi].ys = (const float*)(base + off); for (int ex = parts[pi].e0; ex < parts[pi].e1; ex++) off += ma.rows[ex].size() * (size_t)d * 4; }
+        if (off != reps[i].payload.size()) { fseg = h + i; frep = reps[i]; frep.ok = false; frep.line = "ERR bad expert outputs"; return -1; } } }
+    std::string out((size_t)R * d * 4, '\0'); moe_fanout_combine(cfg, (const float*)x.data(), R, parts, (float*)out.data()); x = std::move(out);
+    st_rpcs += (long)m; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    return (long)e - 1;
+  }
   void run_group(std::vector<BReq*> g) {
     bool ok = false; try { ok = run_group_impl(g); } catch (...) { ok = false; }
     for (auto* r : g) { std::lock_guard<std::mutex> lk(r->m); r->ok = ok; r->done = true; r->cv.notify_one(); }
@@ -1106,13 +1149,20 @@ class Master {
   bool run_group_impl(std::vector<BReq*>& g) {
     std::vector<Seg> route; const long epoch = g[0]->s->epoch; { std::lock_guard<std::mutex> lk(mu_); route = g[0]->s->route; if (route.empty() || !route_valid_locked(route, epoch)) return false; for (auto* r : g) if (!r->s->route_ok || r->s->epoch != epoch) return false; }
     const int B = (int)g.size(); const std::string cfgs = cfg_str();
-    std::string table((size_t)B * 16, '\0'), body; long prefills = 0, decodes = 0;
+    std::string table((size_t)B * 16, '\0'), body; long prefills = 0, decodes = 0, total_rows = 0;
     for (int i = 0; i < B; i++) {
       const auto& win = *g[i]->win; const int W = (int)win.size(), pos = g[i]->pos; const bool prefill = (pos <= 0 || pos >= W); const int p0 = prefill ? 0 : pos, n = W - p0;
       uint64_t sid = g[i]->s->id; int32_t p32 = p0, n32 = n; memcpy(&table[(size_t)i * 16], &sid, 8); memcpy(&table[(size_t)i * 16 + 8], &p32, 4); memcpy(&table[(size_t)i * 16 + 12], &n32, 4);
-      body.append((const char*)&win[p0], (size_t)n * sizeof(int)); (prefill ? prefills : decodes)++;
+      body.append((const char*)&win[p0], (size_t)n * sizeof(int)); (prefill ? prefills : decodes)++; total_rows += n;
     }
     for (size_t h = 0; h < route.size(); h++) {
+      if (cfg.egroup > 0 && fanout_on() && h > 0 && is_group_seg(route[h]) && body.size() == (size_t)total_rows * moe_fw(cfg) * 4) {   // the groups of a block, all at once
+        size_t fs = 0; net::Reply fr; const long last = fanout_block(route, h, body, (int)total_rows, cfgs, epoch, fs, fr);
+        if (last >= 0) { h = (size_t)last; continue; }
+        const Seg& fsg = route[fs]; if (fr.line.rfind("ERR noepoch ", 0) == 0) { forget_epoch(fsg.node, fr.line.substr(12)); return false; }
+        if (fr.line.rfind("ERR busy", 0) != 0 && fr.line.rfind("ERR nocache", 0) != 0) { std::lock_guard<std::mutex> lk(mu_); nodes[fsg.node].suspect = now() + 3.0; log("pipeline: experts of a batch failed on %s (%s) - re-routing", net::disp(fsg.node).c_str(), fr.line.c_str()); }
+        return false;
+      }
       const Seg& sg = route[h]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
       std::string payload = table + body;
       { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
@@ -1154,13 +1204,21 @@ class Master {
       const int p0 = prefill ? 0 : pos, n = W - p0;
       std::string x((const char*)&win[p0], (size_t)n * sizeof(int)), why; bool ok = true; busy = false;
       for (size_t h = 0; h < s.route.size() && ok; h++) {
-        const Seg& sg = s.route[h]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
+        size_t hh = h; net::Reply r; bool fanned = false;
+        if (cfg.egroup > 0 && fanout_on() && h > 0 && is_group_seg(s.route[h]) && x.size() == (size_t)n * moe_fw(cfg) * 4) {   // the groups of a block, all at once
+          size_t fs = 0; net::Reply fr; const long last = fanout_block(s.route, h, x, n, cfgs, s.epoch, fs, fr);
+          if (last >= 0) { h = (size_t)last; continue; }
+          hh = fs; r = fr; fanned = true;
+        }
+        const Seg& sg = s.route[hh]; std::string list; for (auto& sh_ : sg.shards) list += (list.empty() ? "" : ",") + sh_;
+        if (!fanned) {
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
         auto t0 = std::chrono::steady_clock::now();
-        auto r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list + " " + std::to_string(s.epoch), &x, 1000, 15000);
+        r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list + " " + std::to_string(s.epoch), &x, 1000, 15000);
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
         if (r.ok) { st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); long us = atol(r.line.c_str() + 2); st_worker_us += us;
                     long o = single_hop_us_.load(); single_hop_us_.store(o == 0 ? us : o + (us - o) / 8); x = std::move(r.payload); continue; }
+        }
         ok = false; why = sg.node + ": " + r.line;
         if (r.line.rfind("ERR busy", 0) == 0) busy = true;           // capacity, not failure: wait and retry, do not blame the node
         else if (r.line.rfind("ERR noepoch ", 0) == 0) { forget_epoch(sg.node, r.line.substr(12)); std::lock_guard<std::mutex> lk(mu_); s.route_ok = false; }   // that node no longer holds the version: plan around it

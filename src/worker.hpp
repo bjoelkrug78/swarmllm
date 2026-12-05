@@ -1113,6 +1113,25 @@ class Worker {
     }
   }
 
+  // FAN-OUT serving (RUNY): the experts' outputs of group shards for R rows of a block's open record. No session, no cache of its own: only the weights of the shards at this epoch. The reply is the groups'
+  // outputs back to back (each group: its experts in ascending order, each expert the rows that chose it), which whoever holds the record adds in expert order (moe_fanout_combine).
+  std::string run_ys(const Config& cf, const std::string& list, int R, const std::string& in, std::string& out, long epoch) {
+    auto acq = [epoch](const std::string& nm) { return epoch >= 0 ? nm + "@" + std::to_string(epoch) : nm; };
+    if (R < 1 || !cf.moe() || cf.egroup < 1) return "bad request"; if (in.size() != (size_t)R * moe_fw(cf) * 4) return "bad record payload";
+    std::vector<std::string> names; { std::istringstream ls(list); std::string t; while (std::getline(ls, t, ',')) if (!t.empty()) names.push_back(t); }
+    if (names.empty()) return "no shards";
+    std::vector<float> rec((size_t)R * moe_fw(cf)); memcpy(rec.data(), in.data(), in.size()); const int ring = cf.layers + 2; std::string err;
+    for (size_t i = 0; i < names.size(); i++) {
+      if (!shard_is_group(names[i])) return "RUNY takes group shards only: " + names[i];
+      if (i + 1 < names.size()) cache_.prefetch(acq(names[i + 1]), ring);
+      auto ls = cache_.acquire(acq(names[i]), ring, err); if (!ls) return acquire_err(err, names[i], epoch);
+      { const std::string se = shape_err(*ls.ws, cf, names[i]); if (!se.empty()) return se; }
+      int gl = 0, gi = 0; shard_group(names[i], gl, gi); if (gl >= cf.layers) return "layer out of range";
+      std::vector<float> ys; moe_group_ys(cf, group_ws(cf, *ls.ws, gl, gi), gi * cf.egroup, std::min(cf.experts, (gi + 1) * cf.egroup), rec.data(), R, ys);
+      out.append((const char*)ys.data(), ys.size() * 4);
+    }
+    return "";
+  }
   std::string run(const Config& cf, uint64_t sid, int pos, int n, const std::string& list, const std::string& in, std::string& out, long epoch = -1) {
     auto acq = [epoch](const std::string& nm) { return epoch >= 0 ? nm + "@" + std::to_string(epoch) : nm; };   // the cache key of a shard at this epoch
     if (n < 1 || pos < 0 || pos + n > cf.ctx) return "bad position range";
@@ -1737,6 +1756,13 @@ class Worker {
       { static const bool fault = [] { const char* e = getenv("SYNCZERO_TEST_FAULT"); return e && std::string(e) == "wrong_compute"; }(); if (fault && out.size() >= 4) out[0] ^= 1; }   // (tests: a node that computes wrongly - the lowest bit of the first float)
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
       return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);   // OK reply carries compute time (us)
+    }
+    if (cmd == "RUNY") {   // RUNY <vocab d layers heads ctx ff> <group shards> <rows> <epoch>: the experts' outputs for the rows of an open record (payload)
+      Config cf; cf.vocab = atoi(shard.c_str()); int R = 0; std::string list; long epoch = -1; is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> R >> epoch;
+      std::string out, err; auto t0 = std::chrono::steady_clock::now();
+      try { err = run_ys(cf, list, R, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
+      long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+      return err.empty() ? reply("OK " + std::to_string(us), out) : reply("ERR " + err);
     }
     if (cmd == "RUNB") {
       Config cf; cf.vocab = atoi(shard.c_str()); int B = 0; std::string list;
