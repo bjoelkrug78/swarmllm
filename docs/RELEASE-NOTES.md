@@ -1,26 +1,20 @@
-## synczero v0.6.0
+## synczero v0.7.0
 
-The first release for the **internet**: nodes behind home routers, ARM computers, a leader that copes with a very large swarm, and a first (experimental) way to train over slow links.
+The release in which the network can **grow in every direction**: deeper (as before), **wider**, and with **mixture of experts**. A killed trainer no longer leaves the model torn.
 
-**Reaching nodes**
-- **UPnP and NAT-PMP, on by default:** a node that is meant to be reached from outside (`--advertise`, `--relay`, `--join`) asks the router to forward its port, says so in its log, renews the mapping and removes it when it stops. `--no-upnp` turns it off. Tested against fake routers only; never through a real one.
-- **Several relays:** `--relay HOST:PORT,HOST:PORT` registers a node with all of them; if the one it is known by dies, its address moves to the next within seconds.
-- **Hole punching (opt-in, `--punch`):** two nodes behind routers can try a direct connection with the relay as go-between. Tried on one machine only, not through real routers, which is why it is off by default.
+**Growing the model**
+- **Wider (`ctl grow --widen K`):** the residual stream `d`, the number of heads and the key/value heads are multiplied by 2..8 in the *running* swarm (Net2Net-style: every channel and head is duplicated, the weights that read the stream are divided by K). The grown model answers like the old one to rounding (about 1e-7 in the logits) plus 1% noise that lets the copies learn different things; the loss goes on from where it was (4.35 to 4.28 in the demo) and training improves from there. Also offline: `synczero grow SRC DST --widen K`.
+- **Mixture of experts (`ctl grow --experts N --topk K`, or a new swarm with `--experts N --topk K`):** every block's MLP becomes N parallel MLPs of which each token uses the best K, chosen by a small router with a load-balancing term. A dense swarm is upcycled exactly (every expert starts as a copy of the dense MLP), also in the running swarm. `ctl experts` shows how evenly the experts are used. The experts' matrices are also served in int8; the router stays float32. Capacity grows with N, compute per token with K only.
+- **Experts on other nodes (`--expert-group G`, new swarms):** a block's experts are spread over shards of their own, placed like every other shard, so the capacity of a block is no longer limited by one node's disk. They need no new communication pattern: the experts' shards are simply further hops of the chain (the block's partial result travels with the activations). Distributed training over such shards is bit-identical to single-process training - also after a worker is killed and after the trainer is killed and resumed - and the trained swarm answers like the single-process model.
+- Honest note: at small sizes a mixture of experts shows little or no benefit; the point is to have it ready for when the network and the data are bigger.
 
-**Running it**
-- **ARM:** NEON kernels for the matrix product and the int8 serving kernel (measured on a real ARM machine: ~30 GFLOP/s per core on a Neoverse-N2, all tests pass, trains the same weights as x86). The release has a static ARM64 package (Raspberry Pi 3/4/5/Zero 2 with a 64-bit OS; Termux needs `/etc/resolv.conf`).
-- **Windows** is back in the release (v0.5.0 had no Windows package), and the Windows CI now fails when something does not compile.
-- **Waves for updates:** a new release spreads 1, 1, 2, 4, 8 ... nodes at a time (capped at a share of the swarm), always-on nodes first, the leader's own node last; any rollback still pauses everything.
-- **Cooling by itself:** when the corpus fills more than 60% of the swarm's disks, the oldest chunks go into erasure groups; `ctl cool off|on`.
-- **A leader at 100,000 nodes:** `/status` no longer takes 3 seconds and 97 MB; it lists a few hundred nodes (`/status/full`, `ctl status --all` list every one): 0.35 s and 0.1 MB.
-
-**Experimental: islands**
-Training over slow links: `synczero islands serve` (the coordinator, on the owner's machine) and `synczero island` (a machine that trains a full copy for 25 steps and sends only the change, int8-compressed): 25 to 100 times less traffic than synchronous training for about 0.2 nats per byte more loss on the small test model. Allow-list by key, the coordinator pinned by the owner's key, every arrival logged. Not tried over a real wide-area link; the outer step runs at the coordinator, not at the shard holders.
+**Reliability**
+- **A killed trainer is repaired.** v0.6.0's known gap (a trainer killed at the instant of a commit left the shards one step apart, and the new trainer refused to start) is closed: the next trainer sends the missing commit to the nodes that still hold the step staged and carries on. Tested by killing the trainer at random instants, again and again (`tests/kill_demo.sh`): the finished run has the weights of an uninterrupted one, bit for bit.
+- The arithmetic self-test at start-up covers the experts too; seven builds (AVX-512, scalar, AVX2, SSE4.2 without FMA, plain x86-64, clang and GCC) compute identical weights and text for every model shape, experts included.
 
 **Known limits**
-- **A trainer killed at the very instant of a commit** (a power loss or `kill -9` in the middle of a step) can leave the model's shards one step apart; a new trainer then refuses to start ("shards are at different versions") and `ctl restore` from a snapshot or backup is needed. The window is a few milliseconds per step; a repair that finishes the half-made commit is planned for v0.6.1.
-- UPnP, hole punching and the NEON speed on small ARM computers have not been tried on real hardware by the author.
-- The int8 serving copy and the Llama-style blocks are as in v0.5.0 (see its notes).
-- Islands, hole punching and `--punch` are experimental; use them on machines you trust.
+- A swarm with experts in group shards must be created that way (`--expert-group`); an existing swarm cannot be converted, and one with group shards cannot yet grow in depth, MLP width or `d`. Serving visits a block's groups one after another (one more hop per block).
+- Experts, widening and the new protocol have been run on x86-64 Linux; the ARM64 and Windows packages are built and tested by CI, but nobody has run experts on a Raspberry Pi or a phone.
+- UPnP, hole punching and islands are as in v0.6.0 (experimental, not tried on real routers by the author).
 
-**Upgrading from v0.5.0:** the update system installs it node by node (`synczero release push`); the state format and the wire protocol are unchanged, so v0.5.0 and v0.6.0 nodes work in one swarm during the rollout. One thing to know: v0.6.0 moved the flag that marks an int8 serving copy (bit 40 became bit 30, so that Windows can run it), so while the two versions are mixed the leader cannot use the other version's int8 copies and serves in float32 or retries (`noepoch`) - answers stay correct. To avoid even that, run `synczero ctl serve int8 off` before the rollout and `on` after it.
+**Upgrading from v0.6.0:** the update system installs it node by node (`synczero release push`). The wire protocol is now 2 and the state format 3, but a swarm without experts is written in the formats v0.6.0 reads, so v0.6.0 and v0.7.0 nodes work in one swarm during the update. A swarm that has been grown into experts is in state format 3: v0.6.0 programs refuse it (and the leader refuses `grow --experts` while a node of protocol 1 is alive), so update everything first. Going back to v0.6.0 afterwards needs a backup from before the growth.
