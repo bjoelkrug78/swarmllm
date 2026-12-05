@@ -1318,9 +1318,28 @@ class Worker {
   // widened (weights and Adam moments), emb / head stay as they are; the new version is recorded. Phase 2 (GROWCOMMIT) swaps the files in and bumps the
   // version. Until then nothing has changed, so a failure in phase 1 is cleaned up with GROWABORT. Replicas that were not touched fall one version behind
   // and are repaired by the ordinary FETCH. Callers hold tmu_ and mu_.
+  // The experts of a block move into GROUP SHARDS (Master::grow, expert_group): this node holds the block's shard, so it stages the block's front-only shard AND its new group shards, side by side, from the same
+  // numbers (weights and Adam moments). Nothing is visible before GROWCOMMIT, which the leader sends for every one of these shards to this node.
+  std::string grow_stage_convert(const std::string& shard, long newver, const Config& oc, const Config& nc, long& ostep) {
+    ostep = -1; std::string o = fs::exists(path(shard, ".opt")) ? read_nocache(path(shard, ".opt")) : ""; if (o.size() >= 24) { uint64_t tt; memcpy(&tt, o.data() + 8, 8); ostep = (long)tt; }
+    const int l = atoi(shard.c_str() + 1); std::vector<std::string> targets{shard}; for (int g = 0; g < nc.groups(); g++) targets.push_back("l" + std::to_string(l) + "g" + std::to_string(g));
+    const auto specs = shard_specs(oc, shard); WeightStore ws; try { ws.load(path(shard, ".bin")); } catch (std::exception& e) { return e.what(); }
+    TensorMap w, mm, vv; for (auto& sp : specs) { if (ws.numel(sp.name) != spec_numel(sp)) return "shard " + shard + " does not have the old shape (already converted?)"; w[sp.name].assign(ws.data(sp.name), ws.data(sp.name) + spec_numel(sp)); }
+    long t0 = 0; if (!o.empty()) { std::vector<float> m, v; if (!parse_opt(o, shard_numel(oc, shard), t0, m, v)) return "corrupt optimizer state"; size_t off = 0; for (auto& sp : specs) { const size_t n = spec_numel(sp); mm[sp.name].assign(m.begin() + off, m.begin() + off + n); vv[sp.name].assign(v.begin() + off, v.begin() + off + n); off += n; } }
+    size_t need = 0; for (auto& t : targets) need += shard_bytes(nc, t) * (o.empty() ? 1 : 3); if (o_.disk_quota && used() + need > o_.disk_quota) return "quota exceeded (the converted shards are staged next to the old one)";
+    for (auto& t : targets) {
+      const auto nspecs = shard_specs(nc, t); TensorMap gw = convert_shard_tensors(nc, t, w); std::string err;
+      if (!(err = write_atomic(path(t, ".bin.grow"), WeightStore::build(nspecs, [&](const std::string& n) { return gw.at(n).data(); }))).empty()) return err;
+      if (!o.empty()) { TensorMap gm = convert_shard_tensors(nc, t, mm), gv = convert_shard_tensors(nc, t, vv); std::vector<float> m2, v2; for (auto& sp : nspecs) { m2.insert(m2.end(), gm.at(sp.name).begin(), gm.at(sp.name).end()); v2.insert(v2.end(), gv.at(sp.name).begin(), gv.at(sp.name).end()); }
+        if (!(err = write_atomic(path(t, ".opt.grow"), make_opt(t0, m2, v2))).empty()) return err; }
+      { std::ofstream f(path(t, ".stg.grow")); f << newver << " 1\n"; }
+    }
+    return "";
+  }
   std::string grow_stage(const std::string& shard, long newver, uint64_t seed, const Config& oc, const Config& nc, long& ostep) {
     if (ram_active_) return "the training state is in RAM: finish the training run first";
     if (version(shard) != newver - 1) return "shard " + shard + " is at version " + std::to_string(version(shard)) + ", expected " + std::to_string(newver - 1);
+    if (nc.egroup > 0 && oc.egroup == 0 && oc.moe() && shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1])) return grow_stage_convert(shard, newver, oc, nc, ostep);
     const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = nc.d != oc.d || (block && (nc.ff != oc.ff || nc.moe() != oc.moe()));
     ostep = -1; std::string o = fs::exists(path(shard, ".opt")) ? read_nocache(path(shard, ".opt")) : "";
     if (o.size() >= 24) { uint64_t tt; memcpy(&tt, o.data() + 8, 8); ostep = (long)tt; }

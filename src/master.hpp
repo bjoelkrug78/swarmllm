@@ -775,8 +775,12 @@ class Master {
   // every block shard. One fresh copy of each existing shard is prepared (GROWSTAGE) and only when ALL are ready are they committed, so a failure
   // before that changes nothing; every shard goes up one version (the other replicas fall behind and are repaired by the usual FETCH). The model is out
   // of service (503) meanwhile. Not covered: a leader change or a worker crash in the middle of the commit phase (run it again).
-  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0, int experts = 0, int topk = 2) {
-    if (experts) {
+  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0, int experts = 0, int topk = 2, int egroup = 0) {
+    if (egroup) {
+      if (!cfg.moe() || cfg.egroup > 0 || egroup < 1 || egroup >= cfg.experts || add_layers || new_ff || widen || experts) { msg = "--expert-group G (1 .. experts-1) moves the experts of a swarm that has them inside its blocks into group shards; it is done on its own, once"; return false; }
+      std::string old; { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.proto < 2) old += (old.empty() ? "" : ", ") + nm; }
+      if (!old.empty()) { msg = "these nodes run a release older than 0.7: " + old + " (update them first)"; return false; }
+    } else if (experts) {
       if (experts < 2 || experts > 256 || topk < 1 || topk > experts || add_layers || new_ff || widen || cfg.moe()) { msg = "--experts N (2..256) with --topk K (1..N) turns a dense model into a mixture of experts; it is done on its own, once"; return false; }
       std::string old; { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.proto < 2) old += (old.empty() ? "" : ", ") + nm; }
       if (!old.empty()) { msg = "these nodes run a release older than 0.7 and cannot hold experts: " + old + " (update them first)"; return false; }
@@ -785,7 +789,7 @@ class Master {
     if (new_ff == cfg.ff) new_ff = 0;
     if (maintenance_ || training_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
     if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
-    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen); if (experts) { nc.experts = experts; nc.topk = topk; }
+    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen); if (experts) { nc.experts = experts; nc.topk = topk; } if (egroup) nc.egroup = egroup;
     if (!consistent(msg)) return false;
     { std::string m2; set_maintenance(true, m2); }
     long V = 0; std::vector<std::pair<std::string, Node>> holders; std::string why;
@@ -805,6 +809,7 @@ class Master {
       auto r = rpcm(n.host, n.port, "GROWSTAGE " + shard + " " + std::to_string(newver) + " " + std::to_string(gseed) + " " + cfgs, nullptr, 2000, 300000);
       if (!r.ok) { for (auto& [s2, n2] : staged) rpcm(n2.host, n2.port, "GROWABORT " + s2); return fail("preparing " + shard + " failed: " + r.line); }
       staged.push_back({shard, n}); ostep = std::max(ostep, atol(r.line.c_str() + 2));
+      if (egroup && shard.size() > 1 && shard[0] == 'l') for (int gi = 0; gi < nc.groups(); gi++) staged.push_back({"l" + std::to_string(atoi(shard.c_str() + 1)) + "g" + std::to_string(gi), n});   // (the same node staged the block's new group shards too)
     }
     for (auto& [shard, n] : staged) {   // phase 2: commit (idempotent, retried)
       bool ok = false; std::string last;
@@ -813,7 +818,7 @@ class Master {
     }
     { std::lock_guard<std::mutex> lk(mu_);   // the new model: configuration, one version up everywhere, the new blocks to be created
       cfg = nc;
-      for (auto& [shard, n] : staged) { sh[shard].version = newver; nodes[n.name].shards[shard] = newver; }
+      for (auto& [shard, n] : staged) { sh[shard].version = newver; nodes[n.name].shards[shard] = newver; if (egroup) { sh[shard].created = true; sh[shard].zero = false; } }
       for (int l = oc.layers; l < nc.layers; l++) for (int gi = -1; gi < nc.groups(); gi++) { Sh& g = sh["l" + std::to_string(l) + (gi >= 0 ? "g" + std::to_string(gi) : std::string())]; g.created = false; g.version = newver; g.zero = true; g.gseed = gseed; g.ostep = ostep; }   // (the block's shard and, with experts in group shards, its groups)
       save(); }
     log("GROW: %d new block(s), ff %d -> %d, d %d -> %d, every shard now at version %ld (optimizer step %ld)", add_layers, oc.ff, nc.ff, oc.d, nc.d, newver, ostep);
@@ -1413,7 +1418,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/grow") {
-      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0), (int)b.get("experts").num(0), (int)b.get("topk").num(2)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0), (int)b.get("experts").num(0), (int)b.get("topk").num(2), (int)b.get("egroup").num(0)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }

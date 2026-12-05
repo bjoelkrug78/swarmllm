@@ -18,10 +18,10 @@
 
 namespace swarm {
 
-struct GrowSpec { int add_layers = 0; int at = -1; int new_ff = 0; int widen = 0; /* factor 2..8: d, heads and kv heads times it (src/widen.hpp); alone */ int experts = 0, topk = 2; /* >= 2: every block's MLP becomes that many experts (src/moe.hpp, upcycled); alone */ };   // at: index of the first NEW layer in the grown model (-1: on top, just below the head)
+struct GrowSpec { int add_layers = 0; int at = -1; int new_ff = 0; int widen = 0; /* factor 2..8: d, heads and kv heads times it (src/widen.hpp); alone */ int expert_group = 0; /* G >= 1: the experts of every block move into group shards of G experts (a swarm with experts inside its blocks; nothing else changes) */ int experts = 0, topk = 2; /* >= 2: every block's MLP becomes that many experts (src/moe.hpp, upcycled); alone */ };   // at: index of the first NEW layer in the grown model (-1: on top, just below the head)
 using TensorMap = std::map<std::string, std::vector<float>>;           // tensors by name
 
-inline Config grown_config(const Config& c, const GrowSpec& g) { if (g.widen > 1) return widened_config(c, g.widen); if (g.experts > 1) { Config n = c; n.experts = g.experts; n.topk = g.topk; return n; } Config n = c; n.layers += g.add_layers; if (g.new_ff > 0) n.ff = g.new_ff; return n; }
+inline Config grown_config(const Config& c, const GrowSpec& g) { if (g.expert_group > 0) { Config n = c; n.egroup = g.expert_group; return n; } if (g.widen > 1) return widened_config(c, g.widen); if (g.experts > 1) { Config n = c; n.experts = g.experts; n.topk = g.topk; return n; } Config n = c; n.layers += g.add_layers; if (g.new_ff > 0) n.ff = g.new_ff; return n; }
 
 // A block tensor's name: "l3.wo", "l3.e5.w1" or, with the experts in group shards, "l3g1.e5.w1" - the layer, the group suffix ("" or "g1"), the rest ("e5.w1") and the base part ("w1": the expert's number dropped).
 struct BlockName { int layer = -1; std::string suffix, rest, part; };
@@ -32,6 +32,9 @@ inline BlockName split_block_name(const std::string& name) {
   return b;
 }
 inline std::string block_name(int layer, const std::string& suffix, const std::string& rest) { return "l" + std::to_string(layer) + suffix + "." + rest; }
+// Experts moving into group shards: a tensor of the new model, under its name in the old one ("l3g1.e5.w1" was "l3.e5.w1"; everything else keeps its name).
+inline std::string pre_group_name(const std::string& name) { const BlockName b = split_block_name(name); return b.layer < 0 || b.suffix.empty() ? name : block_name(b.layer, "", b.rest); }
+inline TensorMap convert_shard_tensors(const Config& nc, const std::string& target, const TensorMap& old) { TensorMap out; for (auto& sp : shard_specs(nc, target)) out[sp.name] = old.at(pre_group_name(sp.name)); return out; }
 // One tensor of a block that already existed, in the model grown to nc.ff (`name` = its name there, `ov` = the old tensor).
 inline std::vector<float> grow_block_tensor(const Config& oc, const Config& nc, const std::string& name, const std::string& part, const std::vector<float>& ov, bool weights, uint64_t seed) {
   const std::string bp = split_block_name(name).part.empty() ? part : split_block_name(name).part;   // (an expert's matrix is grown like the dense one)
@@ -51,6 +54,7 @@ inline std::vector<float> new_block_tensor(const Config& nc, const std::string& 
 // The tensors of ONE block shard ("l3") grown to nc.ff, from the shard's old tensors by name.
 inline TensorMap grow_shard_tensors(const Config& oc, const Config& nc, const std::string& shard, const TensorMap& old, bool weights, uint64_t seed) {
   TensorMap out;
+  if (nc.egroup > 0 && oc.egroup == 0 && oc.moe()) return convert_shard_tensors(nc, shard, old);   // the experts move into group shards: the same numbers under new names
   if (nc.moe() && !oc.moe()) {   // dense -> experts: the block's MLP is copied into every expert (exact), the router starts small and random (src/moe.hpp)
     TensorMap out; const int l = shard.size() > 1 && shard[0] == 'l' ? atoi(shard.c_str() + 1) : -1; TensorMap up; if (l >= 0) up = moe::upcycle_block(oc, l, nc.experts, old, weights, weights ? kWidenNoise : 0.f, 0.02f, seed);
     for (auto& sp : shard_specs(nc, shard)) { auto it = up.find(sp.name); out[sp.name] = it != up.end() ? it->second : old.at(sp.name); } return out;
@@ -62,6 +66,10 @@ inline TensorMap grow_shard_tensors(const Config& oc, const Config& nc, const st
 
 // The tensors of the grown model. weights = true: new parameters get their initial values; false (Adam moments): new entries are zero.
 inline TensorMap grow_tensors(const Config& oc, const GrowSpec& g, const TensorMap& old, bool weights, uint64_t seed) {
+  if (g.expert_group > 0) {
+    if (g.add_layers || g.new_ff || g.widen || g.experts || !oc.moe() || oc.egroup > 0 || g.expert_group >= oc.experts) throw std::runtime_error("--expert-group G (1..experts-1) moves the experts of a swarm that has them inside its blocks into group shards; it is done on its own");
+    TensorMap out; const Config nc = grown_config(oc, g); for (auto& s : model_specs(nc)) out[s.name] = old.at(pre_group_name(s.name)); return out;
+  }
   if (g.experts > 1) {
     if (g.add_layers || g.new_ff || g.widen || oc.moe()) throw std::runtime_error("growing into experts is done on its own, on a dense model");
     const Config nc = grown_config(oc, g); TensorMap out;

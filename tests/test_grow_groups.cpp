@@ -26,5 +26,14 @@ int main() {
       const bool ok = names && same && shards_ok; printf("%-14s %-28s every tensor present: %s, logits %s (max diff %.2e), per-shard grow equals whole-model grow: %s  %s\n", cs.name, t.what, names ? "yes" : "NO", t.exact ? (same ? "bit-identical" : "DIFFER") : (same ? "close" : "FAR"), md, t.g.add_layers ? "n/a" : shards_ok ? "yes" : "NO", ok ? "ok" : "FAIL"); fails += !ok;
     }
   }
+  // experts inside the blocks move into group shards: the same function, bit for bit; per-shard conversion equals the whole-model one
+  for (Case cs : {Case{"arch 0", 0, 0}, Case{"arch 1 + GQA", 1, 2}}) {
+    Config oc; oc.vocab = 32; oc.d = 16; oc.layers = 2; oc.heads = 4; oc.ctx = 16; oc.ff = 24; oc.arch = cs.arch; oc.kvh = cs.kvh; oc.experts = 5; oc.topk = 2;
+    TensorMap old = make(oc, 5); const auto base = logits(oc, old, toks); GrowSpec g; g.expert_group = 2; const Config nc = grown_config(oc, g); TensorMap gw = grow_tensors(oc, g, old, true, 7);
+    const auto lg = logits(nc, gw, toks); const bool same = lg.size() == base.size() && memcmp(lg.data(), base.data(), lg.size() * 4) == 0;
+    bool shards_ok = true; for (auto& sh : shard_names(nc)) { TensorMap os; const std::string src = shard_is_group(sh) ? "l" + std::to_string(atoi(sh.c_str() + 1)) : sh;   // a group's tensors come from its block's old shard
+      for (auto& sp : shard_specs(oc, src)) os[sp.name] = old.at(sp.name); TensorMap gs = grow_shard_tensors(oc, nc, sh, os, true, 7); for (auto& [n, v] : gs) if (v.size() != gw.at(n).size() || memcmp(v.data(), gw.at(n).data(), v.size() * 4) != 0) shards_ok = false; }
+    const bool ok = same && shards_ok && shard_names(nc).size() == 2 + 2 * (1 + nc.groups()); printf("%-14s experts into group shards (5 experts, groups of 2 -> %d groups): logits %s, per shard = whole model: %s  %s\n", cs.name, nc.groups(), same ? "bit-identical" : "DIFFER", shards_ok ? "yes" : "NO", ok ? "ok" : "FAIL"); fails += !ok;
+  }
   printf(fails ? "FAIL\n" : "PASS\n"); return fails != 0;
 }
