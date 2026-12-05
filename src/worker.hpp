@@ -1589,8 +1589,9 @@ class Worker {
     static const std::string skip = [] { const char* e = getenv("SYNCZERO_TEST_SKIP_COMMIT"); return std::string(e ? e : ""); }();   // (tests: "STEP:SHARD" - this node does not commit that shard at that step, as if the trainer had died before the message arrived)
     while (std::getline(ls, sh_, ',')) {
       { static bool fired = false; if (!fired && !skip.empty() && skip == std::to_string(step) + ":" + sh_) { fired = true; fprintf(stderr, "TEST: not committing %s at step %ld\n", sh_.c_str(), step); continue; } }   // (once: the repair commits the same step again)
-      std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0; if (!(mf >> base >> st) || st != step) continue;
-      mf.close(); if (version(sh_) != base) { for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
+      std::ifstream mf(path(sh_, ".stg.next")); long base = 0, st = 0;
+      if (!(mf >> base >> st) || st != step) { if (fs::exists(path(sh_, ".bin"))) fprintf(stderr, "[worker %s] TCOMMIT step %ld: shard %s has %s\n", o_.name.c_str(), step, sh_.c_str(), mf ? ("a staged update for step " + std::to_string(st) + ", not " + std::to_string(step)).c_str() : "no staged update"); continue; }   // (a shard this node holds but cannot commit is said, so that a stuck commit explains itself)
+      mf.close(); if (version(sh_) != base) { fprintf(stderr, "[worker %s] TCOMMIT step %ld: shard %s was staged on version %ld but is at %ld: dropped\n", o_.name.c_str(), step, sh_.c_str(), base, version(sh_)); for (const char* e : {".bin.next", ".opt.next", ".stg.next"}) fs::remove(path(sh_, e)); continue; }   // the shard moved on since this was staged: do not regress it
       replace_file(path(sh_, ".opt.next"), path(sh_, ".opt")); replace_file(path(sh_, ".bin.next"), path(sh_, ".bin"));
       write_ver(sh_, base + 1); remove_file(path(sh_, ".stg.next")); invalidate_state(sh_);
       for (auto it = tgrad_.begin(); it != tgrad_.end();) it = (shard_of(it->first) == sh_) ? tgrad_.erase(it) : std::next(it);

@@ -725,10 +725,22 @@ class DistTrainer {
     // ... then commit everywhere. From here the step is final: every shard must be committed on at least one node.
     std::map<std::string, int> committed;
     { std::mutex cm; std::vector<std::function<void()>> jobs;
-      for (auto& a : P.nodes) jobs.push_back([&, a] { auto rc = rpc_t(a.host, a.port, "TCOMMIT " + std::to_string(step) + " " + all, nullptr, 2000, 120000); if (rc.ok) { std::istringstream ls(rc.payload); std::string s; std::lock_guard<std::mutex> lk(cm); while (ls >> s) committed[s]++; } });
+      // (TCOMMIT is idempotent - a node that has committed a shard answers without it the second time - so a failed call is tried again; and a shard that no reply names is checked at the nodes before the step is
+      // called lost: a reply can be lost AFTER the node committed.)
+      for (auto& a : P.nodes) jobs.push_back([&, a] {
+        for (int attempt = 0; attempt < 3; attempt++) {
+          auto rc = rpc_t(a.host, a.port, "TCOMMIT " + std::to_string(step) + " " + all, nullptr, 2000, 120000);
+          if (rc.ok) { std::istringstream ls(rc.payload); std::string s; std::lock_guard<std::mutex> lk(cm); while (ls >> s) committed[s]++; return; }
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+      });
       par(jobs); }
     lap("commit"); if (timing) fprintf(stderr, "step %d:%s\n", step, tline.c_str());
-    for (auto& hop : P.hops) for (auto& sh : hop.shards) if (!committed[sh]) throw FatalStep("commit incomplete: no node committed shard " + sh + " for step " + std::to_string(step) + " - restore from a checkpoint");
+    for (auto& hop : P.hops) for (auto& sh : hop.shards) if (!committed[sh]) {
+      bool there = false; for (auto& a : P.nodes) { auto r = rpc_t(a.host, a.port, "TINFO " + sh, nullptr, 2000, 20000); long v = 0, t = -1; if (r.ok && sscanf(r.line.c_str(), "OK %ld %ld", &v, &t) == 2 && t == step) { there = true; break; } }   // a node holds the shard at this step: it was committed
+      if (there) { committed[sh] = 1; continue; }
+      throw FatalStep("commit incomplete: no node committed shard " + sh + " for step " + std::to_string(step) + " - restore from a checkpoint");
+    }
     gnorm_out = gnorm; return loss / B;
   }
 };

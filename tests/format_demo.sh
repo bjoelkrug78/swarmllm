@@ -41,7 +41,7 @@ mkrel $D/r2 $V0 ""; for n in 21 22 23; do rm -rf $D/n$n; done
 SYNCZERO_TEST_PROTO=2 SYNCZERO_TEST_MIN_PROTO=2 $D/r2/synczero node --dir $D/n21 --disk 1G --ram 256M --threads 2 --new $DIMS --replication 1 --api-port 0 > $D/n21.log 2>&1 & NP[21]=$!
 for i in $(seq 1 60); do [ -s $D/n21/api.port ] && break; sleep 1; done; API2=127.0.0.1:$(cat $D/n21/api.port)
 for i in $(seq 1 60); do [ "$($T ctl $API2 health 2>/dev/null)" = green ] && break; sleep 1; done
-$D/r2/synczero node --dir $D/n22 --disk 1G --ram 256M --threads 2 > $D/n22.log 2>&1 & NP[22]=$!
+SYNCZERO_TEST_PROTO=1 $D/r2/synczero node --dir $D/n22 --disk 1G --ram 256M --threads 2 > $D/n22.log 2>&1 & NP[22]=$!
 SYNCZERO_TEST_PROTO=2 $D/r2/synczero node --dir $D/n23 --disk 1G --ram 256M --threads 2 > $D/n23.log 2>&1 & NP[23]=$!
 for i in $(seq 1 60); do grep -q "master refused: ERR proto" $D/n22.log && break; sleep 1; done
 grep -q "master refused: ERR proto: this leader speaks protocol 2 and no node older than 2; this node speaks 1" $D/n22.log && ok "a node of protocol 1 is refused: '$(grep -m1 'ERR proto' $D/n22.log | cut -c1-150)'" || bad "node 22: $(tail -2 $D/n22.log | cut -c1-120)"
