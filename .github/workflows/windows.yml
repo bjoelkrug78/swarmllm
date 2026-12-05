@@ -3,7 +3,7 @@
 name: windows
 on:
   push:
-    branches: [main, windows-port]
+    branches: [main, windows-port, v0.7]
   workflow_dispatch:
 jobs:
   build:

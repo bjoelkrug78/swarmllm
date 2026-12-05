@@ -20,5 +20,8 @@ run() {   # run NAME [ENV=VALUE ...]   (script tests/NAME.sh)
 for f in "$R"/tests/*_demo.sh; do n=$(basename "$f" .sh); [ -n "$ONLY" ] && ! echo " $ONLY " | grep -q " $n " && continue; run "$n"; done
 if [ -z "$ONLY" ] || [ -n "$VARIANTS" ]; then   # (VARIANTS=1: also with ONLY) the same checks with the Llama-style blocks (RoPE, SwiGLU, grouped-query attention)
   run growth_demo ARCH=llama; run growth_demo ARCH=llama KVH=2; run dtrain_demo ARCH=llama KVH=2 STEPS=60
+  # v0.7: the mixture of experts (inside the block's shard, and in group shards on other nodes), widening and growing with the Llama-style blocks, the trainer killed at random instants with experts
+  run dtrain_demo EXPERTS=4 TOPK=2 ARCH=llama STEPS=60; run dtrain_demo EXPERTS=4 TOPK=2 EXGROUP=2 ARCH=llama KVH=2 STEPS=60; run dtrain_demo EXPERTS=4 TOPK=1 EXGROUP=1 STEPS=60
+  run widen_demo ARCH=llama KVH=2; run experts_demo ARCH=llama KVH=2; run kill_demo EXPERTS=4 EXGROUP=2 ARCH=llama STEPS=100 KILLS=6
 fi
 f=$(grep -c "^FAIL" "$REG/results.txt"); p=$(grep -c "^PASS" "$REG/results.txt"); res "SUMMARY: $p passed, $f failed (commit $(cut -c1-8 "$REG/commit"))"; echo done >> "$REG/results.txt"
