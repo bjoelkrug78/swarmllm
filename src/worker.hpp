@@ -47,6 +47,7 @@
 #include "gateway.hpp"
 #include "grow.hpp"
 #include "intent.hpp"
+#include "islands.hpp"
 #include "json.hpp"
 #include "signals.hpp"
 #include "net.hpp"
@@ -1603,6 +1604,33 @@ class Worker {
     for (auto& r : res) if (!r.empty()) failed += (failed.empty() ? "" : " ") + r;
     return err;
   }
+  // The OUTER step of islands (src/islands.hpp) at a shard holder: Nesterov momentum SGD on this shard's slice of the weighted pseudo-gradient. The momentum lives where Adam's first moment lives (the shard's `.opt`,
+  // so it is replicated, snapshotted and backed up with the shard; the second moment stays as it is); `reset` starts it from zero (the first arrival of a coordinator). Staged like every update, committed by TCOMMIT.
+  // The slice is the shard's tensors back to back (shard_specs order), float32. Callers hold tmu_ and mu_.
+  std::string update_outer(const Config& cf, const std::string& shard, long want_ver, long step, float lr, float mom, float scale, bool reset, const std::string& slice) {
+    auto specs = shard_specs(cf, shard); if (specs.empty()) return "unknown shard"; const size_t nf = shard_numel(cf, shard); if (slice.size() != nf * 4) return "the pseudo-gradient slice has the wrong size for " + shard;
+    WeightStore ws; try { ws.load(path(shard, ".bin")); } catch (std::exception& e) { return e.what(); }
+    std::vector<float> m(nf, 0.f), v(nf, 0.f);
+    if (fs::exists(path(shard, ".opt"))) { long t0 = 0; if (!read_opt(path(shard, ".opt"), nf, t0, m, v)) return "corrupt optimizer state"; if (t0 != step - 1) return "optimizer state is at step " + std::to_string(t0) + ", expected " + std::to_string(step - 1); }
+    if (reset) std::fill(m.begin(), m.end(), 0.f);
+    const float* d = (const float*)slice.data(); size_t off = 0; for (auto& sp : specs) { const size_t n = spec_numel(sp); islands::outer_apply(ws.data(sp.name), &m[off], d + off, n, scale, lr, mom); off += n; }
+    if (!in_ram(shard) && o_.disk_quota && used() + ws.image_size() + 24 + 8 * nf > o_.disk_quota) return "quota exceeded (staging needs room for the new version next to the old)";
+    char hdr[24]; memcpy(hdr, "SWOPT001", 8); const uint64_t tt = (uint64_t)step, n64 = nf; memcpy(hdr + 8, &tt, 8); memcpy(hdr + 16, &n64, 8);
+    std::string err;
+    if (!(err = write_parts(path(shard, ".bin.next"), {{ws.image(), ws.image_size()}})).empty() || !(err = write_parts(path(shard, ".opt.next"), {{hdr, 24}, {m.data(), nf * 4}, {v.data(), nf * 4}})).empty()) return err;
+    std::ofstream(path(shard, ".stg.next")) << want_ver << " " << step << "\n"; return "";
+  }
+  std::string stage_outer(const Config& cf, const std::string& shard, long want_ver, long step, unsigned lrb, unsigned momb, unsigned scb, bool reset, const std::string& slice, const std::vector<std::pair<std::string, int>>& reps, std::string& failed, const std::string& lease) {
+    std::unique_lock<std::mutex> tl(tmu_); std::string err = check_versions({{shard, want_ver}}); if (!err.empty()) return err;
+    float lr, mom, sc; memcpy(&lr, &lrb, 4); memcpy(&mom, &momb, 4); memcpy(&sc, &scb, 4);
+    const std::string line = (lease.empty() ? "" : "~" + lease + " ") + "OUTERSTAGEREP " + std::to_string(cf.vocab) + " " + std::to_string(cf.d) + " " + std::to_string(cf.layers) + " " + std::to_string(cf.heads) + " " + std::to_string(cf.ctx) + " " + ffs(cf) + " " +
+                             shard + "@" + std::to_string(want_ver) + " " + std::to_string(step) + " " + std::to_string(lrb) + " " + std::to_string(momb) + " " + std::to_string(scb) + " " + (reset ? "1" : "0");
+    std::vector<std::string> res(reps.size()); std::vector<std::thread> th;
+    for (size_t i = 0; i < reps.size(); i++) th.emplace_back([&, i] { auto r = net::rpc(reps[i].first, reps[i].second, line, &slice, 2000, 120000); if (!r.ok) res[i] = reps[i].first + ":" + std::to_string(reps[i].second) + "(" + r.line + ")"; });
+    { std::lock_guard<std::mutex> lk(mu_); err = update_outer(cf, shard, want_ver, step, lr, mom, sc, reset, slice); }
+    tl.unlock(); for (auto& t : th) t.join(); for (auto& r : res) if (!r.empty()) failed += (failed.empty() ? "" : " ") + r;
+    return err;
+  }
   std::string stage_from_gradient(const Config& cf, const std::string& shard, long base, long step, const AdamHyper& h, const std::string& gpay) {   // the replica's side of stage_update
     std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_);
     std::string err = check_versions({{shard, base}}); if (!err.empty()) return err;
@@ -1896,6 +1924,17 @@ class Worker {
       const auto at = spec.find('@'); std::string err;
       try { err = stage_from_gradient(cf, spec.substr(0, at), atol(spec.c_str() + at + 1), step, h, payload); } catch (std::exception& e) { err = e.what(); }
       return err.empty() ? reply("OK") : reply("ERR " + err);
+    }
+    if (cmd == "OUTERSTAGE" || cmd == "OUTERSTAGEREP") {   // <cfg..> <shard@ver> <step> <lr> <momentum> <scale (float bits)> <reset 0|1> [replica host:port ...] + the shard's slice of the pseudo-gradient as payload
+      Config cf; cf.vocab = atoi(shard.c_str()); std::string spec; long step = 0; unsigned b[3] = {0, 0, 0}; int reset = 0;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> spec >> step >> b[0] >> b[1] >> b[2] >> reset;
+      std::vector<std::pair<std::string, int>> reps; std::string r; while (is >> r) { auto c = r.rfind(':'); if (c != std::string::npos) reps.emplace_back(r.substr(0, c), atoi(r.c_str() + c + 1)); }
+      const auto at = spec.find('@'); std::string sh_ = spec.substr(0, at), failed, err; const long ver = atol(spec.c_str() + at + 1);
+      try {
+        if (cmd == "OUTERSTAGE") err = stage_outer(cf, sh_, ver, step, b[0], b[1], b[2], reset != 0, payload, reps, failed, req_lease);
+        else { float lr, mom, sc; memcpy(&lr, &b[0], 4); memcpy(&mom, &b[1], 4); memcpy(&sc, &b[2], 4); std::lock_guard<std::mutex> tl(tmu_); std::lock_guard<std::mutex> lk(mu_); err = check_versions({{sh_, ver}}); if (err.empty()) err = update_outer(cf, sh_, ver, step, lr, mom, sc, reset != 0, payload); }
+      } catch (std::exception& e) { err = e.what(); }
+      return err.empty() ? reply("OK", failed) : reply("ERR " + err);   // payload = replicas that could not take the staged update
     }
     if (cmd == "TSTAGEPUT") { long base = 0, step = 0; is >> base >> step; std::string err = stage_receive(shard, base, step, payload); return err.empty() ? reply("OK") : reply("ERR " + err); }
     if (cmd == "TCOMMIT") { std::string list; is >> list; return reply("OK", commit_staged(atol(shard.c_str()), list)); }   // payload = shards committed here
