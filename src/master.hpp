@@ -444,7 +444,7 @@ class Master {
           for (auto& [nm, n] : nodes) { if (!alive(n)) continue; bool hit = false; for (auto& [sn, v] : n.shards) if (sn != shard && sn.size() > 1 && sn[0] == 'l' && isdigit((unsigned char)sn[1]) && atoi(sn.c_str() + 1) == lay && (shard_is_group(sn) || block_is_front(c, sn))) hit = true; if (hit) siblings.push_back(&n); }
         }
         auto near_bonus = [&](const Node& n) -> double {
-          double best = -1; for (const Node* sb : siblings) { if (sb->name == n.name) continue; double ms = -1; auto a = n.rtt.find(sb->name); if (a != n.rtt.end()) ms = a->second; else { auto b = sb->rtt.find(n.name); if (b != sb->rtt.end()) ms = b->second; } if (ms >= 0 && (best < 0 || ms < best)) best = ms; }
+          double best = -1; for (const Node* sb : siblings) { if (sb->name == n.name) continue; double ms = -1; auto a = n.rtt.find(sb->name); if (a != n.rtt.end()) ms = a->second; auto b = sb->rtt.find(n.name); if (b != sb->rtt.end()) ms = std::max(ms, b->second); if (ms >= 0 && (best < 0 || ms < best)) best = ms; }   // (the larger of the two directions: a slow node looks fast from its own side)
           return best < 0 ? 0.0 : 0.15 / (1.0 + best);
         };
         auto pick = [&]() -> Node* {
@@ -1122,7 +1122,8 @@ class Master {
   // `x` is the open record of R rows when route[h] is the first group segment. Returns the index of the last segment it handled (x is then the closed stream), or -1 (fseg, frep: the segment that failed and its reply).
   long fanout_block(const std::vector<Seg>& route, size_t h, std::string& x, int R, const std::string& cfgs, long epoch, size_t& fseg, net::Reply& frep) {
     size_t e = h; while (e < route.size() && is_group_seg(route[e])) { int gl = 0, gi = 0; shard_group(route[e].shards.back(), gl, gi); const bool last = gi + 1 >= cfg.groups(); e++; if (last) break; }
-    const size_t m = e - h; std::vector<net::Reply> reps(m); std::vector<std::thread> th; std::vector<std::string> lists(m);
+    const size_t m = e - h; { static std::atomic<bool> told{false}; if (m > 1 && !told.exchange(true)) log("serving: the groups of a block are computed at the same time on %zu nodes (RUNY)", m); }
+    std::vector<net::Reply> reps(m); std::vector<std::thread> th; std::vector<std::string> lists(m);
     for (size_t i = 0; i < m; i++) { for (auto& sh_ : route[h + i].shards) lists[i] += (lists[i].empty() ? "" : ",") + sh_; { std::lock_guard<std::mutex> lk(mu_); nodes[route[h + i].node].inflight++; } }
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < m; i++) th.emplace_back([&, i] { const Seg& sg = route[h + i]; reps[i] = rpcm(sg.host, sg.port, "RUNY " + cfgs + " " + lists[i] + " " + std::to_string(R) + " " + std::to_string(epoch), &x, 1000, 15000); });
