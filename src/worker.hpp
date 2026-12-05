@@ -1763,6 +1763,10 @@ class Worker {
       if (cmd == "TZERO") turns_.reset(atol(shard.c_str()));
       return reply("OK");
     }
+    if (cmd == "MOESTATS") {   // the experts' load on this node: "<layer> <expert> <token slots>" per line, since the program started
+      std::string o; { MoeStats& st = moe_stats(); std::lock_guard<std::mutex> lk(st.mu); for (auto& [l, v] : st.slots) for (size_t e = 0; e < v.size(); e++) o += std::to_string(l) + " " + std::to_string(e) + " " + std::to_string(v[e]) + "\n"; }
+      return reply("OK", o);
+    }
     if (cmd == "TVER") {   // payload: "<shard> <version>" per line - the TRUE state (the master's view is a heartbeat old)
       std::lock_guard<std::mutex> lk(mu_); std::string o;
       for (auto& sh_ : present_shards()) { long v = version(sh_); if (v >= 0) o += sh_ + " " + std::to_string(v) + "\n"; }

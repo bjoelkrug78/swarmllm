@@ -672,6 +672,17 @@ class Master {
   void set_advertise(const std::string& a) { advertise_ = a; }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
   bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
+  // How the experts are loaded: the token slots every expert took (training and serving, since the nodes started), summed over the nodes; share = its part of the block's slots; balance = the busiest expert's share times
+  // the number of experts (1.0: perfectly even; the number of experts: one expert does everything).
+  Json experts_load() {
+    std::vector<Node> live; { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n)) live.push_back(n); }
+    std::map<int, std::map<int, uint64_t>> tot; int E = 0; { std::lock_guard<std::mutex> lk(mu_); E = cfg.experts; }
+    for (auto& n : live) { auto r = rpcm(n.host, n.port, "MOESTATS", nullptr, 1000, 5000); if (!r.ok) continue; std::istringstream is(r.payload); int l, e; unsigned long long c; while (is >> l >> e >> c) tot[l][e] += c; }
+    Json layers = Json::array();
+    for (auto& [l, m] : tot) { uint64_t sum = 0, mx = 0; for (auto& [e, c] : m) { sum += c; mx = std::max(mx, c); } Json counts = Json::array(); for (int e = 0; e < E; e++) counts.push((double)(m.count(e) ? m[e] : 0));
+      layers.push(Json::object().set("layer", l).set("slots", (double)sum).set("counts", counts).set("balance", sum && E ? (double)mx * E / (double)sum : 0.0)); }
+    return Json::object().set("experts", E).set("topk", cfg.topk).set("layers", layers);
+  }
   bool forgive(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); std::string hit; for (auto& d : distrust_) if (d == id || d.rfind(id, 0) == 0) { hit = d; break; } if (hit.empty()) return false; distrust_.erase(hit); auto it = nodes.find(hit); if (it != nodes.end()) it->second.distrusted = false; dirty_ = true; log("node %s is trusted again (the owner forgave it)", net::disp(hit).c_str()); return true; }
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
@@ -1328,6 +1339,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/experts") { out = m_.experts_load().dump(); return true; }
     if (method == "POST" && path == "/admin/cool") { try { const Json b = Json::parse(body); if (b.get("on").t == Json::Bool) m_.set_cool(b.get("on").b); out = Json::object().set("ok", true).set("on", m_.cool_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/forgive") { try { const bool had = m_.forgive(Json::parse(body).get("node").s); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/unbind") {   // the owner frees a node ID from the key it is bound to (a node that lost its key file)

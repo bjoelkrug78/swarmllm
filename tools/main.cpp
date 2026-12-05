@@ -1201,6 +1201,13 @@ int main(int argc, char** argv) {
       }
       if (what == "serve" && k + 2 < A.size() && A[k + 1] == "int8" && (A[k + 2] == "on" || A[k + 2] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"int8\":") + (A[k + 2] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // serve the model from its int8 copies (default) or in float32
       if (what == "cool" && k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/cool", std::string("{\"on\":") + (A[k + 1] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // automatic corpus cooling (on by default)
+      if (what == "experts") {   // synczero ctl [HOST:HTTP] experts: how evenly the router uses the experts (token slots per expert and block, since the nodes started)
+        Json r = Json::parse(auth::admin_call(addr, "/admin/experts", "{}")); const int E = (int)r.get("experts").num(); if (E < 2) { puts("this swarm's model has no experts (grow it with: ctl grow --experts N)"); return 0; }
+        printf("%d experts, top-%d; token slots per expert since the nodes started (balance 1.0 = perfectly even, %d = one expert does everything)\n", E, (int)r.get("topk").num(), E);
+        for (auto& L : r.get("layers").a) { printf("  block %d  balance %.2f  |", (int)L.get("layer").num(), L.get("balance").num()); const double sum = std::max(1.0, L.get("slots").num()); for (auto& c : L.get("counts").a) printf(" %4.1f%%", 100.0 * c.num() / sum); printf("\n"); }
+        if (r.get("layers").a.empty()) puts("  (nothing has been computed yet)");
+        return 0;
+      }
       if (what == "forgive" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/forgive", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }   // the owner trusts a node again that an audit had distrusted
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)

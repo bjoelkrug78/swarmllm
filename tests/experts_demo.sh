@@ -19,6 +19,7 @@ green || { echo "FAIL: the grown swarm did not become green"; exit 1; }
 DD=$($T ctl $M status | grep -o "d [0-9]*," | head -1); echo "  model after: $($T ctl $M status | grep "^MODEL" | cut -c1-130)"; $T ctl $M status | grep "^MODEL" | grep -q "4 experts, top-2" || { echo "FAIL: the status does not show the experts"; exit 1; }
 A=$(curl -s -m 60 localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d '{"max_tokens":20,"temperature":0,"messages":[{"role":"user","content":"The "}]}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d["content"][0]["text"]))' 2>/dev/null); echo "  the grown model answers ($A characters)"
 echo "== train on to step 70 (the loss should carry on from $L1)"; DT --steps 70 > $D/t2.out 2>&1; L2=$(loss $D/t2.out 41); L3=$(loss $D/t2.out 70); echo "  step 41: $L2, step 70: $L3"
+echo "== ctl experts (the router's load)"; $T ctl $M experts | tee $D/experts.out; grep -q "block 0" $D/experts.out || { echo "FAIL: ctl experts shows no block"; exit 1; }
 python3 - "$L1" "$L2" "$L3" "$A" <<'PY'
 import sys; l1,l2,l3=map(float,sys.argv[1:4]); a=int(sys.argv[4] or 0)
 ok = a>0 and abs(l2-l1) < 0.5 and l3 < l2+0.05

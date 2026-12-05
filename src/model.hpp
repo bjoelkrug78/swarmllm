@@ -141,7 +141,7 @@ inline float silu_grad1(float x) { const float s = 1.f / (1.f + fm::exp(-x)); re
 
 struct QW { const int8_t* q = nullptr; const float* s = nullptr; };   // an int8 matrix (src/quant.hpp) and its column scales
 // The weights of one block. For a serving copy in int8 the five matrices are in qwqkv .. qw2 (their float pointers are null); the norms are always float.
-struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; const float* router = nullptr; std::vector<const float*> ew1, ew2, ew3; std::vector<QW> eq1, eq2, eq3;   // (mixture of experts: the router (always float32) and the experts' matrices - float32, or int8 in a serving copy (then the float pointer is null); w1 / w2 / w3 are null)
+struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; const float* router = nullptr; std::vector<const float*> ew1, ew2, ew3; std::vector<QW> eq1, eq2, eq3; int layer = 0;   // (layer: the block's index, for the experts' load counters) (mixture of experts: the router (always float32) and the experts' matrices - float32, or int8 in a serving copy (then the float pointer is null); w1 / w2 / w3 are null)
    bool is_q8() const { return qwqkv.q != nullptr; } };
 // y[M][N] = x[M][K] w[K][N] with float weights (the production kernel) or with int8 ones; either way one fma chain per output.
 inline void gemm_w(const float* x, const float* w, const QW& q, float* y, int M, int N, int K) { if (q.q) q8::gemm(x, M, K, N, q.q, q.s, y); else sgemm(x, w, y, M, N, K); }
@@ -172,6 +172,9 @@ inline void moe_route(const float* logits, int E, int k, int* idx, float* gate) 
   for (int j = 0; j < k; j++) gate[j] /= sum;
 }
 inline float g_moe_aux = 0.01f;   // weight of the load-balancing term (Switch Transformer): E * sum_e f_e P_e, f = share of the token slots routed to expert e, P = mean router probability of e
+// How many token slots every expert of every block has taken since this program started (training and serving): what the owner looks at to see whether the router keeps the experts balanced (`ctl experts`).
+struct MoeStats { std::mutex mu; std::map<int, std::vector<uint64_t>> slots; };
+inline MoeStats& moe_stats() { static MoeStats s; return s; }
 // What the backward pass needs from the forward pass of the experts of one block (one sequence). Rows of the block's input are routed; each expert computes the rows that chose it, as ONE matrix product.
 struct MoeAct { std::vector<float> logits, gate; std::vector<int> idx, pos; std::vector<std::vector<int>> rows; std::vector<std::vector<float>> X, h1, h3, a, Y, egate; };
 struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a, h3; MoeAct moe; };   // h3: arch 1 only (the up projection)
@@ -184,6 +187,7 @@ inline void moe_mlp_forward(const Config& c, const LayerW& w, const float* xn2, 
   for (int r = 0; r < R; r++) moe_route(&m.logits[(size_t)r * E], E, K, &m.idx[(size_t)r * K], &m.gate[(size_t)r * K]);
   m.egate.assign(E, {}); for (int j = 0; j < K; j++) for (int r = 0; r < R; r++) { const int e = m.idx[(size_t)r * K + j]; m.pos[(size_t)r * K + j] = (int)m.rows[e].size(); m.rows[e].push_back(r); m.egate[e].push_back(m.gate[(size_t)r * K + j]); }
   m.X.resize(E); m.h1.resize(E); m.h3.resize(E); m.a.resize(E); m.Y.resize(E);
+  { MoeStats& st = moe_stats(); std::lock_guard<std::mutex> lk(st.mu); auto& v = st.slots[w.layer]; if ((int)v.size() < E) v.resize(E, 0); for (int e = 0; e < E; e++) v[e] += m.rows[e].size(); }
   for (int e = 0; e < E; e++) {
     const size_t n = m.rows[e].size(); if (!n) continue;
     m.X[e].resize(n * d); for (size_t i = 0; i < n; i++) memcpy(&m.X[e][i * d], xn2 + (size_t)m.rows[e][i] * d, d * sizeof(float));
@@ -366,6 +370,7 @@ inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, st
 
 template <class F> inline LayerW layer_w(const Config& c, int l, F get) {
   const bool mo = c.moe(); LayerW w{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), mo ? nullptr : get(lname(l, "w1")), mo ? nullptr : get(lname(l, "w2")), c.llama() && !mo ? get(lname(l, "w3")) : nullptr};
+  w.layer = l;
   if (mo) { w.router = get(lname(l, "router")); for (int e = 0; e < c.experts; e++) { w.ew1.push_back(get(ename(l, e, "w1"))); w.ew2.push_back(get(ename(l, e, "w2"))); if (c.llama()) w.ew3.push_back(get(ename(l, e, "w3"))); } }
   return w;
 }
@@ -374,6 +379,7 @@ template <class F, class Q> inline LayerW layer_wq(const Config& c, int l, F get
   LayerW w{getf(lname(l, "norm1")), nullptr, nullptr, getf(lname(l, "norm2")), nullptr, nullptr, nullptr};
   auto one = [&](const char* part, const float*& f, QW& q) { const std::string n = lname(l, part); q = getq(n); f = q.q ? nullptr : getf(n); };
   one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo);
+  w.layer = l;
   if (c.moe()) {
     w.router = getf(lname(l, "router"));
     auto ex = [&](int e, const char* part, std::vector<const float*>& f, std::vector<QW>& q) { const std::string n = ename(l, e, part); QW t = getq(n); q.push_back(t); f.push_back(t.q ? nullptr : getf(n)); };
