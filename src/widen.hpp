@@ -38,7 +38,8 @@ inline std::vector<float> tile2(const std::vector<float>& o, size_t R, size_t C,
 inline std::vector<float> widen_tensor(const Config& oc, int k, const std::string& name, const std::vector<float>& ov, bool weights, float noise = kWidenNoise, uint64_t seed = 1) {
   if (k < 2) throw std::runtime_error("the width grows by a factor of 2 or more");
   const float inv = weights ? 1.f / (float)k : 1.f; const size_t d = oc.d, kvd = oc.kvd(); std::vector<float> v;
-  const std::string part = name.find('.') == std::string::npos ? name : name.substr(name.find('.') + 1); bool matrix = true;
+  std::string part = name.find('.') == std::string::npos ? name : name.substr(name.find('.') + 1); bool matrix = true;
+  if (part.size() > 3 && part[0] == 'e' && isdigit((unsigned char)part[1])) part = part.substr(part.find('.') + 1);   // an expert's matrix ("e3.w1") is widened like the dense one
   if (name == "tok_emb") v = detail::tile2(ov, oc.vocab, d, 1, k, 1.f);
   else if (name == "pos_emb") v = detail::tile2(ov, oc.ctx, d, 1, k, 1.f);
   else if (part == "norm1" || part == "norm2" || name == "final_norm") { v = detail::tile2(ov, 1, d, 1, k, 1.f); matrix = false; }
@@ -47,6 +48,7 @@ inline std::vector<float> widen_tensor(const Config& oc, int k, const std::strin
     const size_t W = d + 2 * kvd, NW = (d + 2 * kvd) * k; v.assign(d * k * NW, 0.f);
     for (size_t r = 0; r < d * k; r++) { size_t o = 0, n = 0; for (size_t w : {d, kvd, kvd}) { for (size_t c = 0; c < w * k; c++) v[r * NW + n + c] = ov[(r % d) * W + o + (c % w)] * inv; o += w; n += w * k; } }
   }
+  else if (part == "router") v = detail::tile2(ov, d, oc.experts, k, 1, inv);   // [d, E]: reads the stream
   else if (part == "wo") v = detail::tile2(ov, d, d, k, k, inv);
   else if (part == "w1" || part == "w3") v = detail::tile2(ov, d, oc.ff, k, 1, inv);
   else if (part == "w2") v = detail::tile2(ov, oc.ff, d, 1, k, 1.f);

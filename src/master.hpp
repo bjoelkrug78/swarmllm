@@ -232,7 +232,7 @@ class Master {
   void save() {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
-      f << "format " << formats::state_write_format(cfg.arch) << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
+      f << "format " << formats::state_write_format(cfg.arch, cfg.moe()) << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
       f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\nint8 " << (int8_ ? 1 : 0) << "\ncool " << (cool_ ? 1 : 0) << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
@@ -1201,7 +1201,7 @@ class Master {
       any_lost |= (s.created && fresh == 0); any_deg |= (!s.created || fresh < R);
       sj.push(Json::object().set("name", shard).set("version", s.version).set("fresh_copies", fresh).set("health", h).set("copies_total", ncopies).set("copies", copies));
     }
-    Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
+    Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("experts", cfg.experts).set("topk", cfg.topk).set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
     Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("int8", int8_).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
@@ -1210,7 +1210,7 @@ class Master {
       pipe.set("available", ok).set("hops", route.a.size()).set("route", route); }
     Json perf = Json::object(); long np = st_rpcs.load();
     perf.set("prefill_steps", st_prefills.load()).set("decode_steps", st_decodes.load()).set("recoveries", st_recoveries.load()).set("busy_retries", st_busy.load()).set("batching", batching_.load()).set("batching_engaged", batching_.load() && single_hop_us_.load() >= kBatchMinHopUs).set("single_hop_ms", single_hop_us_.load() / 1000.0).set("batches", st_batches.load()).set("avg_batch", st_batches.load() ? (double)st_batched_rows.load() / st_batches.load() : 0.0).set("hops_done", np).set("avg_hop_ms", np ? st_hop_us.load() / 1000.0 / np : 0.0).set("avg_worker_compute_ms", np ? st_worker_us.load() / 1000.0 / np : 0.0);
-    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff).set("arch", cfg.arch).set("kv_heads", cfg.kv_heads());
+    Json cj = Json::object(); cj.set("vocab", cfg.vocab).set("d", cfg.d).set("layers", cfg.layers).set("heads", cfg.heads).set("ctx", cfg.ctx).set("ff", cfg.ff).set("arch", cfg.arch).set("kv_heads", cfg.kv_heads()).set("experts", cfg.experts).set("topk", cfg.topk);
     Json net = Json::object();
     net.set("nodes_alive", nalive).set("nodes_total", nodes.size()).set("nodes_listed", listed_alive + listed_dead).set("machines", machines.size()).set("threads_configured", net_threads).set("hw_threads_total", net_hw)
         .set("disk_quota_bytes", total_quota).set("disk_quota_unlimited_nodes", unlimited).set("disk_used_bytes", net_used)

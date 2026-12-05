@@ -21,9 +21,9 @@ namespace swarm::formats {
 namespace fs = std::filesystem;
 
 inline int env_int(const char* name, int dflt) { const char* e = getenv(name); return e && *e ? atoi(e) : dflt; }
-inline int kState() { return env_int("SYNCZERO_TEST_STATE_FORMAT", 2); }    // master.txt (the replicated state of the swarm): the newest format this program reads. Format 2: the config carries an architecture (arch 1, Llama-style blocks)
+inline int kState() { return env_int("SYNCZERO_TEST_STATE_FORMAT", 3); }    // master.txt (the replicated state of the swarm): the newest format this program reads. Format 2: the config carries an architecture (arch 1, Llama-style blocks)
 // The format a state is WRITTEN in: the oldest one that can say everything in it, so that a swarm of the original architecture can still be read by older programs (tests: the env switch says it).
-inline int state_write_format(int arch) { return getenv("SYNCZERO_TEST_STATE_FORMAT") ? kState() : (arch ? 2 : 1); }
+inline int state_write_format(int arch, bool moe = false) { return getenv("SYNCZERO_TEST_STATE_FORMAT") ? kState() : (moe ? 3 : arch ? 2 : 1); }   // format 3: a swarm with a mixture of experts (an older program would read its config as a dense model)
 inline int kNode() { return env_int("SYNCZERO_TEST_NODE_FORMAT", 1); }      // a node's data directory
 inline int kProto() { return env_int("SYNCZERO_TEST_PROTO", 1); }           // the heartbeat and the commands between nodes
 inline int kMinProto() { return env_int("SYNCZERO_TEST_MIN_PROTO", 1); }    // the oldest protocol this program still talks to

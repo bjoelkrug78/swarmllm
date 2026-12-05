@@ -1321,6 +1321,7 @@ class Worker {
   static std::string shape_err(WeightStore& ws, const Config& cf, const std::string& shard) {
     if (shard.size() < 2 || shard[0] != 'l' || !isdigit((unsigned char)shard[1])) return "";
     const int l = atoi(shard.c_str() + 1);
+    if (cf.moe()) { const size_t dd = (size_t)cf.d; return ws.has(lname(l, "router")) && ws.numel(lname(l, "router")) == dd * cf.experts && ws.has(ename(l, cf.experts - 1, "w1")) && ws.numel(ename(l, 0, "w1")) == dd * cf.ff && ws.numel(lname(l, "wqkv")) == dd * cf.qkv_w() ? "" : "shard " + shard + " has another shape than the model (a replica that has not been repaired yet?)"; }
     if (ws.has(lname(l, "w1") + ".q")) {   // an int8 copy: the sizes of the quantized matrices
       auto ok = [&](const char* part, int K, int N) { const std::string n = lname(l, part); return ws.has(n + ".q") && ws.numel(n + ".q") == q8::qfloats(K, N) && ws.numel(n + ".s") == q8::sfloats(N); };
       return ok("wqkv", cf.d, cf.qkv_w()) && ok("wo", cf.d, cf.d) && ok("w1", cf.d, cf.ff) && ok("w2", cf.ff, cf.d) && (!cf.llama() || ok("w3", cf.d, cf.ff)) ? "" : "shard " + shard + " has another shape than the model (an int8 copy of another model?)";
@@ -1396,7 +1397,7 @@ class Worker {
     if (!r.ok) return r.line.rfind("ERR @", 0) == 0 ? r.line.substr(4) : "@" + f[0] + ": " + r.line.substr(0, 200);
     if (r.payload.size() != (size_t)S * 4 + rows * d * 4) return "@" + f[0] + ": bad reply size";
     if (!turns_.wait(rid, g, h, 1, m)) return "stale attempt";
-    std::string dx; err = train_chain(1, cf, specs, S, T, 1.f, hop_in + r.payload.substr((size_t)S * 4), dx, rid); turns_.pass(rid, g, h, 1);
+    std::string dx; err = train_chain(1, cf, specs, S, T, scale, hop_in + r.payload.substr((size_t)S * 4), dx, rid); turns_.pass(rid, g, h, 1);
     if (!err.empty()) return err;
     out = r.payload.substr(0, (size_t)S * 4) + dx;   // the losses (from the last hop), then the gradient at this hop's input
     return "";
@@ -1446,7 +1447,7 @@ class Worker {
         auto ls = cache_.acquire(names[k] + "#t", ring, err); if (!ls) return err;
         { const std::string se = shape_err(*ls.ws, cf, names[k]); if (!se.empty()) return se; }
         int l = atoi(names[k].c_str() + 1);
-        layer_backward(cf, layer_weights(cf, *ls.ws, l), layer_grads(cf, *ls.ws, l), acts[k - k0], dx.data(), T);
+        layer_backward(cf, layer_weights(cf, *ls.ws, l), layer_grads(cf, *ls.ws, l), acts[k - k0], dx.data(), T, scale);
       }
       if (has_emb) embed_backward(cf, grad("tok_emb", (size_t)cf.vocab * d), cf.llama() ? nullptr : grad("pos_emb", (size_t)cf.ctx * d), &tok[(size_t)s * T], dx.data(), T);
       else memcpy(&outx[(size_t)s * T * d], dx.data(), (size_t)T * d * 4);
@@ -1683,7 +1684,7 @@ class Worker {
     }
     if (cmd == "TFWD" || cmd == "TBWD" || cmd == "TSTEP") {
       Config cf; cf.vocab = atoi(shard.c_str()); std::string list; int S = 0, T = 0; unsigned sb = 0;
-      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> S >> T; if (cmd == "TSTEP") is >> sb;
+      is >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> S >> T; if (cmd == "TSTEP" || cmd == "TBWD") is >> sb;   // (TBWD: the batch scale, for the balancing term of a mixture of experts; an older trainer sends none: 0, no term)
       float scale; memcpy(&scale, &sb, 4);
       std::string out, err; auto t0 = std::chrono::steady_clock::now();
       try { err = train_chain(cmd == "TFWD" ? 0 : cmd == "TBWD" ? 1 : 2, cf, list, S, T, scale, payload, out); } catch (std::exception& e) { err = e.what(); }

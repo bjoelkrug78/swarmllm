@@ -33,8 +33,8 @@ int main() {
   CHECK(formats::read_node_format(d) == 2, "the first step stays done");
   unsetenv("SYNCZERO_TEST_NODE_FORMAT"); unsetenv("SYNCZERO_TEST_MIGRATE");
   // 6) what the version command says, and an update's check
-  const std::string said = "synczero 0.4.0\narithmetic: portable-1 (x)\n" + formats::describe() + "\n"; CHECK(said.find("formats: state 2 node 1 proto 1") != std::string::npos, "the version line");
-  CHECK(formats::program_reads(said, "state=1 node=1", err), "a release that reads what is there"); CHECK(!formats::program_reads(said, "node=2", err) && err.find("format 2") != std::string::npos, "a release that is too old for the data is found out"); CHECK(!formats::program_reads(said, "state=3 node=1", err), "also for the state of the swarm");
+  const std::string said = "synczero 0.4.0\narithmetic: portable-1 (x)\n" + formats::describe() + "\n"; CHECK(said.find("formats: state 3 node 1 proto 1") != std::string::npos, "the version line");
+  CHECK(formats::program_reads(said, "state=1 node=1", err), "a release that reads what is there"); CHECK(!formats::program_reads(said, "node=2", err) && err.find("format 2") != std::string::npos, "a release that is too old for the data is found out"); CHECK(!formats::program_reads(said, "state=4 node=1", err), "also for the state of the swarm");
   CHECK(formats::program_reads("synczero 0.2.0\narithmetic: portable-1\n", "state=1 node=1", err), "a release from before the versions counts as format 1"); CHECK(formats::state_format_of("format 4\nconfig 1 2\n") == 4 && formats::state_format_of("config 1 2\n") == 1, "the state's first line");
   fs::remove_all(d); printf("formats: %d checks, %d failed\n", checks, fails); if (fails == 0) puts("all format tests passed"); return fails ? 1 : 0;
 }

@@ -28,6 +28,8 @@ namespace swarm {
 // so that every place that sends or stores a config carries it without a new field, and a program that does not know arch 1 cannot mistake such a swarm for one of its own (docs/DESIGN.md, "Llama-style blocks").
 struct Config {
   int vocab = 256, d = 64, layers = 4, heads = 4, ctx = 64, ff = 256, arch = 0;
+  int experts = 0, topk = 0;   // mixture of experts (src/moe.hpp, docs/DESIGN.md): every block's MLP is `experts` parallel MLPs of which each token uses the best `topk`; 0 = an ordinary dense MLP
+  bool moe() const { return experts > 1; }
   int kvh = 0;   // arch 1: the number of key/value heads (grouped-query attention: each serves heads / kvh query heads); 0 = one per query head (ordinary multi-head attention)
   bool llama() const { return arch == 1; }
   int kv_heads() const { return kvh > 0 ? kvh : heads; }
@@ -35,14 +37,16 @@ struct Config {
   int kvd() const { return kv_heads() * hd(); }      // width of the keys (and of the values) of a position
   int qkv_w() const { return d + 2 * kvd(); }        // width of a packed row [q | k | v]
 };
-inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : ""); }
+inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : "") + (c.moe() ? "x" + std::to_string(c.experts) + "t" + std::to_string(c.topk) : ""); }
 struct FfTok { Config& c; };   // `is >> FfTok{cfg}` reads what ffs() wrote
 inline std::istream& operator>>(std::istream& is, FfTok t) {
-  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
-  const size_t k = w.find('k', p == std::string::npos ? 0 : p); if (k != std::string::npos) t.c.kvh = atoi(w.c_str() + k + 1); return is;
+  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; t.c.experts = 0; t.c.topk = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
+  const size_t k = w.find('k', p == std::string::npos ? 0 : p); if (k != std::string::npos) t.c.kvh = atoi(w.c_str() + k + 1);
+  const size_t x = w.find('x'); if (x != std::string::npos) { t.c.experts = atoi(w.c_str() + x + 1); const size_t tt = w.find('t', x); if (tt != std::string::npos) t.c.topk = atoi(w.c_str() + tt + 1); } return is;
 }
 
 inline std::string lname(int l, const char* s) { return "l" + std::to_string(l) + "." + s; }
+inline std::string ename(int l, int e, const char* part) { return lname(l, ("e" + std::to_string(e) + "." + part).c_str()); }   // expert e of block l: "l3.e5.w1"
 
 inline std::vector<TensorSpec> model_specs(const Config& c) {
   auto u = [](int x) { return (uint32_t)x; };
@@ -54,6 +58,11 @@ inline std::vector<TensorSpec> model_specs(const Config& c) {
     s.push_back({lname(l, "wqkv"), {u(c.d), u(c.qkv_w())}});
     s.push_back({lname(l, "wo"), {u(c.d), u(c.d)}});
     s.push_back({lname(l, "norm2"), {u(c.d)}});
+    if (c.moe()) {   // a router and E experts, each an ordinary MLP
+      s.push_back({lname(l, "router"), {u(c.d), u(c.experts)}});
+      for (int e = 0; e < c.experts; e++) { s.push_back({ename(l, e, "w1"), {u(c.d), u(c.ff)}}); if (c.llama()) s.push_back({ename(l, e, "w3"), {u(c.d), u(c.ff)}}); s.push_back({ename(l, e, "w2"), {u(c.ff), u(c.d)}}); }
+      continue;
+    }
     s.push_back({lname(l, "w1"), {u(c.d), u(c.ff)}});   // arch 1: the gate
     if (c.llama()) s.push_back({lname(l, "w3"), {u(c.d), u(c.ff)}});   // arch 1: the up projection (SwiGLU: w2 (silu(x w1) * (x w3)))
     s.push_back({lname(l, "w2"), {u(c.ff), u(c.d)}});
@@ -132,7 +141,8 @@ inline float silu_grad1(float x) { const float s = 1.f / (1.f + fm::exp(-x)); re
 
 struct QW { const int8_t* q = nullptr; const float* s = nullptr; };   // an int8 matrix (src/quant.hpp) and its column scales
 // The weights of one block. For a serving copy in int8 the five matrices are in qwqkv .. qw2 (their float pointers are null); the norms are always float.
-struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; bool is_q8() const { return qwqkv.q != nullptr; } };
+struct LayerW { const float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; QW qwqkv, qwo, qw1, qw3, qw2; const float* router = nullptr; std::vector<const float*> ew1, ew2, ew3;   // (mixture of experts: the router and the experts' matrices, always float32; w1 / w2 / w3 are then null)
+   bool is_q8() const { return qwqkv.q != nullptr; } };
 // y[M][N] = x[M][K] w[K][N] with float weights (the production kernel) or with int8 ones; either way one fma chain per output.
 inline void gemm_w(const float* x, const float* w, const QW& q, float* y, int M, int N, int K) { if (q.q) q8::gemm(x, M, K, N, q.q, q.s, y); else sgemm(x, w, y, M, N, K); }
 
@@ -151,7 +161,77 @@ inline void gemm_w(const float* x, const float* w, const QW& q, float* y, int M,
     for (int j = 0; j < hd; j++) o[j] = fm::fma(pr[u], v[j], o[j]);                                                 // an fma chain over u, per output element
   }
 }
-struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a, h3; };   // h3: arch 1 only (the up projection)
+struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; float* router = nullptr; std::vector<float*> ew1, ew2, ew3; };   // gradient buffers of one block (same shapes as LayerW)
+// ---- mixture of experts (docs/DESIGN.md, "Mixture of experts") ---------------------------------------------------------------------------------------------------------------------------------
+// The topk best experts of one token and their gates: softmax over the chosen logits. Deterministic: on equal logits the lower index wins.
+inline void moe_route(const float* logits, int E, int k, int* idx, float* gate) {
+  std::vector<char> used((size_t)E, 0);
+  for (int j = 0; j < k; j++) { int b = -1; for (int e = 0; e < E; e++) if (!used[e] && (b < 0 || logits[e] > logits[b])) b = e; used[b] = 1; idx[j] = b; }
+  float mx = logits[idx[0]]; for (int j = 1; j < k; j++) mx = std::max(mx, logits[idx[j]]);
+  float sum = 0; for (int j = 0; j < k; j++) { gate[j] = fm::exp(logits[idx[j]] - mx); sum += gate[j]; }   // (ascending: one order)
+  for (int j = 0; j < k; j++) gate[j] /= sum;
+}
+inline float g_moe_aux = 0.01f;   // weight of the load-balancing term (Switch Transformer): E * sum_e f_e P_e, f = share of the token slots routed to expert e, P = mean router probability of e
+// What the backward pass needs from the forward pass of the experts of one block (one sequence). Rows of the block's input are routed; each expert computes the rows that chose it, as ONE matrix product.
+struct MoeAct { std::vector<float> logits, gate; std::vector<int> idx, pos; std::vector<std::vector<int>> rows; std::vector<std::vector<float>> X, h1, h3, a, Y, egate; };
+struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a, h3; MoeAct moe; };   // h3: arch 1 only (the up projection)
+
+// out[R][d] = sum over the chosen experts of gate * mlp_e(xn2 row). Every row's value is its own fixed fma chains (the gemm contract) added in slot order: it does not depend on which other rows were routed with it.
+inline void moe_mlp_forward(const Config& c, const LayerW& w, const float* xn2, int R, float* out, MoeAct& m) {
+  const int d = c.d, ff = c.ff, E = c.experts, K = c.topk;
+  m.logits.resize((size_t)R * E); sgemm(xn2, w.router, m.logits.data(), R, E, d);
+  m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K); m.pos.resize((size_t)R * K); m.rows.assign(E, {});
+  for (int r = 0; r < R; r++) moe_route(&m.logits[(size_t)r * E], E, K, &m.idx[(size_t)r * K], &m.gate[(size_t)r * K]);
+  m.egate.assign(E, {}); for (int j = 0; j < K; j++) for (int r = 0; r < R; r++) { const int e = m.idx[(size_t)r * K + j]; m.pos[(size_t)r * K + j] = (int)m.rows[e].size(); m.rows[e].push_back(r); m.egate[e].push_back(m.gate[(size_t)r * K + j]); }
+  m.X.resize(E); m.h1.resize(E); m.h3.resize(E); m.a.resize(E); m.Y.resize(E);
+  for (int e = 0; e < E; e++) {
+    const size_t n = m.rows[e].size(); if (!n) continue;
+    m.X[e].resize(n * d); for (size_t i = 0; i < n; i++) memcpy(&m.X[e][i * d], xn2 + (size_t)m.rows[e][i] * d, d * sizeof(float));
+    m.h1[e].resize(n * ff); m.a[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew1[e], QW{}, m.h1[e].data(), (int)n, ff, d);
+    if (c.llama()) { m.h3[e].resize(n * ff); gemm_w(m.X[e].data(), w.ew3[e], QW{}, m.h3[e].data(), (int)n, ff, d); for (size_t i = 0; i < n * ff; i++) m.a[e][i] = silu1(m.h1[e][i]) * m.h3[e][i]; }
+    else act::gelu_forward(m.h1[e].data(), m.a[e].data(), n * ff);
+    m.Y[e].resize(n * d); gemm_w(m.a[e].data(), w.ew2[e], QW{}, m.Y[e].data(), (int)n, d, ff);
+  }
+  for (int r = 0; r < R; r++) {
+    float* o = out + (size_t)r * d; for (int i = 0; i < d; i++) o[i] = 0.f;
+    for (int j = 0; j < K; j++) { const float g = m.gate[(size_t)r * K + j]; const float* y = &m.Y[m.idx[(size_t)r * K + j]][(size_t)m.pos[(size_t)r * K + j] * d]; for (int i = 0; i < d; i++) o[i] = fm::fma(g, y[i], o[i]); }
+  }
+}
+// The gradient of the block's input (dxn2 [R][d]) and of the router and experts (accumulated into g) from dy [R][d], the gradient of the experts' output. scale > 0 adds the load-balancing term's gradient
+// (the same factor that scales the loss's gradient, so that distributed and single-process training agree).
+inline void moe_mlp_backward(const Config& c, const LayerW& w, const LayerG& g, const MoeAct& m, const float* xn2, const float* dy, int R, float* dxn2, float scale) {
+  const int d = c.d, ff = c.ff, E = c.experts, K = c.topk;
+  std::fill(dxn2, dxn2 + (size_t)R * d, 0.f); std::vector<float> dgate((size_t)R * K);
+  for (int r = 0; r < R; r++) for (int j = 0; j < K; j++) { const float* y = &m.Y[m.idx[(size_t)r * K + j]][(size_t)m.pos[(size_t)r * K + j] * d]; float s = 0; for (int i = 0; i < d; i++) s = fm::fma(dy[(size_t)r * d + i], y[i], s); dgate[(size_t)r * K + j] = s; }
+  std::vector<float> dY, dA, d3, dX;
+  for (int e = 0; e < E; e++) {
+    const size_t n = m.rows[e].size(); if (!n) continue;
+    dY.resize(n * d); for (size_t i = 0; i < n; i++) for (int q = 0; q < d; q++) dY[i * d + q] = m.egate[e][i] * dy[(size_t)m.rows[e][i] * d + q];
+    mm_tn(m.a[e].data(), dY.data(), g.ew2[e], ff, d, (int)n, true);
+    dA.resize(n * ff); mm_nt(dY.data(), w.ew2[e], dA.data(), (int)n, ff, d); dX.resize(n * d);
+    if (c.llama()) {
+      d3.resize(n * ff); for (size_t i = 0; i < n * ff; i++) { const float da_i = dA[i]; d3[i] = da_i * silu1(m.h1[e][i]); dA[i] = da_i * m.h3[e][i] * silu_grad1(m.h1[e][i]); }
+      mm_tn(m.X[e].data(), dA.data(), g.ew1[e], d, ff, (int)n, true); mm_tn(m.X[e].data(), d3.data(), g.ew3[e], d, ff, (int)n, true);
+      mm_nt(dA.data(), w.ew1[e], dX.data(), (int)n, d, ff); mm_nt(d3.data(), w.ew3[e], dX.data(), (int)n, d, ff, true);
+    } else {
+      act::gelu_backward(m.h1[e].data(), dA.data(), n * ff);
+      mm_tn(m.X[e].data(), dA.data(), g.ew1[e], d, ff, (int)n, true); mm_nt(dA.data(), w.ew1[e], dX.data(), (int)n, d, ff);
+    }
+    for (size_t i = 0; i < n; i++) { float* o = dxn2 + (size_t)m.rows[e][i] * d; for (int q = 0; q < d; q++) o[q] += dX[i * d + q]; }   // (experts in ascending order: one order for every row)
+  }
+  std::vector<float> dl((size_t)R * E, 0.f);   // the gradient of the router's logits: through the gates of the chosen experts ...
+  for (int r = 0; r < R; r++) { float sg = 0; for (int j = 0; j < K; j++) sg += m.gate[(size_t)r * K + j] * dgate[(size_t)r * K + j]; for (int j = 0; j < K; j++) dl[(size_t)r * E + m.idx[(size_t)r * K + j]] += m.gate[(size_t)r * K + j] * (dgate[(size_t)r * K + j] - sg); }
+  if (scale > 0 && g_moe_aux > 0) {   // ... and through the balancing term: d/dlogit_rl = coef * p_rl * (f_l - sum_e f_e p_re)
+    std::vector<float> f((size_t)E, 0.f); for (int e = 0; e < E; e++) f[e] = (float)m.rows[e].size() / (float)((size_t)R * K);
+    const float coef = g_moe_aux * (float)E / (float)R * scale; std::vector<float> p((size_t)E);
+    for (int r = 0; r < R; r++) {
+      const float* lg = &m.logits[(size_t)r * E]; float mx = lg[0]; for (int e = 1; e < E; e++) mx = std::max(mx, lg[e]); float sum = 0; for (int e = 0; e < E; e++) { p[e] = fm::exp(lg[e] - mx); sum += p[e]; } for (int e = 0; e < E; e++) p[e] /= sum;
+      float fp = 0; for (int e = 0; e < E; e++) fp += f[e] * p[e]; for (int l = 0; l < E; l++) dl[(size_t)r * E + l] += coef * p[l] * (f[l] - fp);
+    }
+  }
+  mm_tn(xn2, dl.data(), g.router, d, E, R, true); mm_nt(dl.data(), w.router, dxn2, R, d, E, true);
+}
+   // h3: arch 1 only (the up projection)
 struct KVLayer { std::vector<float> k, v; int len = 0; };   // keys/values of one layer: [ctx][d], `len` positions valid
 struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { layers.assign(c.layers, KVLayer{}); } };
 
@@ -185,6 +265,8 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
   a.xn2.resize((size_t)T * d); a.r2.resize(T);
   lap("f.residual");
   rms_fwd(a.x1.data(), w.norm2, a.xn2.data(), a.r2.data(), T, d); lap("f.rms");
+  if (c.moe()) { moe_mlp_forward(c, w, a.xn2.data(), T, tmp, a.moe); lap("f.moe"); }
+  else {
   a.h1.resize((size_t)T * ff); a.a.resize((size_t)T * ff);
   gemm_w(a.xn2.data(), w.w1, w.qw1, a.h1.data(), T, ff, d); lap("f.gemm w1");
   if (c.llama()) {
@@ -193,6 +275,7 @@ struct KVState { std::vector<KVLayer> layers; void reset(const Config& c) { laye
     for_blocks(a.a.size(), 16384, a.a.size() >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) o[i] = silu1(g[i]) * u[i]; }); lap("f.swiglu");
   } else { act::gelu_forward(a.h1.data(), a.a.data(), a.a.size()); lap("f.gelu"); }
   gemm_w(a.a.data(), w.w2, w.qw2, tmp, T, d, ff); lap("f.gemm w2");
+  }
   for_blocks((size_t)T * d, 16384, (size_t)T * d >= 65536, [&](size_t lo, size_t hi) { for (size_t i = lo; i < hi; i++) x[i] = a.x1[i] + tmp[i]; });
   lap("f.residual");
 }
@@ -234,10 +317,13 @@ struct SeqRef { int n, pos; KVLayer* kv; };
   gemm_w(o.data(), w.wo, w.qwo, tmp.data(), R, d, d);
   for (size_t i = 0; i < x1.size(); i++) x1[i] = x[i] + tmp[i];
   rms_fwd(x1.data(), w.norm2, xn2.data(), r2.data(), R, d);
+  if (c.moe()) { MoeAct ma; moe_mlp_forward(c, w, xn2.data(), R, tmp.data(), ma); }
+  else {
   gemm_w(xn2.data(), w.w1, w.qw1, h1.data(), R, ff, d);
   if (c.llama()) { std::vector<float> h3((size_t)R * ff); gemm_w(xn2.data(), w.w3, w.qw3, h3.data(), R, ff, d); for (size_t i = 0; i < h1.size(); i++) h1[i] = silu1(h1[i]) * h3[i]; }
   else act::gelu_forward(h1.data(), h1.data(), h1.size());
   gemm_w(h1.data(), w.w2, w.qw2, tmp.data(), R, d, ff);
+  }
   for (size_t i = 0; i < x1.size(); i++) x[i] = x1[i] + tmp[i];
 }
 // One sequence: n new rows at positions pos.. (decode n=1, prefill pos=0).
@@ -278,21 +364,30 @@ inline int sample_logits(const std::vector<float>& lg, float temp, int top_k, st
   return idx[k - 1];
 }
 
-struct LayerG { float *norm1, *wqkv, *wo, *norm2, *w1, *w2, *w3 = nullptr; };   // gradient buffers of one block (same shapes as LayerW)
-template <class F> inline LayerW layer_w(const Config& c, int l, F get) { return LayerW{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), get(lname(l, "w1")), get(lname(l, "w2")), c.llama() ? get(lname(l, "w3")) : nullptr}; }
-// Like layer_w, for weights that may be int8: getq(name) returns the int8 matrix of that tensor if there is one (then the float pointer stays null).
+template <class F> inline LayerW layer_w(const Config& c, int l, F get) {
+  const bool mo = c.moe(); LayerW w{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), mo ? nullptr : get(lname(l, "w1")), mo ? nullptr : get(lname(l, "w2")), c.llama() && !mo ? get(lname(l, "w3")) : nullptr};
+  if (mo) { w.router = get(lname(l, "router")); for (int e = 0; e < c.experts; e++) { w.ew1.push_back(get(ename(l, e, "w1"))); w.ew2.push_back(get(ename(l, e, "w2"))); if (c.llama()) w.ew3.push_back(get(ename(l, e, "w3"))); } }
+  return w;
+}
+// Like layer_w, for weights that may be int8: getq(name) returns the int8 matrix of that tensor if there is one (then the float pointer stays null). The experts and the router stay float32.
 template <class F, class Q> inline LayerW layer_wq(const Config& c, int l, F getf, Q getq) {
   LayerW w{getf(lname(l, "norm1")), nullptr, nullptr, getf(lname(l, "norm2")), nullptr, nullptr, nullptr};
   auto one = [&](const char* part, const float*& f, QW& q) { const std::string n = lname(l, part); q = getq(n); f = q.q ? nullptr : getf(n); };
-  one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo); one("w1", w.w1, w.qw1); one("w2", w.w2, w.qw2); if (c.llama()) one("w3", w.w3, w.qw3);
+  one("wqkv", w.wqkv, w.qwqkv); one("wo", w.wo, w.qwo);
+  if (c.moe()) { w.router = getf(lname(l, "router")); for (int e = 0; e < c.experts; e++) { w.ew1.push_back(getf(ename(l, e, "w1"))); w.ew2.push_back(getf(ename(l, e, "w2"))); if (c.llama()) w.ew3.push_back(getf(ename(l, e, "w3"))); } return w; }
+  one("w1", w.w1, w.qw1); one("w2", w.w2, w.qw2); if (c.llama()) one("w3", w.w3, w.qw3);
   return w;
 }
-template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return LayerG{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), get(lname(l, "w1")), get(lname(l, "w2")), c.llama() ? get(lname(l, "w3")) : nullptr}; }
+template <class F> inline LayerG layer_g(const Config& c, int l, F get) {
+  const bool mo = c.moe(); LayerG g{get(lname(l, "norm1")), get(lname(l, "wqkv")), get(lname(l, "wo")), get(lname(l, "norm2")), mo ? nullptr : get(lname(l, "w1")), mo ? nullptr : get(lname(l, "w2")), c.llama() && !mo ? get(lname(l, "w3")) : nullptr};
+  if (mo) { g.router = get(lname(l, "router")); for (int e = 0; e < c.experts; e++) { g.ew1.push_back(get(ename(l, e, "w1"))); g.ew2.push_back(get(ename(l, e, "w2"))); if (c.llama()) g.ew3.push_back(get(ename(l, e, "w3"))); } }
+  return g;
+}
 
 // Backward through one transformer block for ONE sequence. `a` = the activations saved by layer_forward; dx [T,d] holds the
 // gradient wrt the block's OUTPUT on entry and wrt its INPUT on return. Parameter gradients are ACCUMULATED into g.
 // Used by single-process training and by workers - one copy of the code, so both produce the same bits.
-[[gnu::noinline]] inline void layer_backward(const Config& c, const LayerW& w, const LayerG& g, const LayerAct& a, float* dx, int T) {
+[[gnu::noinline]] inline void layer_backward(const Config& c, const LayerW& w, const LayerG& g, const LayerAct& a, float* dx, int T, float scale = 0.f) {   // scale > 0: also the gradient of the experts' load-balancing term (mixture of experts), at the loss gradient's scale
   const int d = c.d, H = c.heads, hd = d / H, ff = c.ff, KH = c.kv_heads(), qs = c.qkv_w();
   const float sc = 1.f / std::sqrt((float)hd);
   // Scratch is kept per thread between calls: fresh multi-MB allocations page-fault on first touch, and those faults serialise the pool.
@@ -301,6 +396,8 @@ template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return
   da.resize((size_t)T * ff); dxn2.resize((size_t)T * d); dO.resize((size_t)T * d); dqkv.resize((size_t)T * qs); dxn1.resize((size_t)T * d);
   dS.resize((size_t)H * T * T); dx1.assign(dx, dx + (size_t)T * d);
   lap("b.alloc");
+  if (c.moe()) { moe_mlp_backward(c, w, g, a.moe, a.xn2.data(), dx, T, dxn2.data(), scale); lap("b.moe"); }
+  else {
   mm_tn(a.a.data(), dx, g.w2, ff, d, T, true); lap("b.dW2");
   mm_nt(dx, w.w2, da.data(), T, ff, d); lap("b.dA");
   if (c.llama()) {   // a = silu(h1) * h3:  dh3 = da * silu(h1),  dh1 = da * h3 * silu'(h1)
@@ -312,6 +409,7 @@ template <class F> inline LayerG layer_g(const Config& c, int l, F get) { return
   act::gelu_backward(a.h1.data(), da.data(), da.size()); lap("b.gelu");
   mm_tn(a.xn2.data(), da.data(), g.w1, d, ff, T, true); lap("b.dW1");
   mm_nt(da.data(), w.w1, dxn2.data(), T, d, ff); lap("b.dXn2");
+  }
   }
   rms_bwd(a.x1.data(), w.norm2, a.r2.data(), dxn2.data(), dx1.data(), g.norm2, T, d); lap("b.rms");
   mm_tn(a.o.data(), dx1.data(), g.wo, d, d, T, true); lap("b.dWo");
@@ -407,7 +505,7 @@ class Model {
   std::map<std::string, QT> qt_; bool int8_ = false;
   void enable_int8(float levels = q8::levels()) {
     auto one = [&](const std::string& n, int K, int N) { QT& t = qt_[n]; t.q.resize(q8::qbytes(K, N)); t.s.resize(q8::sfloats(N)); q8::quantize(W(n), K, N, t.q.data(), t.s.data(), levels); };
-    for (int l = 0; l < c.layers; l++) { one(lname(l, "wqkv"), c.d, c.qkv_w()); one(lname(l, "wo"), c.d, c.d); one(lname(l, "w1"), c.d, c.ff); one(lname(l, "w2"), c.ff, c.d); if (c.llama()) one(lname(l, "w3"), c.d, c.ff); }
+    for (int l = 0; l < c.layers; l++) { one(lname(l, "wqkv"), c.d, c.qkv_w()); one(lname(l, "wo"), c.d, c.d); if (!c.moe()) { one(lname(l, "w1"), c.d, c.ff); one(lname(l, "w2"), c.ff, c.d); if (c.llama()) one(lname(l, "w3"), c.d, c.ff); } }
     one("lm_head", c.d, c.vocab); int8_ = true;
   }
   QW qw(const std::string& n) { auto it = qt_.find(n); return int8_ && it != qt_.end() ? QW{it->second.q.data(), it->second.s.data()} : QW{}; }
@@ -447,7 +545,7 @@ class Model {
     for (int l = c.layers - 1; l >= 0; l--) {
       LayerW w = layer_w(c, l, [&](const std::string& n) { return W(n); });
       LayerG g = layer_g(c, l, [&](const std::string& n) { return G(n); });
-      layer_backward(c, w, g, A.L[l], dx.data(), T);
+      layer_backward(c, w, g, A.L[l], dx.data(), T, scale);
     }
     lap("backward total (incl. head)");
     embed_backward(c, G("tok_emb"), c.llama() ? nullptr : G("pos_emb"), seq, dx.data(), T); lap("embed bwd");

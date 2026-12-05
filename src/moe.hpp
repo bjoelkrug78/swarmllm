@@ -20,13 +20,7 @@ namespace swarm {
 namespace moe {
 
 // The topk best experts of one token and their gates (softmax over the chosen logits). Deterministic: on equal logits the lower index wins.
-inline void route(const float* logits, int E, int k, int* idx, float* gate) {
-  std::vector<bool> used((size_t)E, false);
-  for (int j = 0; j < k; j++) { int b = -1; for (int e = 0; e < E; e++) if (!used[e] && (b < 0 || logits[e] > logits[b])) b = e; used[b] = true; idx[j] = b; }
-  float mx = logits[idx[0]]; for (int j = 1; j < k; j++) mx = std::max(mx, logits[idx[j]]);
-  float sum = 0; for (int j = 0; j < k; j++) { gate[j] = fm::exp(logits[idx[j]] - mx); sum += gate[j]; }
-  for (int j = 0; j < k; j++) gate[j] /= sum;
-}
+inline void route(const float* logits, int E, int k, int* idx, float* gate) { moe_route(logits, E, k, idx, gate); }   // (the same function the model uses, src/model.hpp)
 // One ordinary MLP on one row: out[d] = w2 . act(x . w1 [, * x . w3]).
 inline void mlp_row(const Config& c, const float* x, const float* w1, const float* w3, const float* w2, float* out) {
   const int d = c.d, ff = c.ff; std::vector<float> a((size_t)ff);
