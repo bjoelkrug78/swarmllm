@@ -1118,6 +1118,7 @@ class Master {
   // FAN-OUT serving of the groups of one block (Config::egroup > 0): after the block's front the stream is an open record (src/model.hpp); instead of passing it from group node to group node, the record goes to all of
   // them at once (RUNY), each answers with its experts' outputs, and the sum is made here in expert order: the same bits as the chain, but the groups compute at the same time. SYNCZERO_NO_FANOUT=1 turns it off.
   static bool fanout_on() { static const bool off = getenv("SYNCZERO_NO_FANOUT") != nullptr; return !off; }
+  bool fanout_allowed() { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.proto < 3) return false; return true; }   // (RUNY is new in protocol 3: a swarm in the middle of a rolling update keeps the sequential chain)
   static bool is_group_seg(const Seg& sg) { if (sg.shards.empty()) return false; for (auto& sh_ : sg.shards) if (!shard_is_group(sh_)) return false; return true; }
   // `x` is the open record of R rows when route[h] is the first group segment. Returns the index of the last segment it handled (x is then the closed stream), or -1 (fseg, frep: the segment that failed and its reply).
   long fanout_block(const std::vector<Seg>& route, size_t h, std::string& x, int R, const std::string& cfgs, long epoch, size_t& fseg, net::Reply& frep) {
@@ -1162,7 +1163,7 @@ class Master {
       body.append((const char*)&win[p0], (size_t)n * sizeof(int)); (prefill ? prefills : decodes)++; total_rows += n;
     }
     for (size_t h = 0; h < route.size(); h++) {
-      if (cfg.egroup > 0 && fanout_on() && h > 0 && is_group_seg(route[h]) && body.size() == (size_t)total_rows * moe_fw(cfg) * 4) {   // the groups of a block, all at once
+      if (cfg.egroup > 0 && fanout_on() && h > 0 && is_group_seg(route[h]) && fanout_allowed() && body.size() == (size_t)total_rows * moe_fw(cfg) * 4) {   // the groups of a block, all at once
         size_t fs = 0; net::Reply fr; const long last = fanout_block(route, h, body, (int)total_rows, cfgs, epoch, fs, fr);
         if (last >= 0) { h = (size_t)last; continue; }
         const Seg& fsg = route[fs]; if (fr.line.rfind("ERR noepoch ", 0) == 0) { forget_epoch(fsg.node, fr.line.substr(12)); return false; }
@@ -1211,7 +1212,7 @@ class Master {
       std::string x((const char*)&win[p0], (size_t)n * sizeof(int)), why; bool ok = true; busy = false;
       for (size_t h = 0; h < s.route.size() && ok; h++) {
         size_t hh = h; net::Reply r; bool fanned = false;
-        if (cfg.egroup > 0 && fanout_on() && h > 0 && is_group_seg(s.route[h]) && x.size() == (size_t)n * moe_fw(cfg) * 4) {   // the groups of a block, all at once
+        if (cfg.egroup > 0 && fanout_on() && h > 0 && is_group_seg(s.route[h]) && fanout_allowed() && x.size() == (size_t)n * moe_fw(cfg) * 4) {   // the groups of a block, all at once
           size_t fs = 0; net::Reply fr; const long last = fanout_block(s.route, h, x, n, cfgs, s.epoch, fs, fr);
           if (last >= 0) { h = (size_t)last; continue; }
           hh = fs; r = fr; fanned = true;
